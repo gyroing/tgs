@@ -503,10 +503,17 @@ static int wait_place(struct player *p)
 			p->unshown++;
 			break;
 		}
-		due = t0 + (due < 0.005 ? 0.005 : due > 0.1 ? 0.1 : due);
+		double wait_s = due < 0.005 ? 0.005 : due > 0.1 ? 0.1 : due;
+#ifdef __APPLE__
+		ts.tv_sec = (time_t)wait_s;
+		ts.tv_nsec = (long)((wait_s - (double)ts.tv_sec) * 1e9);
+		pthread_cond_timedwait_relative_np(&p->cond, &p->lock, &ts);
+#else
+		due = t0 + wait_s;
 		ts.tv_sec = (time_t)due;
 		ts.tv_nsec = (long)((due - (double)ts.tv_sec) * 1e9);
 		pthread_cond_timedwait(&p->cond, &p->lock, &ts);
+#endif
 		p->idle += now() - t0;
 	}
 	return !p->quit && !p->seek_req;
@@ -1968,7 +1975,9 @@ static void init_lock(struct player *p)
 
 	pthread_mutex_init(&p->lock, NULL);
 	pthread_condattr_init(&a);
+#ifndef __APPLE__
 	pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
+#endif
 	pthread_cond_init(&p->cond, &a);
 	pthread_condattr_destroy(&a);
 	p->slow = slow ? atoi(slow) + 1 : 0;	/* 1: the report alone */
