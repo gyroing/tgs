@@ -28,7 +28,8 @@ IS_WSL := $(if $(or $(WSL_DISTRO_NAME),$(wildcard /proc/sys/fs/binfmt_misc/WSLIn
 # Platform-aware PREFIX, shared-library flags, RPATH, and libdl
 ifeq ($(UNAME_S),Darwin)
   PREFIX ?= $(if $(wildcard /opt/homebrew/bin/brew),/opt/homebrew,/usr/local)
-  SONAME_FLAG = -Wl,-install_name,@loader_path/../lib/libsoie.so.$(SOVERSION)
+  SONAME_FLAG = -Wl,-install_name,@rpath/libsoie.so.$(SOVERSION)
+  CPPFLAGS += -D_DARWIN_C_SOURCE
   RPATH = -Wl,-rpath,@loader_path/../lib
   DL_LIB =
   SCRIPT_OS_CFLAGS =
