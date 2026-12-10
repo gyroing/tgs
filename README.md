@@ -1,5 +1,7 @@
 # TGS — Text Graphic Soie (Pure Terminal Web Browser)
 
+[![Multi-Platform Build & Test](https://github.com/gyroing/tgs/actions/workflows/build.yml/badge.svg)](https://github.com/gyroing/tgs/actions/workflows/build.yml) [![Release](https://img.shields.io/github/v/release/gyroing/tgs)](https://github.com/gyroing/tgs/releases) [![License: CC BY 4.0](https://img.shields.io/badge/License-CC%20BY%204.0-lightgrey.svg)](https://creativecommons.org/licenses/by/4.0/) ![C99](https://img.shields.io/badge/Standard-Pure%20C99-blue.svg)
+
 **TGS (Text Graphic Soie)** is a native, pure-C99 terminal web browser built on the lightweight **Soie 0.2.1** HTML5/CSS3 engine (SliTazOS), directly integrated with **liboctant** (Unicode 16.0 Octant graphics, proportional FreeType/HarfBuzz/FriBidi text, and an embeddable multilingual editor), **QuickJS** (ES2023 JavaScript), and **FFmpeg + PulseAudio/ALSA** (video and audio playback).
 
 > **Zero GUI / Zero Compositor Architecture:** TGS requires **no X11, no Xvfb, no Wayland, no GTK, no Qt, no SDL, no OpenGL, no Cairo, no Chromium, and no WebKit**. Everything—layout, CSS styling, images, SVG, Canvas 2D, forms, and live video frames—is rasterized in memory and rendered directly inside any POSIX terminal (Termux, Linux console/`fbterm`, SSH, `tmux`/`screen`, WSL/WSL2, macOS, FreeBSD) using **Unicode 16.0 Octant (`2×4`)** characters, native terminal fonts, and differential ANSI updates (**Cell-Diff**).
