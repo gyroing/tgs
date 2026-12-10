@@ -63,7 +63,7 @@ See **[font_octant/README.md](font_octant/README.md)** for full installation ste
 ### One-Command Build (Termux, Linux, WSL, macOS, FreeBSD)
 
 ```sh
-git clone <YOUR_REPO_URL> tgs
+git clone https://github.com/gyroing/tgs.git tgs
 cd tgs
 
 # Option A: Auto-install platform dependencies and build everything
