@@ -1,0 +1,100 @@
+/*
+ * soie.css: what belongs to soie.slitaz.org alone, on top of slitaz.css
+ * (the SliTaz web standard, never edited here): the line under the
+ * title, the benchmark bars, the tables of numbers, the side by side
+ * shots. menu.js only closes the phone menu.
+ */
+
+/* Hero: the line under the title says the name */
+.lead p.say { color: var(--muted); font-size: 1rem; }
+
+.part h2.more { margin-top: 4rem; }
+.timeline a.src { font-size: .9rem; white-space: nowrap; }
+
+/* Benchmarks: one cell per measure, one bar per browser, the bar's
+ * width is the value */
+.bench {
+	display: grid;
+	grid-template-columns: repeat(3, minmax(0, 1fr));
+	gap: var(--gap);
+	margin-top: 1.5rem;
+}
+.chart {
+	background: var(--card);
+	border: 1px solid var(--line);
+	border-radius: var(--radius);
+	padding: 1.3rem 1.4rem;
+}
+.chart h3 { font-size: 1rem; margin: 0 0 1rem; }
+.row {
+	display: flex;
+	align-items: center;
+	margin: .55rem 0;
+	font-size: .9rem;
+}
+.row .who { width: 4.4rem; color: var(--muted); }
+.row .bar {
+	flex: 1;
+	height: 1rem;
+	background: var(--code);
+	border-radius: 3px;
+}
+.row .bar i {
+	display: block;
+	height: 1rem;
+	background: var(--muted);
+	border-radius: 3px;
+}
+.row.soie .bar i { background: var(--red); }
+.row .val {
+	width: 4.6rem;
+	text-align: right;
+	font-family: var(--mono);
+	font-size: .85rem;
+}
+
+/* Tables: the numbers to the right, Soie's in red; the frame scrolls
+ * on a phone */
+.table { overflow-x: auto; margin: 1.5rem 0; }
+.table table { margin: 0; }
+table.data th, table.data td { text-align: right; }
+table.data th:first-child, table.data td:first-child,
+table.data.text th, table.data.text td { text-align: left; }
+table.data:not(.text) td + td { white-space: nowrap; }
+table.data b.s { color: var(--link); }
+
+/* Side by side shots, the caption under each */
+.pair {
+	display: grid;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	gap: var(--gap);
+	margin: 1rem 0 .6rem;
+}
+.pair figure {
+	margin: 0;
+	background: var(--card);
+	border: 1px solid var(--line);
+	border-radius: var(--radius);
+	overflow: hidden;
+}
+.pair img {
+	display: block;
+	width: 100%;
+	height: auto;
+	border-bottom: 1px solid var(--line);
+}
+.pair figcaption {
+	text-align: center;
+	font-size: .9rem;
+	color: var(--muted);
+	padding: .55rem .5rem;
+}
+.pair figcaption b { color: var(--text); }
+.pair-title { margin-top: 2.2rem; }
+
+ul.limits { margin: 1rem 0; padding-left: 1.4rem; }
+ul.limits li { margin: .5rem 0; }
+
+@media (max-width: 860px) {
+	.bench, .pair { grid-template-columns: minmax(0, 1fr); }
+}

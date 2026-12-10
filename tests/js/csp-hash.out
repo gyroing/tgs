@@ -1,0 +1,5 @@
+error: Refused to load the script 'https://cdn.example/lib.js': it violates the Content Security Policy directive script-src
+error: Refused to run an inline script: it violates the Content Security Policy directive script-src
+log: hashed script ran number
+log: hashed handler ran
+log: dynamic external

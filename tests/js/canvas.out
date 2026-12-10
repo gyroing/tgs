@@ -1,0 +1,72 @@
+log: types function function function function function function function
+log: context true true true null TypeError
+log: size 100 60 300 150
+log: empty 0,0,0,0
+log: fill 255,0,0,255 0,0,0,0 0,0,0,0
+log: clear 0,0,0,0 255,0,0,255
+log: alpha 0,0,255,128
+log: style rgba(0, 128, 255, 0.3) #000000
+log: current #010203
+log: kept #010203
+log: defaults 1 butt miter 10 1 source-over start alphabetic 0 10px sans-serif rgba(0, 0, 0, 0) 0 true
+log: dash 4,2,1,4,2,1
+log: dash kept 6
+log: transform 0,255,0,255 0,255,0,255 0,0,0,0 2 10
+log: restore #010203 1 true
+log: reset 0,0,0,0 #000000 1
+log: evenodd 0,0,0,255 0,0,0,0
+log: nonzero 0,0,0,255
+log: in path true false false
+log: clip 0,0,0,255 0,0,0,0
+log: unclipped 0,0,0,255
+log: stroke 0,0,0,255 0,0,0,255 0,0,0,0 0,0,0,0
+log: square cap 0,0,0,255
+log: in stroke true false
+log: wide pen 0,0,0,255 0,0,0,0 0,0,0,255 0,0,0,0
+log: gradient 254,0,1,255 1,0,254,255 true true
+log: stops IndexSizeError SyntaxError IndexSizeError TypeError
+log: radial 246,246,246,255 0,0,0,255
+log: pattern 0,255,0,255 0,0,0,0 0,255,0,255 0,0,0,0
+log: no-repeat 0,255,0,255 0,0,0,0
+log: pattern errors SyntaxError TypeError
+log: draw 0,255,0,255 0,0,0,0 0,255,0,255 0,0,0,0 0,255,0,255
+log: draw errors TypeError no throw
+log: image data true 2 2 16 2
+log: put 201,102,51,100 255,0,0,255 0,255,0,255 0,0,0,0
+log: dirty 0,0,0,0 255,0,0,255 0,0,0,0
+log: get 3 3 0 100
+log: pixel errors IndexSizeError IndexSizeError InvalidStateError IndexSizeError TypeError
+log: composite 255,0,0,255 0,0,255,255 0,255,255,255 0,0,128,255 255,255,0,255 255,255,255,255 0,0,255,255
+log: source-in 0,255,0,255 0,0,0,0
+log: shadow 0,0,0,255 255,0,0,255 0,0,0,0
+log: path2d 0,0,0,255 0,0,0,255 0,0,0,255 true false
+log: round 0,0,0,255 0,0,0,0
+log: errors IndexSizeError RangeError IndexSizeError
+log: text bold 20px serif true 40 0 true true
+log: ink true true 0,0,0,255
+log: align true 0,0,0,255 0,0,0,0
+log: no text 0
+log: huge rect 255,0,0,255
+log: huge turned rect 0,255,0,255
+log: long dashes 0,0,0,255 0,0,0,0 0,0,0,0
+log: long line 0,0,0,255 0,0,0,0
+log: far shadow 0,0,255,255 0,0,0,0
+log: huge arc and font 0,0,0,255 no throw
+log: negative sizes 255,0,0,255 0,0,255,255
+log: source half out 0,0,255,255 0,0,0,0
+log: source out 0,0,0,0
+log: buffer freed in a call TypeError
+log: not a canvas false
+log: out of the tree 2em serif 0,0,0,255
+log: many fonts true true
+log: dropped canvases 120
+log: url data:image/png;base64, data:image/jpeg;base64, true
+log: before true 0
+log: pending false
+log: bad image true 0
+log: decoded true 100 18,52,86,255
+log: not decoded EncodingError
+log: image true 100 60
+log: drawn 18,52,86,255 0,0,0,0
+log: image pattern 18,52,86,255
+log: blob true image/png true

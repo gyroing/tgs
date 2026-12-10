@@ -1,0 +1,153 @@
+#include "octant_common.h"
+#include "octant_img.h"
+#include "octant_text.h"
+#include "octant_edit.h"
+
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static void make_test_bmp(uint8_t *buf, size_t *out_len) {
+    const uint32_t w = 4, h = 4;
+    const uint32_t row_bytes = 12;
+    const uint32_t px_bytes = row_bytes * h;
+    const uint32_t file_size = 54 + px_bytes;
+    memset(buf, 0, file_size);
+    buf[0] = 'B'; buf[1] = 'M';
+    buf[2] = (uint8_t)(file_size & 0xFF);
+    buf[10] = 54;
+    buf[14] = 40;
+    buf[18] = (uint8_t)w;
+    buf[22] = (uint8_t)h;
+    buf[26] = 1;
+    buf[28] = 24;
+    uint8_t *px = buf + 54;
+    for (uint32_t y = 0; y < h; y++) {
+        for (uint32_t x = 0; x < w; x++) {
+            size_t o = (size_t)y * row_bytes + (size_t)x * 3;
+            bool bright = ((x + y) & 1u) == 0;
+            px[o + 0] = bright ? 240 : 20;
+            px[o + 1] = bright ? 200 : 40;
+            px[o + 2] = bright ? 30  : 220;
+        }
+    }
+    *out_len = file_size;
+}
+
+int main(void) {
+    /* 1. OctCellGrid + Native Text + Pure-C99 Persian/Arabic Shaper */
+    OctCellGrid grid;
+    assert(oct_grid_init(&grid, 64, 16) == 0);
+    uint8_t bg[3] = {15, 25, 40};
+    uint8_t fg[3] = {240, 240, 240};
+    oct_grid_clear(&grid, ' ', fg, bg);
+
+    const char *fa_sample = "\xD8\xB3\xD9\x84\xD8\xA7\xD9\x85 soie \xD8\xAF\xD9\x86\xDB\x8C\xD8\xA7";
+    assert(oct_text_has_arabic_script(fa_sample));
+    assert(oct_text_detect_dir(fa_sample, strlen(fa_sample), OCT_DIR_AUTO) == OCT_DIR_RTL);
+
+    OctByteBuf shaped = {0};
+    assert(oct_text_reshape_arabic_utf8(fa_sample, false, true, &shaped) == 0);
+    assert(shaped.len > 4);
+    oct_buf_free(&shaped);
+
+    int rows_used = oct_text_draw_native_box(
+        &grid, 2, 1, 30, 4,
+        "Soie Terminal Browser Engine: Native terminal text + Octant 2x4 images!",
+        OCT_ALIGN_LEFT, OCT_DIR_AUTO, true, false, fg, bg, OCT_CELL_BOLD
+    );
+    assert(rows_used >= 2);
+
+    /* 2. octant_img: BMP decode + RGBA alpha-blend + all pipelines -> OctCellGrid */
+    uint8_t bmp_mem[256];
+    size_t bmp_len = 0;
+    make_test_bmp(bmp_mem, &bmp_len);
+
+    OctImgRgb decoded;
+    oct_img_init(&decoded);
+    assert(oct_img_decode_memory(bmp_mem, bmp_len, &decoded) == 0);
+    assert(decoded.w == 4 && decoded.h == 4);
+
+    OctImgOptions iopt;
+    oct_img_default_options(&iopt);
+    iopt.cols = 12;
+    iopt.rows = 6;
+    const char *specs[] = {
+        "rgb2-fast-24c", "rgb2-exact-24c", "lab-km-24c",
+        "rgb2-fast-256c", "fs-err-16c", "bayer-lin-16c",
+        "luma-1bit", "clahe-stroke-1bit"
+    };
+    for (size_t i = 0; i < sizeof(specs) / sizeof(specs[0]); i++) {
+        const OctImgSpec *sp = oct_img_find_spec(specs[i]);
+        assert(sp != NULL);
+        iopt.spec = *sp;
+        size_t uc = 0, ur = 0;
+        assert(oct_img_render_rgb_to_grid(&decoded, &iopt, &grid, 36, 1, &uc, &ur) == 0);
+        assert(uc == 12 && ur == 6);
+    }
+    oct_img_free(&decoded);
+
+    uint8_t rgba[4 * 4 * 4];
+    for (size_t i = 0; i < 16; i++) {
+        rgba[i * 4 + 0] = 255;
+        rgba[i * 4 + 1] = 0;
+        rgba[i * 4 + 2] = 0;
+        rgba[i * 4 + 3] = 128;
+    }
+    iopt.spec = *oct_img_find_spec("rgb2-fast-24c");
+    assert(oct_img_render_rgba_to_grid(rgba, 4, 4, bg, &iopt, &grid, 36, 8, NULL, NULL) == 0);
+
+    /* 3. octant_edit: IME FA ISIRI-9147 + Undo/Redo + Single-line submit + Grid Render */
+    OctEditWidget url_bar;
+    assert(oct_ed_widget_init(&url_bar, true) == 0);
+    assert(oct_ed_doc_set_text(&url_bar.doc, "https://slitaz.org", 18) == 0);
+
+    OctEdKey k_sw = {0};
+    k_sw.kind = OCT_KEY_CTRL_SPACE;
+    assert(oct_ed_widget_handle_key(&url_bar, &k_sw));
+    assert(url_bar.layout == OCT_ED_LAYOUT_FA);
+
+    OctEdKey k_fa = {0};
+    k_fa.kind = OCT_KEY_UTF8;
+    k_fa.utf8[0] = 's';
+    k_fa.utf8_len = 1;
+    assert(oct_ed_widget_handle_key(&url_bar, &k_fa));
+
+    size_t tlen = 0;
+    char *txt = oct_ed_doc_get_text(&url_bar.doc, &tlen);
+    assert(txt != NULL && strstr(txt, "\xD8\xB3") != NULL);
+    free(txt);
+
+    assert(oct_ed_doc_undo(&url_bar.doc));
+    txt = oct_ed_doc_get_text(&url_bar.doc, &tlen);
+    assert(strcmp(txt, "https://slitaz.org") == 0);
+    free(txt);
+
+    assert(oct_ed_doc_redo(&url_bar.doc));
+
+    OctEdKey k_ent = {0};
+    k_ent.kind = OCT_KEY_ENTER;
+    assert(oct_ed_widget_handle_key(&url_bar, &k_ent));
+    assert(url_bar.submitted == true);
+
+    oct_ed_widget_render_native_grid(&url_bar, &grid, 2, 14, 60, 1);
+    oct_ed_widget_free(&url_bar);
+
+    /* 4. SGR mouse escape parser */
+    OctEdKey km = {0};
+    oct_ed_parse_escape_seq("[<0;25;10M", 10, &km);
+    assert(km.kind == OCT_KEY_MOUSE && km.mouse_col == 25 && km.mouse_row == 10 && !km.mouse_release);
+
+    /* 5. Full composited ANSI output */
+    OctByteBuf frame = {0};
+    assert(oct_grid_render_ansi(&grid, OCT_COLOR_TRUE, true, false, &frame) == 0);
+    assert(frame.len > 100);
+    assert(memcmp(frame.data, "\x1b[?2026h\x1b[H", 11) == 0);
+
+    printf("ALL LIBOCTANT TESTS PASSED! (composited frame = %zu bytes)\n", frame.len);
+
+    oct_buf_free(&frame);
+    oct_grid_free(&grid);
+    return 0;
+}

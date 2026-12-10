@@ -1,0 +1,14 @@
+<!doctype html><p id=p>x</p>
+<script>
+/* the API answers as native code, the page's functions with their
+ * source; computed styles are CSSStyleDeclarations; XHR's ancestors */
+var ts = Function.prototype.toString, cs = getComputedStyle(document.body);
+function mine(a) { return a + 1; }
+console.log([ts.call(getComputedStyle), ts.call(setTimeout),
+	ts.call(Object.getOwnPropertyDescriptor(Node.prototype, 'firstChild').get),
+	ts.call(ts), String(HTMLDivElement), ts.call(mine)].join(' | '));
+console.log([getComputedStyle.length, Object.prototype.toString.call(cs),
+	cs instanceof CSSStyleDeclaration, cs.display, JSON.stringify(cs.cssText),
+	new XMLHttpRequest() instanceof XMLHttpRequestEventTarget,
+	new XMLHttpRequest().upload instanceof XMLHttpRequestUpload].join(' | '));
+</script>

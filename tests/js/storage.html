@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<title>Storage: keys as properties, quota, removal</title>
+<script>
+for (const s of [localStorage, sessionStorage]) {
+	s.clear();
+	s.setItem('a', 1);
+	s.b = 'été';
+	s.setItem('a', 2);
+	console.log(s.length, s.getItem('a'), s.b, s.key(1), s.getItem('none'));
+	console.log(Object.keys(s).join(), 'a' in s, 'z' in s, 'getItem' in s,
+		JSON.stringify(s));
+	const k = [];
+	for (const x in s)
+		if (Object.hasOwn(s, x))
+			k.push(x);
+	console.log(k.join());
+	try {
+		s.setItem('big', 'x'.repeat(6 << 20));
+	} catch (e) {
+		console.log(e.name, e.code, s.length);
+	}
+	delete s.a;
+	s.removeItem('none');
+	console.log(s.length, s.a, Object.keys(s).join());
+	s.clear();
+	console.log(s.length);
+}
+</script>

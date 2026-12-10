@@ -1,0 +1,640 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+	<meta charset="utf-8" />
+	<meta name="viewport" content="width=device-width, initial-scale=1" />
+	<title>Soie 매뉴얼</title>
+	<link rel="stylesheet" type="text/css" href="../slitaz-doc.css" />
+	<script type="text/javascript" src="../slitaz-doc.js"></script>
+</head>
+<body>
+
+<header>
+	<h1>Soie 매뉴얼</h1>
+</header>
+
+<!-- Start content -->
+<div id="content">
+
+<h2>가벼운 웹 엔진과 브라우저</h2>
+
+<p>
+	Soie는 i486부터 x86_64까지, 오래되고 사양이 낮은 시스템을 위해 C99로 작성한
+	HTML·CSS 렌더링 엔진입니다. 툴킷을 쓰지 않으며 핵심부에 JavaScript가
+	없습니다. HTML은 WHATWG 명세대로 파싱하고, CSS 캐스케이드, flexbox, grid,
+	표, SVG, 웹 글꼴을 지원합니다. 확장 모듈로 쿠키, 콘텐츠 차단, WebP 이미지,
+	JavaScript(QuickJS), 오디오와 비디오(FFmpeg, ALSA)를 추가합니다.
+</p>
+<p>
+	<code>xsoie</code>는 이 엔진으로 만든 기준 브라우저입니다. 순수 Xlib
+	프로그램이며, 주소 표시줄과 다른 막대는 Soie가 직접 그리는 작은 HTML
+	페이지입니다. HTTPS, 양식, 방문 기록, 쿠키, 스크립트, 비디오를 지원합니다. 이
+	매뉴얼은 주로 xsoie를 다루며, 도구 모음의 다른 프로그램과 엔진을 내장하려는 개발자를 위한 짧은 안내도 포함합니다. Soie 0.1.11을 기준으로
+	합니다.
+</p>
+
+<ul class="toc">
+	<li><a href="#install">설치</a></li>
+	<li><a href="#programs">프로그램</a></li>
+	<li><a href="#xsoie">xsoie 실행</a></li>
+	<li><a href="#window">창</a></li>
+	<li><a href="#address">주소 표시줄</a></li>
+	<li><a href="#keys">키보드와 마우스</a></li>
+	<li><a href="#forms">텍스트, 입력란, 목록</a></li>
+	<li><a href="#find">페이지에서 찾기</a></li>
+	<li><a href="#settings">about:settings</a></li>
+	<li><a href="#downloads">다운로드</a></li>
+	<li><a href="#logins">HTTP 로그인</a></li>
+	<li><a href="#privacy">쿠키, 차단, 개인정보 보호</a></li>
+	<li><a href="#media">오디오와 비디오</a></li>
+	<li><a href="#files">파일과 환경 변수</a></li>
+	<li><a href="#wsoie">wsoie(Wayland)</a></li>
+	<li><a href="#gsoie">gsoie(GTK)</a></li>
+	<li><a href="#render">soie-render</a></li>
+	<li><a href="#debug">버그 보고와 디버깅</a></li>
+	<li><a href="#embed">엔진 내장</a></li>
+	<li><a href="#limits">알려진 제한 사항</a></li>
+	<li><a href="#about">정보</a></li>
+</ul>
+
+<!-- Install -->
+<h3 id="install">설치</h3>
+<p>
+	SliTaz에서 엔진과 도구는 <code>soie</code> 패키지에 들어 있습니다. X11
+	브라우저는 <code>xsoie</code>에 있으며, xsoie 플레이버의 브라우저입니다. GTK
+	위젯, <code>gsoie</code>, 번역은 <code>soie-gtk</code>에 있습니다.
+</p>
+<pre>
+# spk-add xsoie
+</pre>
+<p>
+	확장 기능은 <code>/usr/lib/soie/ext</code>에 설치되는 모듈(<code>.so</code>
+	파일)입니다.
+</p>
+<table class="opts">
+	<tr><th>모듈</th><th>기능</th></tr>
+	<tr><td>cookies.so</td><td>쿠키 저장소.</td></tr>
+	<tr><td>block.so</td><td>호스트 이름 기준 콘텐츠 차단.</td></tr>
+	<tr><td>webp.so</td><td>WebP 이미지.</td></tr>
+	<tr><td>script.so</td><td>JavaScript(QuickJS).</td></tr>
+	<tr><td>media.so</td><td>오디오와 비디오(FFmpeg, ALSA). 페이지가 처음으로
+		오디오나 비디오를 요청할 때만 로드됩니다.</td></tr>
+</table>
+<p>
+	브라우저는 확장 기능 없이도 동작하지만, 이때는 쿠키, 스크립트, 비디오가
+	없습니다. 글꼴은 <code>/usr/share/fonts</code>,
+	<code>/usr/local/share/fonts</code>, <code>~/.fonts</code>,
+	<code>~/.local/share/fonts</code>를 검색해 찾으며, Fontconfig는 사용하지
+	않습니다.
+</p>
+
+<!-- Programs -->
+<h3 id="programs">프로그램</h3>
+<table class="opts">
+	<tr><th>프로그램</th><th>설명</th></tr>
+	<tr><td><a href="#xsoie">xsoie</a></td><td>툴킷 없는 X11용 브라우저. 메뉴
+		항목: "Soie Mini Browser".</td></tr>
+	<tr><td><a href="#wsoie">wsoie</a></td><td>함께 빌드된 경우 사용할 수 있는 Wayland용 브라우저. 메뉴 항목: "Soie Mini Browser (Wayland)".</td></tr>
+	<tr><td><a href="#gsoie">gsoie</a></td><td>Toile도 사용하는 Soie 위젯
+		SoieView로 만든, 탭을 지원하는 작은 GTK 3 브라우저.</td></tr>
+	<tr><td><a href="#render">soie-render</a></td><td>명령줄 렌더러: DOM, 계산된
+		스타일, 박스 트리를 보여 주거나 PNG 이미지를 만듭니다.</td></tr>
+</table>
+
+<!-- xsoie -->
+<h3 id="xsoie">xsoie 실행</h3>
+<pre>
+$ xsoie [-s] [-w WIDTH] [-H HEIGHT] [-o out.png] [URL]
+</pre>
+<table class="opts">
+	<tr><td>URL</td><td>열 페이지. 지정하지 않으면
+		<a href="#settings">about:settings</a>의 시작 페이지를, 설정되어 있지
+		않으면 <code>about:soie</code>를 엽니다.</td></tr>
+	<tr><td>-s</td><td>이 창에서 스크립트 끄기.</td></tr>
+	<tr><td>-w WIDTH, -H HEIGHT</td><td>창 크기(기본값
+		1024x768).</td></tr>
+	<tr><td>-o out.png</td><td>창 없이 페이지를 불러와 리소스와 스크립트를
+		기다린 뒤, 페이지 영역(높이에서 34 px 도구 모음을 뺀 부분)의 PNG를
+		만듭니다. 이 모드는 사용자 설정이 아닌 기본 설정을 사용합니다.</td></tr>
+</table>
+<p>
+	다른 옵션을 주면 사용법을 출력하고 종료 코드 2로 끝납니다. 예:
+</p>
+<pre>
+$ xsoie https://www.slitaz.org/
+$ xsoie -s /home/tux/notes.html
+$ xsoie -w 1280 -H 800 -o slitaz.png https://www.slitaz.org/
+</pre>
+<p>
+	Ctrl+N은 새 창을 엽니다. 창마다 별도의 xsoie 프로세스이므로, 비정상 종료되어도
+	창 하나만 닫힙니다. xsoie에는 탭이 없습니다.
+</p>
+
+<!-- Window -->
+<h3 id="window">창</h3>
+<ul>
+	<li><strong>도구 모음</strong>: 뒤로(&#9664;), 앞으로(&#9654;), 새로 고침(&#8635;), 주소 입력란, <code>about:settings</code>를 여는
+		&#9881; 버튼.</li>
+	<li><strong>스크롤 막대</strong>: 페이지가 창보다 길면 오른쪽에 나타나는 얇은
+		막대. 손잡이를 끌거나, 막대의 빈 곳을 눌러 한 페이지씩 위아래로
+		스크롤합니다.</li>
+	<li><strong>상태 줄</strong>: 왼쪽 아래. 포인터 아래의 링크, 로딩 개수("Loading (N)..."), 스크립트 경고, 다운로드 메시지를 보여 줍니다.</li>
+	<li><strong>찾기 막대</strong>: 마찬가지로 왼쪽 아래에 있으며, Ctrl+F로
+		엽니다.</li>
+</ul>
+<p>
+	설정에서 색상을 지정하지 않으면 페이지와 막대는 데스크톱의 어두운 테마나
+	밝은 테마를 따릅니다(<a href="#files">파일과 환경 변수</a> 참고). xsoie는 창이
+	포커스를 받을 때마다 테마를 다시 확인합니다. X 서버가 같은 시스템에서 실행되면 MIT-SHM 공유 메모리를 사용합니다. 32, 24, 16, 15비트 디스플레이와
+	8비트 컬러맵에서 동작합니다. 창 클래스는 <code>xsoie</code>,
+	<code>Xsoie</code>입니다. xsoie 인터페이스는 영어로만 제공됩니다.
+</p>
+<p>
+	내장 페이지: <code>about:soie</code>(홈), <code>about:settings</code>,
+	<code>about:auth</code>(로그인), <code>about:blank</code>.
+</p>
+
+<!-- Address -->
+<h3 id="address">주소 표시줄</h3>
+<p>
+	Ctrl+L, F6 또는 클릭으로 주소 표시줄에 포커스를 둡니다. 이때 주소가 선택되어
+	있어, 처음 입력하는 키가 주소를 대체합니다. Enter는 입력한 내용을 불러오고,
+	Escape는 현재 주소로 되돌립니다. 입력한 텍스트는 다음과 같이 해석합니다.
+</p>
+<table class="opts">
+	<tr><td><code>://</code>가 있거나 <code>about:</code>으로
+		시작</td><td>그대로 불러옵니다.</td></tr>
+	<tr><td><code>/</code>로 시작</td><td>로컬 파일. <code>#</code>,
+		<code>?</code>, <code>%</code>도 파일 이름의 일부입니다.</td></tr>
+	<tr><td>점이나 콜론이 있는 한 단어, 또는
+		<code>localhost</code></td><td><code>https://</code>로 엽니다.</td></tr>
+	<tr><td>그 밖의 모든 입력</td><td>검색. 설정의 검색 URL을 사용하며, 없으면
+		<code>$SOIE_SEARCH</code>(<code>%s</code> 자리에 검색어가 들어가는 URL),
+		그것도 없으면 DuckDuckGo Lite를 사용합니다.</td></tr>
+</table>
+<pre>
+/usr/share/doc/index.html       -&gt; file:///usr/share/doc/index.html
+hg.slitaz.org                   -&gt; https://hg.slitaz.org
+localhost:631                   -&gt; https://localhost:631
+slitaz iso                      -&gt; 검색
+</pre>
+
+<!-- Keys -->
+<h3 id="keys">키보드와 마우스</h3>
+<table class="opts">
+	<tr><th>키</th><th>동작</th></tr>
+	<tr><td>Ctrl+L, F6</td><td>주소 표시줄</td></tr>
+	<tr><td>Ctrl+N</td><td>about:soie로 새 창</td></tr>
+	<tr><td>Ctrl+Q, Ctrl+W</td><td>창 닫기</td></tr>
+	<tr><td>F5, Ctrl+R</td><td>새로 고침</td></tr>
+	<tr><td>Alt+Left, Alt+Right</td><td>뒤로, 앞으로</td></tr>
+	<tr><td>Backspace</td><td>입력란에 포커스가 없을 때 뒤로</td></tr>
+	<tr><td>Ctrl+F</td><td>찾기 막대</td></tr>
+	<tr><td>F3, Shift+F3</td><td>다음, 이전 일치 항목</td></tr>
+	<tr><td>Ctrl+plus(또는 =), Ctrl+minus</td><td>확대, 축소(한 단계에
+		10%)</td></tr>
+	<tr><td>Ctrl+0</td><td>설정의 확대/축소 비율로 되돌리기</td></tr>
+	<tr><td>Ctrl+C</td><td>포커스가 있는 주소, 입력란의 선택 영역, 또는 선택한
+		페이지 텍스트 복사</td></tr>
+	<tr><td>Ctrl+X</td><td>포커스가 있는 페이지 입력란의 선택 영역
+		잘라내기</td></tr>
+	<tr><td>Ctrl+V</td><td>클립보드 붙여넣기</td></tr>
+	<tr><td>Shift+Insert</td><td>기본 선택 영역(primary selection)
+		붙여넣기</td></tr>
+	<tr><td>Ctrl+A</td><td>페이지 텍스트 전체 선택(입력란에서는 입력란 전체)</td></tr>
+	<tr><td>위/아래 화살표</td><td>40 px씩 스크롤</td></tr>
+	<tr><td>Page Up, Page Down, Space</td><td>한 페이지씩 스크롤</td></tr>
+	<tr><td>Home, End</td><td>페이지 맨 위, 맨 아래</td></tr>
+	<tr><td>F12</td><td>버그 보고용으로 페이지 저장(<a href="#debug">디버깅</a>
+		참고)</td></tr>
+	<tr><td>Ctrl+Shift+J</td><td><code>$SOIE_DEBUG_JS</code>로 지정한 스크립트
+		파일을 페이지에서 실행</td></tr>
+</table>
+<p>
+	페이지의 스크립트가 처리하는 키는 페이지가 먼저 받습니다. Ctrl, Alt, Meta와
+	함께 누른 키 중 페이지가 처리하지 않는 키는 브라우저 단축키로 넘어갑니다.
+</p>
+<table class="opts">
+	<tr><th>마우스</th><th>동작</th></tr>
+	<tr><td>왼쪽 클릭</td><td>링크 따라가기, 버튼 누르기, 입력란에 포커스.
+		비디오를 클릭하면 재생하거나 일시 정지합니다.</td></tr>
+	<tr><td>끌기, 더블 클릭, 세 번 클릭</td><td>텍스트, 단어, 블록 선택.
+		Shift+클릭으로 선택을 넓힙니다. 선택한 내용은 기본 선택 영역이
+		됩니다.</td></tr>
+	<tr><td>가운데 클릭</td><td>링크에서: 새 창으로 열기. 텍스트 입력란이나 주소
+		표시줄에서: 기본 선택 영역 붙여넣기.</td></tr>
+	<tr><td>휠</td><td>한 칸에 60 px 스크롤. 포인터 아래의 스크롤 영역(프레임,
+		overflow가 auto나 scroll인 요소)을 먼저 스크롤하고, 그다음
+		페이지를 스크롤합니다.</td></tr>
+	<tr><td>8번, 9번 버튼</td><td>뒤로, 앞으로</td></tr>
+</table>
+<p>
+	<code>target="_blank"</code> 링크, 그리고 클릭이나 키 입력 뒤에 호출한
+	<code>window.open()</code>은 새 창을 엽니다. 스크립트가 스스로(예: 타이머로)
+	여는 팝업은 무시합니다.
+</p>
+
+<!-- Forms -->
+<h3 id="forms">텍스트, 입력란, 목록</h3>
+<p>
+	텍스트 입력란은 다른 브라우저와 똑같이 동작합니다. 클릭하면 커서가 놓이고,
+	Shift와 화살표 키, Home, End로 텍스트를 선택합니다. Ctrl과 화살표 키로 단어
+	단위로 이동하며, Ctrl+Backspace나 Ctrl+Delete로 단어를 지웁니다. 입력하거나
+	붙여 넣은 텍스트는 선택 영역을 대체합니다. textarea에서는 Enter로 줄을 바꾸고,
+	위아래 화살표 키로 화면에 보이는 줄 사이를 이동합니다. 한 줄 입력란에서는
+	Enter로 양식을 보냅니다. Escape는 입력란에서 포커스를 뺍니다. Ctrl+C와
+	Ctrl+X는 비밀번호를 절대 복사하지 않습니다.
+</p>
+<p>
+	드롭다운 <code>&lt;select&gt;</code>를 클릭하면 선택지 목록이 열립니다. 화살표
+	키, Home, End, Page Up, Page Down으로 목록에서 이동하고, Enter, Space, Tab, F4
+	또는 클릭으로 선택합니다. Escape를 누르거나 목록 밖을 클릭하면 닫힙니다.
+	글자를 입력하면 그 글자로 시작하는 선택지로 이동합니다. select에 포커스가
+	있고 목록이 닫혀 있으면 화살표 키와 글자로 값을 바로 바꾸며, Space, Enter,
+	F4, Alt+Down으로 목록을 엽니다.
+</p>
+<p>
+	양식은 GET이나 POST(urlencoded)로 보냅니다. 파일 업로드는 지원하지
+	않습니다.
+</p>
+
+<!-- Find -->
+<h3 id="find">페이지에서 찾기</h3>
+<p>
+	Ctrl+F로 찾기 막대를 엽니다. 입력하는 대로 페이지를 검색하며, 막대에 "n of
+	m"이나 "not found"가 표시됩니다. 현재 일치 항목은 주황색으로 강조되고 화면에
+	보이도록 스크롤됩니다. Enter는 다음 일치 항목으로, Shift+Enter는 이전 일치
+	항목으로 이동하고, Escape는 막대를 닫습니다. ASCII 영문자는 대소문자를
+	구분하지 않습니다. 일치 항목이 두 요소나 두 줄에 걸치지는 않습니다.
+</p>
+
+<!-- Settings -->
+<h3 id="settings">about:settings</h3>
+<p>
+	&#9881; 버튼으로 설정 페이지를 엽니다. 주소 표시줄에
+	<code>about:settings</code>를 입력해도 됩니다. 웹 페이지는 이 페이지를 열거나
+	이 페이지로 데이터를 보낼 수 없습니다. Save는 설정을
+	<code>~/.config/soie/settings</code>(XDG_CONFIG_HOME이 설정되어 있으면 <code>$XDG_CONFIG_HOME/soie/settings</code>)에 기록합니다.
+</p>
+<table class="opts">
+	<tr><th>설정</th><th>키와 값</th></tr>
+	<tr><td>Start page</td><td><code>home=</code> http://, https://, file:///,
+		about: URL. 비어 있으면 about:soie.</td></tr>
+	<tr><td>Search with</td><td><code>search=</code> <code>%s</code>가 정확히 하나
+		있는 http(s) URL. 비어 있으면 <code>$SOIE_SEARCH</code> 또는 DuckDuckGo
+		Lite.</td></tr>
+	<tr><td>JavaScript</td><td><code>scripts=</code> 1(기본값) 또는
+		0</td></tr>
+	<tr><td>Colours</td><td><code>colors=</code> system(기본값), light,
+		dark</td></tr>
+	<tr><td>Zoom</td><td><code>zoom=</code> 30~300, 퍼센트 단위(기본값
+		100)</td></tr>
+	<tr><td>Cookies</td><td><code>cookies=</code> all, no-third-party(기본값),
+		none</td></tr>
+	<tr><td>Block the hosts of my list</td><td><code>block=</code> 1(기본값) 또는
+		0</td></tr>
+	<tr><td>Save files in</td><td><code>downloads=</code> 절대 경로의 폴더. 비어
+		있으면 <code>$XDG_DOWNLOAD_DIR</code> 또는
+		<code>~/Downloads</code>.</td></tr>
+</table>
+<p>
+	파일에는 한 줄에 <code>key=value</code> 하나씩 적으며, <code>#</code>은 주석의
+	시작입니다. 직접 편집해도 됩니다. 잘못된 값은 무시하고 기본값을
+	유지합니다.
+</p>
+<pre>
+# Soie's settings, written by about:settings
+home=https://www.slitaz.org/
+search=https://lite.duckduckgo.com/lite/?q=%s
+scripts=1
+cookies=no-third-party
+colors=system
+zoom=100
+block=1
+downloads=
+</pre>
+<p>
+	"Clear the cookies and logins" 버튼은 모든 쿠키와 HTTP 로그인 정보를
+	삭제합니다. 스크립트와 쿠키 설정은 다음에 불러오는 페이지부터 적용됩니다.
+	다른 창은 열릴 때 설정을 읽습니다.
+</p>
+
+<!-- Downloads -->
+<h3 id="downloads">다운로드</h3>
+<p>
+	일부 파일은 페이지로 표시하지 않습니다: 압축 파일, ISO 이미지,
+	<code>Content-Disposition: attachment</code>로 보낸 파일, 그리고 텍스트,
+	이미지, HTML, XML, JSON, JavaScript가 아닌 모든 형식. 이런 파일은
+	다운로드되며, 화면의 페이지는 그대로 남습니다. 파일은 설정의 폴더, 없으면
+	<code>$XDG_DOWNLOAD_DIR</code>, 그것도 없으면 <code>~/Downloads</code>(필요하면
+	생성)에 저장됩니다. 파일 이름은 서버가 지정한 이름을 쓰며, 없으면 URL에서 가져옵니다.
+	같은 이름이 이미 있으면 번호가 붙습니다. 예: <code>file-1.iso</code>. 수신 데이터는 도착하는 즉시 <code>~/.cache/soie</code>의 임시 파일에 기록되므로, 큰 ISO도
+	RAM을 채우지 않습니다. 상태 줄에 "Downloading to ..."가 표시된 뒤 "Saved to
+	..." 또는 "Download failed: ..."가 표시됩니다.
+</p>
+
+<!-- Logins -->
+<h3 id="logins">HTTP 로그인</h3>
+<p>
+	페이지가 HTTP Basic 로그인을 요청하면(<code>localhost:631</code>의 CUPS
+	페이지, 공유기 등) Soie는 사용자 이름과 비밀번호 입력 양식이 있는
+	<code>about:auth</code>를 보여 줍니다. 다른 호스트에 암호화되지 않은 http로
+	접속하는 경우, 비밀번호가 암호화되지 않고 전송된다고 경고합니다. 로그인
+	정보는 브라우저를 닫을 때까지 메모리에 보관되며 해당 서버에만 보냅니다.
+	서버가 거부하면 양식이 다시 나타납니다. 취소하면 서버의 401 페이지가
+	표시됩니다. Basic만 지원하며, Digest와 Kerberos는 지원하지 않습니다.
+</p>
+
+<!-- Privacy -->
+<h3 id="privacy">쿠키, 차단, 개인정보 보호</h3>
+<ul>
+	<li><strong>쿠키</strong>: 영구 쿠키는
+		<code>~/.local/share/soie/cookies.txt</code>(Netscape 형식, 모드 0600)에
+		보관하고, 세션 쿠키는 메모리에만 둡니다. 기본적으로 제3자 쿠키는 주고받는
+		양쪽 모두 거부합니다.</li>
+	<li><strong>콘텐츠 차단</strong>: block.so는
+		<code>~/.config/soie/block.txt</code>나 <code>$SOIE_BLOCK</code>으로 지정한
+		파일을 읽습니다. 한 줄에 호스트 하나씩 적는 hosts 형식 목록이며, 흔히 쓰는
+		<code>0.0.0.0 host</code> 목록도 그대로 쓸 수 있습니다. 목록의 호스트는
+		하위 도메인도 차단합니다. 페이지의 리소스만 차단하며, 사용자가 요청한
+		페이지 자체는 차단하지 않습니다. 목록이 없으면 아무것도 차단하지
+		않습니다.</li>
+	<li><strong>localStorage</strong>: 사이트마다 파일 하나씩
+		<code>~/.local/share/soie/storage/</code>에 보관합니다.
+		<code>$SOIE_STORAGE</code>로 위치를 바꿀 수 있으며, 빈 값이면
+		localStorage를 메모리에만 둡니다.</li>
+	<li><strong>HTTP 캐시</strong>: 메모리에만 두며 디스크에는 저장하지 않습니다.
+		방문하는 사이트별로 분리됩니다.</li>
+	<li><strong>사설 네트워크 보호</strong>: 외부 웹 페이지는 로컬 네트워크나 이
+		시스템(공유기, 프린터, 로컬 서버)에 접근할 수 없습니다. 로컬 네트워크의
+		페이지는 이 시스템에 접근할 수 없습니다. 사용자가 직접 입력한 주소와
+		따라간 링크는 제한하지 않습니다.</li>
+	<li><strong>로컬 파일</strong>: 웹 페이지는 <code>file://</code> URL을 절대 열
+		수 없습니다. 사용자와 로컬 페이지만 열 수 있습니다.</li>
+</ul>
+<p>
+	요청에는 로케일(<code>LC_ALL</code>, <code>LC_MESSAGES</code>,
+	<code>LANG</code>)에서 가져온 <code>Accept-Language</code> 헤더를 보냅니다.
+</p>
+
+<!-- Media -->
+<h3 id="media">오디오와 비디오</h3>
+<p>
+	오디오와 비디오에는 media.so가 필요합니다. 비디오는 클릭해야만 재생되며,
+	<code>autoplay</code>는 무시하므로 비디오가 많은 페이지도 가볍게 유지됩니다.
+	일반 파일(mp4, webm, ogg, mp3, wav, flac 등)은 바로 재생합니다. YouTube 같은
+	스트리밍 사이트는 Media Source Extensions로 재생합니다. 지원 코덱은 H.264, VP8,
+	AAC, Opus, Vorbis, FLAC, MP3, AC-3입니다. VP9, AV1, HEVC는 거부하므로 사이트가
+	H.264로 전환합니다. 소리는 PulseAudio 없이 ALSA로 바로 보냅니다. 느린 시스템에서는 프레임을 건너뛰어 재생 시간을 맞춥니다.
+</p>
+<table class="opts">
+	<tr><td>SOIE_AUDIO=none</td><td>소리 없이 재생.</td></tr>
+	<tr><td>SOIE_AUDIO=hw:0</td><td>이 ALSA 장치 사용.</td></tr>
+</table>
+<p>
+	iframe은 페이지를 표시하지만 스크립트는 실행하지 않습니다. iframe은 스크롤해서
+	화면에 보일 때만 불러옵니다.
+</p>
+
+<!-- Files -->
+<h3 id="files">파일과 환경 변수</h3>
+<table class="opts">
+	<tr><th>파일</th><th>용도</th></tr>
+	<tr><td>~/.config/soie/settings</td><td>설정(about:settings)</td></tr>
+	<tr><td>~/.config/soie/block.txt</td><td>차단 목록</td></tr>
+	<tr><td>~/.local/share/soie/cookies.txt</td><td>쿠키</td></tr>
+	<tr><td>~/.local/share/soie/storage/</td><td>localStorage</td></tr>
+	<tr><td>~/.cache/soie/</td><td>비정상 종료 보고서, busy.log, F12로 저장한
+		페이지, 진행 중인 다운로드</td></tr>
+	<tr><td>~/Downloads</td><td>다운로드한 파일(기본값)</td></tr>
+	<tr><td>/usr/lib/soie/ext/</td><td>확장 기능</td></tr>
+</table>
+<table class="opts">
+	<tr><th>변수</th><th>설명</th></tr>
+	<tr><td>SOIE_SEARCH</td><td>설정에 검색 URL이 없을 때 쓰는,
+		<code>%s</code>가 있는 검색 URL.</td></tr>
+	<tr><td>SOIE_EXT_DIR</td><td>이 폴더에서 확장 기능을 불러옵니다. 지정하지
+		않으면 소스 트리에서 실행할 때는 트리의 <code>ext/</code>를, 그 밖에는
+		설치된 확장 기능을 사용합니다.</td></tr>
+	<tr><td>SOIE_BLOCK</td><td>차단 목록 파일.</td></tr>
+	<tr><td>SOIE_STORAGE</td><td>localStorage 폴더. 빈 값이면 메모리에만
+		보관.</td></tr>
+	<tr><td>SOIE_COOKIES</td><td>빈 값이면 쿠키를 메모리에만 보관.</td></tr>
+	<tr><td>SOIE_AUDIO</td><td><code>none</code> 또는 ALSA 장치.</td></tr>
+	<tr><td>XDG_DOWNLOAD_DIR</td><td>다운로드 폴더.</td></tr>
+	<tr><td>XDG_CONFIG_HOME, XDG_CACHE_HOME</td><td>설정과 캐시의 기본
+		폴더.</td></tr>
+	<tr><td>GTK_THEME</td><td>이름에 "dark"가 들어 있으면 페이지가 어두워집니다.
+		지정하지 않으면 xsoie는 gtk-3.0과 gtk-4.0의 <code>settings.ini</code>
+		파일에서 <code>gtk-theme-name</code>과
+		<code>gtk-application-prefer-dark-theme</code>를 읽습니다. 사용자 파일을
+		먼저, 그다음 시스템 파일(<code>/etc/xdg</code>)을 읽습니다.</td></tr>
+	<tr><td>SOIE_DEBUG, SOIE_DEBUG_JS, ...</td><td><a href="#debug">디버깅</a>
+		참고.</td></tr>
+</table>
+
+<!-- wsoie -->
+<h3 id="wsoie">wsoie(Wayland)</h3>
+<pre>
+$ wsoie [-s] [-w WIDTH] [-H HEIGHT] [-o out.png] [URL]
+</pre>
+<p>
+	wsoie는 Wayland 컴포지터에서 동작하는 같은 브라우저입니다. 막대, 키, 설정,
+	파일이 xsoie와 같습니다. 제목 표시줄은 컴포지터가 그립니다. 키는 xkbcommon을
+	통해 컴포지터의 키맵을 쓰며, 데드 키와 조합 키도 지원합니다. xsoie와 다른
+	점: 클립보드(Ctrl+C, Ctrl+V)는 동작하지만 기본 선택 영역이 없어, 선택만으로는
+	복사되지 않고 가운데 버튼으로 붙여 넣을 수 없습니다. 또한 창에 아이콘이
+	없습니다. 메뉴 항목은 "Soie Mini Browser (Wayland)"입니다. LXDE와 Openbox 세션에서는
+	숨겨지며, 이때는 xsoie를 사용합니다.
+</p>
+
+<!-- gsoie -->
+<h3 id="gsoie">gsoie(GTK)</h3>
+<pre>
+$ gsoie [URL...]
+</pre>
+<p>
+	gsoie는 Toile이 쓰는 위젯 SoieView로 만든, 탭을 지원하는 작은 GTK 3
+	브라우저입니다. 명령줄의 URL마다 탭을 하나씩 열며, URL이 없으면
+	<code>about:soie</code>를 엽니다. 창에는 뒤로, 앞으로, 새로 고침 버튼, 주소
+	입력란(URL, 경로 또는 검색어), 상태 줄이 있습니다. 상태 줄은 포인터 아래의
+	링크와 다운로드 진행 상황을 보여 주며, 다운로드한 파일은
+	<code>$XDG_DOWNLOAD_DIR</code>이나 <code>~/Downloads</code>에 저장됩니다.
+	스크립트 경고는 대화 상자로 표시합니다. gsoie에는
+	<code>about:settings</code>가 없습니다.
+</p>
+<table class="opts">
+	<tr><td>Ctrl+T</td><td>새 탭</td></tr>
+	<tr><td>Ctrl+W</td><td>탭 닫기(마지막 탭이면 창 닫기)</td></tr>
+	<tr><td>Ctrl+Q</td><td>종료</td></tr>
+	<tr><td>Ctrl+L</td><td>주소 입력란</td></tr>
+	<tr><td>Ctrl+R, F5</td><td>새로 고침</td></tr>
+	<tr><td>Alt+Left, Alt+Right</td><td>뒤로, 앞으로</td></tr>
+	<tr><td>Ctrl+plus, Ctrl+minus, Ctrl+0</td><td>확대, 축소,
+		100%</td></tr>
+	<tr><td>링크에서 가운데 클릭, Ctrl+클릭</td><td>새 탭에서
+		열기</td></tr>
+	<tr><td>오른쪽 클릭</td><td>메뉴: 새 탭에서 링크 열기, 뒤로, 앞으로, 새로 고침,
+		복사, 링크 주소 복사, 이미지 주소 복사, 붙여넣기</td></tr>
+</table>
+<p>
+	오른쪽 클릭 메뉴와 내장 페이지(오류, 로그인, 다운로드)는 로케일을 따르며, 프랑스어가
+	첫 번째 번역입니다. 페이지는 GTK 테마를 따르며, gsoie 실행 중에 테마를 바꿔도
+	반영됩니다. 다른 탭 뒤에 가려진 탭은 CPU를 아끼기 위해 스크립트 실행을
+	늦춥니다.
+</p>
+
+<!-- soie-render -->
+<h3 id="render">soie-render</h3>
+<pre>
+$ soie-render [options] FILE|-
+</pre>
+<p>
+	soie-render는 테스트, 스크립트, 스크린숏을 위해 창 없이 로컬 페이지(또는
+	표준 입력)를 렌더링합니다. <code>file://</code> 리소스만 읽으며 네트워크는
+	사용하지 않습니다.
+</p>
+<table class="opts">
+	<tr><td>-d</td><td>DOM 트리 출력(기본값).</td></tr>
+	<tr><td>-c CHARSET</td><td>전송 계층에서 받은 문자 집합. 문자 집합 감지를
+		건너뜁니다.</td></tr>
+	<tr><td>-f CONTEXT</td><td>CONTEXT 요소 안의 조각으로 파싱.</td></tr>
+	<tr><td>-s</td><td>스크립트 플래그 켜기(<code>&lt;noscript&gt;</code>를 원시
+		텍스트로).</td></tr>
+	<tr><td>-p PROPS</td><td>쉼표로 구분한 계산된 속성 출력.</td></tr>
+	<tr><td>-l</td><td>박스 트리와 그 위치·크기 출력.</td></tr>
+	<tr><td>-o FILE.png</td><td>뷰포트를 PNG로 렌더링. -a와 함께 쓰면 페이지
+		전체(최대 65536행)를 렌더링.</td></tr>
+	<tr><td>-w WIDTH, -H HEIGHT</td><td>뷰포트 크기(1024x768).</td></tr>
+	<tr><td>-D</td><td>prefers-color-scheme: dark.</td></tr>
+	<tr><td>-S</td><td>테스트에서 쓰는 대체 글꼴(모든 문자 폭 0.5em).</td></tr>
+	<tr><td>-b URL</td><td>기준 URL(기본값: 파일의 file:// URL).</td></tr>
+	<tr><td>-r DIR</td><td>문서 루트: <code>file:///P</code>는
+		<code>DIR/P</code>를 읽습니다.</td></tr>
+	<tr><td>-j</td><td>페이지의 스크립트(및 타이머, 최대 2초) 실행.
+		script.so가 필요합니다.</td></tr>
+	<tr><td>-T MS</td><td>스크립트에 주는 시간(밀리초).</td></tr>
+	<tr><td>-x MODULE</td><td>확장 모듈 불러오기. 여러 번 쓸 수 있습니다.</td></tr>
+	<tr><td>-X</td><td>설치된 확장 기능 불러오기.</td></tr>
+	<tr><td>-V</td><td>라이브러리 버전 출력.</td></tr>
+</table>
+<pre>
+$ soie-render page.html                        # DOM
+$ soie-render -p display,color,margin-top page.html
+$ soie-render -l -w 800 page.html               # 박스
+$ soie-render -o page.png -a page.html          # 페이지 전체
+$ soie-render -X -j page.html                   # 스크립트 포함
+</pre>
+
+<!-- Debug -->
+<h3 id="debug">버그 보고와 디버깅</h3>
+<ul>
+	<li><strong>비정상 종료</strong>: 비정상 종료되면 페이지, 마지막 이벤트,
+		백트레이스가 담긴 <code>~/.cache/soie/crash-PID.txt</code>를 기록합니다.
+		<code>/usr/bin/gdb</code>가 있으면 모든 스레드의 백트레이스도 들어갑니다(<code>SOIE_NO_GDB=1</code>이면 생략). 보고서에 이 파일을 첨부하세요.</li>
+	<li><strong>멈춤</strong>: 창을 1초 이상 막은 작업마다
+		<code>~/.cache/soie/busy.log</code>에 한 줄씩 기록합니다. 이 로그는 디버깅을
+		켜지 않아도 남으며, 쿼리를 뺀 주소를 담습니다. 64 KB를 넘으면 이전 로그는
+		<code>busy.log.old</code>가 됩니다.</li>
+	<li><strong>F12</strong>: 스크립트 실행 후 상태의 페이지를
+		<code>~/.cache/soie</code>에 <code>page-TIME.html</code>과 같은 위치의
+		<code>.txt</code>로 저장합니다. .txt에는 주소, 마지막 이벤트, 계산된
+		스타일이 포함된 DOM, 박스, 그리고 이를 재현하는 soie-render 명령줄이
+		들어 있습니다. 상태 줄에 경로가 표시됩니다.</li>
+</ul>
+<table class="opts">
+	<tr><td>SOIE_DEBUG=1</td><td>stderr에 로딩, HTTP 상태, 실패한 리소스, 소요
+		시간, 스크립트 오류를 출력.</td></tr>
+	<tr><td>SOIE_DEBUG=2</td><td>입력, console.log, 스크립트의 요청, 캐시도
+		출력.</td></tr>
+	<tr><td>SOIE_DEBUG=3</td><td>스크롤과 그리기도 출력.</td></tr>
+	<tr><td>SOIE_DEBUG_JS=file.js</td><td>Ctrl+Shift+J로 페이지에서 실행할
+		스크립트. 실행할 때마다 파일을 다시 읽습니다.</td></tr>
+	<tr><td>SOIE_DEBUG_JS_START=file.js</td><td>페이지 자체 스크립트보다 먼저
+		실행할 스크립트.</td></tr>
+	<tr><td>SOIE_DEBUG_PAINT=1</td><td>부분 다시 그리기를 전체 다시 그리기와
+		비교해 차이를 보고합니다.</td></tr>
+</table>
+<pre>
+$ SOIE_DEBUG=1 xsoie https://example.org/ 2&gt;soie.log
+</pre>
+<p>
+	버그와 아이디어: <a href="https://maille.slitaz.org/tags/soie">maille.slitaz.org/tags/soie</a>.
+</p>
+
+<!-- Embed -->
+<h3 id="embed">엔진 내장</h3>
+<p>
+	엔진은 <code>libsoie</code>(<code>libsoie.so.0</code>와
+	<code>libsoie.a</code>)입니다. <code>&lt;soie/soie.h&gt;</code>를 포함하고
+	pkg-config로 빌드하세요.
+</p>
+<pre>
+$ cc app.c $(pkg-config --cflags --libs soie)
+</pre>
+<p>
+	엔진은 소켓을 직접 열지 않습니다. 호스트 프로그램이 fetch 콜백(<code>soie_fetch_fn</code>)으로 데이터를 넘기며, 데이터가 오는 중이면
+	<code>SOIE_FETCH_LATER</code>로 답할 수 있습니다. 일반적인 프로그램은 다음
+	함수를 호출합니다.
+</p>
+<ul>
+	<li><code>soie_html_parse()</code>, <code>soie_html_parse_fragment()</code></li>
+	<li><code>soie_style_options</code>와 함께 <code>soie_style_document()</code></li>
+	<li><code>soie_layout_document()</code>, <code>soie_layout_height()</code></li>
+	<li><code>soie_paint()</code>, <code>soie_paint_bgra()</code>,
+		<code>soie_layout_damage()</code>, <code>soie_layout_scroll()</code></li>
+	<li><code>soie_hit_test()</code>, <code>soie_element_rect()</code>,
+		<code>soie_find()</code>, <code>soie_select()</code></li>
+	<li>변경 후 <code>soie_document_update()</code>, 마지막에
+		<code>soie_node_free()</code></li>
+	<li>확장 기능: <code>soie_ext_load_dir()</code>,
+		<code>soie_ext_register()</code>. 스크립트:
+		<code>soie_script_start()</code>. DOM 접근은
+		<code>soie_node_*</code>와 <code>soie_element_*</code> 함수로</li>
+</ul>
+<p>
+	GTK 3용으로는 <code>soie-gtk</code>(<code>libsoie-gtk.so.0</code>, 헤더
+	<code>soie-view.h</code>)가 WebKitWebView와 유사한 API를 갖춘 스크롤 가능한 웹 뷰 위젯 SoieView를 제공합니다: <code>soie_view_new()</code>,
+	<code>soie_view_load_uri()</code>, <code>soie_view_go()</code>,
+	<code>soie_view_register_uri_scheme()</code>, 속성 <code>uri</code>,
+	<code>title</code>, <code>loading</code>, <code>zoom-level</code>, 시그널
+	<code>create</code>, <code>context-menu</code>,
+	<code>download-started</code>. Toile과 gsoie가 이 위젯으로 만들어졌습니다.
+	ABI는 1.0 전까지 안정적이지 않습니다(확장 ABI 0.3).
+</p>
+
+<!-- Limits -->
+<h3 id="limits">알려진 제한 사항</h3>
+<ul>
+	<li>Google 검색과 YouTube는 얼마 뒤 응답을 멈출 수 있습니다. 이 사이트들의
+		봇 검사가 Soie의 JavaScript 엔진을 신뢰하지 않기 때문입니다.</li>
+	<li>iframe에서는 JavaScript를 실행하지 않습니다.</li>
+	<li>HSTS가 없으며, https 페이지가 http로 리디렉션될 수 있습니다.</li>
+	<li>HTTP 로그인은 Basic만 지원합니다.</li>
+	<li>스타일 시트의 <code>:hover</code>, <code>:focus</code> 등 사용자 상태
+		선택자는 지원하지 않습니다.</li>
+	<li>xsoie와 wsoie에는 탭이 없습니다. 창(Ctrl+N)을 쓰거나, 탭이 필요하면
+		gsoie나 Toile을 쓰세요.</li>
+	<li>양식의 파일 업로드와 텍스트 입력란의 실행 취소(Ctrl+Z)는 지원하지
+		않습니다.</li>
+</ul>
+
+<!-- About -->
+<h3 id="about">정보</h3>
+<p>
+	Soie는 BSD 라이선스(2조항)의 자유 소프트웨어입니다. 소스:
+	<a href="https://hg.slitaz.org/soie">hg.slitaz.org/soie</a>, 읽기 전용 git
+	미러:
+	<a href="https://github.com/SliTazOS/soie">github.com/SliTazOS/soie</a>.
+</p>
+
+<!-- End content -->
+</div>
+
+<footer>
+	Copyright &copy; 2026
+	<a href="http://www.slitaz.org/">SliTaz GNU/Linux</a>
+</footer>
+
+</body>
+</html>

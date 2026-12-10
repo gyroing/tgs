@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<!-- A flex or grid item with a z-index is a stacking context even when
+     static: a button's background at z-index -1 is painted over the
+     white dialog, under the button's text (Google's consent dialog,
+     Funding Choices). With z-index auto, it goes under the dialog. -->
+<style>
+body{margin:0;background:#222}
+.dlg{display:flex;flex-direction:column;background:#fff;width:200px;
+ padding:10px;margin:10px}
+.bar{display:flex;z-index:1}
+.btn{position:relative;flex:1;height:30px;margin:4px}
+.bg{position:absolute;top:0;left:0;right:0;bottom:0;z-index:-1;
+ background:#1967d2}
+.btn p{margin:0;height:30px;background:transparent}
+.btn i{display:block;width:20px;height:10px;margin:10px auto;
+ background:#fff}
+.g{display:grid;background:#eee}
+.g .btn{z-index:1}
+.g .bg{background:#0a0}
+</style>
+<div class=dlg>
+ <div class=bar><div class=btn><div class=bg></div><p><i></i></p></div></div>
+ <div class=g><div class=btn><div class=bg></div><p><i></i></p></div></div>
+ <div class=bar style="z-index:auto"><div class=btn><div class=bg></div>
+  <p><i></i></p></div></div>
+</div>

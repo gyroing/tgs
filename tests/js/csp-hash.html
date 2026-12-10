@@ -1,0 +1,13 @@
+<!doctype html><head>
+<meta http-equiv="Content-Security-Policy" content="script-src 'sha256-TLZG0o2pmXjqxWhFxRye4lIfNBwUmC0V4YlcbX5k6PM=' 'sha256-DqinMrq9ufV/+VeCz9xHKKqlpdwxvUzJXe42qJerZc4=' 'unsafe-hashes' 'unsafe-eval' 'strict-dynamic' 'unsafe-inline' 'self'">
+</head><p id=p onclick="console.log('hashed handler ran')">p</p>
+<script src="https://cdn.example/lib.js"></script>
+<script>console.log('UNHASHED RAN')</script>
+<script>
+var log = function (m) { console.log(m); };
+console.log('hashed script ran', typeof eval('1'));
+document.getElementById('p').click();
+var s = document.createElement('script');
+s.src = 'load-dynamic.js';
+document.body.appendChild(s);
+</script>

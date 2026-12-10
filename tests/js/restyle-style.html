@@ -1,0 +1,40 @@
+<!doctype html><style>
+#g2, #g3 { height: inherit; }
+#c4 { border-top: 1px solid; border-top-width: inherit; }
+#v .k { color: var(--c, black); }
+#e .k { width: 2em; }
+.sib + .after { color: blue; }
+</style>
+<div id=p1><span id=c1>a</span></div>
+<div id=p2 style="height: 10px"><div id=g2><div id=g3></div></div></div>
+<div id=p3><span id=c3>x</span><b><i id=d3>y</i></b></div>
+<div id=p4 style="border-top: 3px solid"><div id=c4></div></div>
+<div id=v><p class=k id=cv>v</p></div>
+<div id=e><p class=k id=ce>e</p></div>
+<div id=sb class=sib></div><div class=after id=af>t</div>
+<script>
+/* a style attribute that no selector reads restyles its element, and
+ * below it only what changed (an inherit, a blockified child) */
+var $ = function (id) { return document.getElementById(id); };
+var cs = function (id, p) { return getComputedStyle($(id)).getPropertyValue(p); };
+var o = [];
+document.body.offsetHeight;
+$('p1').style.color = 'rgb(1, 2, 3)'; o.push(cs('c1', 'color'));
+$('p2').style.height = '42px'; o.push(cs('g2', 'height'), cs('g3', 'height'));
+$('p3').style.display = 'flex'; o.push(cs('c3', 'display'), cs('d3', 'display'));
+$('p4').style.borderTopWidth = '7px'; o.push(cs('c4', 'border-top-width'));
+$('v').style.setProperty('--c', 'rgb(9, 9, 9)'); o.push(cs('cv', 'color'));
+$('e').style.fontSize = '20px'; o.push(cs('ce', 'width'));
+$('sb').style.width = '5px'; o.push(cs('af', 'color'));
+$('p2').removeAttribute('style'); o.push(cs('g2', 'height'));
+console.log(o.join(' | '));
+/* a [style] selector: the attribute is read like any other */
+var s = document.createElement('style');
+s.textContent = 'div[style*="red"] .s { color: green; }';
+document.head.appendChild(s);
+var d = document.createElement('div'), p = document.createElement('p');
+p.className = 's'; d.appendChild(p); document.body.appendChild(d);
+document.body.offsetHeight;
+d.style.background = 'red';
+console.log(getComputedStyle(p).color);
+</script>

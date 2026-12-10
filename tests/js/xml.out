@@ -1,0 +1,16 @@
+log: root Cfg Cfg Cfg  text/xml
+log: case 1 0 2 16 false
+log: text a & b <c> 2 true
+log: prefix dc:creator creator dc 1 7
+log: create NewOne  true
+log: serialize <Item instance="1"><Name>a &amp; b</Name></Item>
+log: bad parsererror 1 XML, line 1: end tag that closes no open element
+log: xhtml HTML http://www.w3.org/1999/xhtml
+log: html true text/html
+log: xhr 200 Cfg true 2
+log: xhr text 
+log: xhr override Cfg
+log: xhr bad 
+log: xhr svg http://www.w3.org/2000/svg
+log: xhr html h 
+log: xhr json 

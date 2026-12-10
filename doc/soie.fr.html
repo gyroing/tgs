@@ -1,0 +1,746 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+	<meta charset="utf-8" />
+	<meta name="viewport" content="width=device-width, initial-scale=1" />
+	<title>Manuel de Soie</title>
+	<link rel="stylesheet" type="text/css" href="../slitaz-doc.css" />
+	<script type="text/javascript" src="../slitaz-doc.js"></script>
+</head>
+<body>
+
+<header>
+	<h1>Manuel de Soie</h1>
+</header>
+
+<!-- Début du contenu -->
+<div id="content">
+
+<h2>Un moteur web léger et son navigateur</h2>
+
+<p>
+	Soie est un moteur de rendu HTML et CSS écrit en C99 pour les
+	machines anciennes et modestes, de l'i486 au x86_64. Son cœur n'a
+	ni toolkit ni JavaScript. Il analyse le HTML comme le décrit la
+	spécification WHATWG et gère la cascade CSS, flexbox, grid, les
+	tableaux, le SVG et les polices web. Des extensions ajoutent les
+	cookies, le blocage de contenu, les images WebP, JavaScript
+	(QuickJS) ainsi que l'audio et la vidéo (FFmpeg et ALSA).
+</p>
+<p>
+	<code>xsoie</code> est le navigateur de référence construit sur le
+	moteur. C'est un simple programme Xlib. Sa barre d'adresse et ses
+	autres barres sont de petites pages HTML que Soie dessine
+	lui-même. Il gère HTTPS, les formulaires, l'historique, les
+	cookies, les scripts et la vidéo. Ce manuel parle surtout de
+	xsoie. Il couvre aussi les autres programmes de la suite et
+	contient une courte section pour qui veut intégrer le moteur. Ce
+	manuel décrit Soie 0.1.11.
+</p>
+
+<ul class="toc">
+	<li><a href="#install">Installation</a></li>
+	<li><a href="#programs">Les programmes</a></li>
+	<li><a href="#xsoie">xsoie : le lancer</a></li>
+	<li><a href="#window">La fenêtre</a></li>
+	<li><a href="#address">La barre d'adresse</a></li>
+	<li><a href="#keys">Clavier et souris</a></li>
+	<li><a href="#forms">Texte, champs et listes</a></li>
+	<li><a href="#find">Rechercher dans la page</a></li>
+	<li><a href="#settings">about:settings</a></li>
+	<li><a href="#downloads">Téléchargements</a></li>
+	<li><a href="#logins">Identifiants HTTP</a></li>
+	<li><a href="#privacy">Cookies, blocage et vie privée</a></li>
+	<li><a href="#media">Audio et vidéo</a></li>
+	<li><a href="#files">Fichiers et environnement</a></li>
+	<li><a href="#wsoie">wsoie (Wayland)</a></li>
+	<li><a href="#gsoie">gsoie (GTK)</a></li>
+	<li><a href="#render">soie-render</a></li>
+	<li><a href="#debug">Rapports de bogue et débogage</a></li>
+	<li><a href="#embed">Intégrer le moteur</a></li>
+	<li><a href="#limits">Limites connues</a></li>
+	<li><a href="#about">À propos</a></li>
+</ul>
+
+<!-- Installation -->
+<h3 id="install">Installation</h3>
+<p>
+	Sur SliTaz, le moteur et ses outils sont fournis par le paquet
+	<code>soie</code>. Le navigateur X11 est dans <code>xsoie</code>,
+	et c'est le navigateur de la saveur xsoie. Le widget GTK,
+	<code>gsoie</code> et les traductions sont dans
+	<code>soie-gtk</code>.
+</p>
+<pre>
+# spk-add xsoie
+</pre>
+<p>
+	Les extensions sont des modules (fichiers <code>.so</code>)
+	installés dans <code>/usr/lib/soie/ext</code> :
+</p>
+<table class="opts">
+	<tr><th>Module</th><th>Apporte</th></tr>
+	<tr><td>cookies.so</td><td>Le stockage des cookies.</td></tr>
+	<tr><td>block.so</td><td>Le blocage de contenu par nom d'hôte.</td></tr>
+	<tr><td>webp.so</td><td>Les images WebP.</td></tr>
+	<tr><td>script.so</td><td>JavaScript (QuickJS).</td></tr>
+	<tr><td>media.so</td><td>L'audio et la vidéo (FFmpeg, ALSA). Il
+		n'est chargé que lorsqu'une page demande de l'audio ou de la
+		vidéo pour la première fois.</td></tr>
+</table>
+<p>
+	Le navigateur fonctionne sans aucune extension : il n'a alors ni
+	cookies, ni scripts, ni vidéo. Les polices sont trouvées en
+	parcourant <code>/usr/share/fonts</code>,
+	<code>/usr/local/share/fonts</code>, <code>~/.fonts</code> et
+	<code>~/.local/share/fonts</code>. Fontconfig n'est pas utilisé.
+</p>
+
+<!-- Programmes -->
+<h3 id="programs">Les programmes</h3>
+<table class="opts">
+	<tr><th>Programme</th><th>Description</th></tr>
+	<tr><td><a href="#xsoie">xsoie</a></td><td>Le navigateur sous X11,
+		sans toolkit. Entrée du menu : « Soie Mini Browser ».</td></tr>
+	<tr><td><a href="#wsoie">wsoie</a></td><td>Le même navigateur sous
+		Wayland, s'il a été compilé. Entrée du menu : « Soie Mini
+		Browser
+		(Wayland) ».</td></tr>
+	<tr><td><a href="#gsoie">gsoie</a></td><td>Un petit navigateur GTK 3
+		à onglets basé sur SoieView, le widget Soie qu'utilise aussi
+		Toile.</td></tr>
+	<tr><td><a href="#render">soie-render</a></td><td>Un moteur de
+		rendu en ligne de commande : il affiche le DOM, les styles
+		calculés, l'arbre des boîtes, ou écrit une image PNG.</td></tr>
+</table>
+
+<!-- xsoie -->
+<h3 id="xsoie">xsoie : le lancer</h3>
+<pre>
+$ xsoie [-s] [-w WIDTH] [-H HEIGHT] [-o out.png] [URL]
+</pre>
+<table class="opts">
+	<tr><td>URL</td><td>La page à ouvrir. Sans elle, xsoie ouvre la
+		page de démarrage définie dans
+		<a href="#settings">about:settings</a>, ou
+		<code>about:soie</code> si aucune n'est définie.</td></tr>
+	<tr><td>-s</td><td>Scripts désactivés pour cette fenêtre.</td></tr>
+	<tr><td>-w WIDTH, -H HEIGHT</td><td>La taille de la fenêtre (par
+		défaut 1024x768).</td></tr>
+	<tr><td>-o out.png</td><td>Sans fenêtre : charge la page, attend
+		ses ressources et ses scripts, et écrit un PNG de la zone de
+		la page (la hauteur moins les 34 px de la barre d'outils). Ce
+		mode utilise les réglages par défaut, pas les vôtres.</td></tr>
+</table>
+<p>
+	Toute autre option affiche l'aide et quitte avec le code 2.
+	Exemples :
+</p>
+<pre>
+$ xsoie https://www.slitaz.org/
+$ xsoie -s /home/tux/notes.html
+$ xsoie -w 1280 -H 800 -o slitaz.png https://www.slitaz.org/
+</pre>
+<p>
+	Ctrl+N ouvre une autre fenêtre. Chaque fenêtre est un processus
+	xsoie distinct : un plantage ne ferme donc qu'une seule fenêtre.
+	xsoie n'a pas d'onglets.
+</p>
+
+<!-- Fenêtre -->
+<h3 id="window">La fenêtre</h3>
+<ul>
+	<li><strong>Barre d'outils</strong> : Précédent (&#9664;),
+		Suivant (&#9654;), Recharger (&#8635;), le champ d'adresse et
+		le bouton &#9881;, qui ouvre <code>about:settings</code>.</li>
+	<li><strong>Barre de défilement</strong> : une fine barre à droite
+		quand la page est plus haute que la fenêtre. Faites glisser
+		son curseur, ou cliquez dans la glissière pour défiler d'une
+		page vers le haut ou vers le bas.</li>
+	<li><strong>Ligne d'état</strong> : en bas à gauche. Elle affiche
+		le lien sous le pointeur, le nombre de chargements en cours
+		(« Loading (N)... »), les alertes des scripts et les messages
+		de téléchargement.</li>
+	<li><strong>Barre de recherche</strong> : elle aussi en bas à
+		gauche, ouverte avec Ctrl+F.</li>
+</ul>
+<p>
+	La page et les barres suivent le thème sombre ou clair du bureau
+	(voir <a href="#files">Fichiers et environnement</a>), sauf si les
+	réglages imposent les couleurs. xsoie vérifie de nouveau le thème
+	chaque fois que la fenêtre prend le focus. Il utilise la mémoire
+	partagée MIT-SHM quand le serveur X tourne sur la même machine.
+	Il fonctionne sur des affichages en 32, 24, 16 et 15 bits ainsi
+	qu'avec des palettes 8 bits. Sa classe de fenêtre est
+	<code>xsoie</code>, <code>Xsoie</code>. L'interface de xsoie est
+	uniquement en anglais.
+</p>
+<p>
+	Pages intégrées : <code>about:soie</code> (accueil),
+	<code>about:settings</code>, <code>about:auth</code> (identifiants)
+	et <code>about:blank</code>.
+</p>
+
+<!-- Adresse -->
+<h3 id="address">La barre d'adresse</h3>
+<p>
+	Ctrl+L, F6 ou un clic place le focus dans la barre d'adresse.
+	L'adresse est alors sélectionnée, et la première touche tapée la
+	remplace. Entrée charge ce que vous avez tapé. Échap rétablit
+	l'adresse courante. Le texte tapé est interprété ainsi :
+</p>
+<table class="opts">
+	<tr><td>avec <code>://</code>, ou commençant par
+		<code>about:</code></td><td>Chargé tel quel.</td></tr>
+	<tr><td>commençant par <code>/</code></td><td>Un fichier local.
+		Ses <code>#</code>, <code>?</code> et <code>%</code> font
+		partie du nom de fichier.</td></tr>
+	<tr><td>un seul mot avec un point ou deux-points, ou
+		<code>localhost</code></td><td>Ouvert en
+		<code>https://</code>.</td></tr>
+	<tr><td>tout le reste</td><td>Une recherche. Soie utilise l'URL de
+		recherche des réglages, sinon <code>$SOIE_SEARCH</code> (une
+		URL où <code>%s</code> représente les mots), sinon DuckDuckGo
+		Lite.</td></tr>
+</table>
+<pre>
+/usr/share/doc/index.html       -&gt; file:///usr/share/doc/index.html
+hg.slitaz.org                   -&gt; https://hg.slitaz.org
+localhost:631                   -&gt; https://localhost:631
+slitaz iso                      -&gt; une recherche
+</pre>
+
+<!-- Touches -->
+<h3 id="keys">Clavier et souris</h3>
+<table class="opts">
+	<tr><th>Touche</th><th>Action</th></tr>
+	<tr><td>Ctrl+L, F6</td><td>Barre d'adresse</td></tr>
+	<tr><td>Ctrl+N</td><td>Nouvelle fenêtre sur about:soie</td></tr>
+	<tr><td>Ctrl+Q, Ctrl+W</td><td>Fermer la fenêtre</td></tr>
+	<tr><td>F5, Ctrl+R</td><td>Recharger</td></tr>
+	<tr><td>Alt+Left, Alt+Right</td><td>Précédent, suivant</td></tr>
+	<tr><td>Backspace</td><td>Précédent, quand aucun champ n'a le
+		focus</td></tr>
+	<tr><td>Ctrl+F</td><td>Barre de recherche</td></tr>
+	<tr><td>F3, Shift+F3</td><td>Occurrence suivante, précédente</td></tr>
+	<tr><td>Ctrl+plus (ou =), Ctrl+minus</td><td>Zoom avant, arrière
+		(10 % par cran)</td></tr>
+	<tr><td>Ctrl+0</td><td>Revenir au zoom des réglages</td></tr>
+	<tr><td>Ctrl+C</td><td>Copier l'adresse qui a le focus, la
+		sélection dans un champ ou le texte sélectionné dans la
+		page</td></tr>
+	<tr><td>Ctrl+X</td><td>Couper la sélection du champ de la page qui
+		a le focus</td></tr>
+	<tr><td>Ctrl+V</td><td>Coller le presse-papiers</td></tr>
+	<tr><td>Shift+Insert</td><td>Coller la sélection primaire</td></tr>
+	<tr><td>Ctrl+A</td><td>Sélectionner tout le texte de la page (dans
+		un champ : tout le champ)</td></tr>
+	<tr><td>Flèches haut et bas</td><td>Défiler de 40 px</td></tr>
+	<tr><td>Page Up, Page Down, Space</td><td>Défiler d'une page</td></tr>
+	<tr><td>Home, End</td><td>Haut, bas de la page</td></tr>
+	<tr><td>F12</td><td>Enregistrer la page pour un rapport de bogue
+		(voir <a href="#debug">Débogage</a>)</td></tr>
+	<tr><td>Ctrl+Shift+J</td><td>Exécuter dans la page le fichier de
+		script désigné par <code>$SOIE_DEBUG_JS</code></td></tr>
+</table>
+<p>
+	Une page dont les scripts interceptent une touche la reçoit en
+	premier. Avec Ctrl, Alt ou Meta, une touche que la page
+	n'intercepte pas va aux raccourcis du navigateur.
+</p>
+<table class="opts">
+	<tr><th>Souris</th><th>Action</th></tr>
+	<tr><td>Clic gauche</td><td>Suivre un lien, appuyer sur un bouton,
+		donner le focus à un champ. Un clic sur une vidéo la lance ou
+		la met en pause.</td></tr>
+	<tr><td>Glisser, double clic, triple clic</td><td>Sélectionner du
+		texte, un mot, un bloc. Shift+clic étend la sélection. La
+		sélection devient la sélection primaire.</td></tr>
+	<tr><td>Clic du milieu</td><td>Sur un lien : l'ouvrir dans une
+		nouvelle fenêtre. Dans un champ de texte ou la barre
+		d'adresse : coller la sélection primaire.</td></tr>
+	<tr><td>Molette</td><td>Défiler de 60 px par cran. La molette fait
+		d'abord défiler la boîte défilante sous le pointeur (un cadre,
+		un élément en overflow auto ou scroll), puis la page.</td></tr>
+	<tr><td>Boutons 8 et 9</td><td>Précédent, suivant</td></tr>
+</table>
+<p>
+	Les liens avec <code>target="_blank"</code>, ainsi que
+	<code>window.open()</code> appelé après un clic ou une touche,
+	ouvrent une nouvelle fenêtre. Les pop-ups que les scripts ouvrent
+	d'eux-mêmes (depuis un minuteur, par exemple) sont ignorés.
+</p>
+
+<!-- Formulaires -->
+<h3 id="forms">Texte, champs et listes</h3>
+<p>
+	Les champs de texte fonctionnent comme dans les autres
+	navigateurs. Un clic place le curseur. Shift avec les flèches,
+	Home ou End sélectionne du texte. Ctrl avec les flèches déplace
+	mot par mot, et Ctrl+Backspace ou Ctrl+Delete supprime un mot. Le
+	texte tapé ou collé remplace la sélection. Dans un textarea,
+	Entrée crée une nouvelle ligne, et haut et bas passent d'une ligne
+	affichée à l'autre. Dans un champ d'une ligne, Entrée envoie le
+	formulaire. Échap retire le focus du champ. Ctrl+C et Ctrl+X ne
+	copient jamais un mot de passe.
+</p>
+<p>
+	Un <code>&lt;select&gt;</code> déroulant ouvre la liste de ses
+	options quand vous cliquez dessus. Les flèches, Home, End, Page Up
+	et Page Down se déplacent dans la liste. Entrée, Space, Tab, F4 ou
+	un clic choisit une option. Échap, ou un clic hors de la liste, la
+	ferme. Les lettres tapées sautent à l'option qui commence par
+	elles. Quand un select a le focus et que sa liste est fermée, les
+	flèches et les lettres changent directement sa valeur, et Space,
+	Entrée, F4 ou Alt+Down ouvrent la liste.
+</p>
+<p>
+	Les formulaires sont envoyés en GET ou en POST (urlencoded). L'envoi
+	de fichiers n'est pas pris en charge.
+</p>
+
+<!-- Recherche -->
+<h3 id="find">Rechercher dans la page</h3>
+<p>
+	Ctrl+F ouvre la barre de recherche. La page est parcourue au fur
+	et à mesure de la frappe, et la barre affiche « n of m » ou « not
+	found ». L'occurrence courante est surlignée en orange et amenée à
+	l'écran. Entrée passe à l'occurrence suivante, Shift+Entrée à la
+	précédente, et Échap ferme la barre. La casse est ignorée pour les
+	lettres ASCII. Une occurrence ne s'étend jamais sur deux éléments
+	ou sur deux lignes.
+</p>
+
+<!-- Réglages -->
+<h3 id="settings">about:settings</h3>
+<p>
+	Le bouton &#9881; ouvre la page des réglages. Vous pouvez aussi
+	taper <code>about:settings</code> dans la barre d'adresse. Les
+	pages web ne peuvent jamais ouvrir cette page ni lui envoyer de
+	données. Save écrit les réglages dans
+	<code>~/.config/soie/settings</code>
+	(<code>$XDG_CONFIG_HOME/soie/settings</code> si cette variable est
+	définie).
+</p>
+<table class="opts">
+	<tr><th>Réglage</th><th>Clé et valeurs</th></tr>
+	<tr><td>Start page</td><td><code>home=</code> une URL en http://,
+		https://, file:/// ou about:. Vide signifie about:soie.</td></tr>
+	<tr><td>Search with</td><td><code>search=</code> une URL http(s)
+		avec exactement un <code>%s</code>. Vide signifie
+		<code>$SOIE_SEARCH</code> ou DuckDuckGo Lite.</td></tr>
+	<tr><td>JavaScript</td><td><code>scripts=</code> 1 (par défaut) ou
+		0</td></tr>
+	<tr><td>Colours</td><td><code>colors=</code> system (par défaut),
+		light ou dark</td></tr>
+	<tr><td>Zoom</td><td><code>zoom=</code> de 30 à 300, en pourcentage
+		(100 par défaut)</td></tr>
+	<tr><td>Cookies</td><td><code>cookies=</code> all,
+		no-third-party (par défaut) ou none</td></tr>
+	<tr><td>Block the hosts of my list</td><td><code>block=</code> 1
+		(par défaut) ou 0</td></tr>
+	<tr><td>Save files in</td><td><code>downloads=</code> un dossier
+		absolu. Vide signifie <code>$XDG_DOWNLOAD_DIR</code> ou
+		<code>~/Downloads</code>.</td></tr>
+</table>
+<p>
+	Le fichier contient un <code>key=value</code> par ligne, et
+	<code>#</code> commence un commentaire. Vous pouvez le modifier à
+	la main. Les valeurs incorrectes sont ignorées et les valeurs par
+	défaut restent en place.
+</p>
+<pre>
+# Réglages de Soie, écrits par about:settings
+home=https://www.slitaz.org/
+search=https://lite.duckduckgo.com/lite/?q=%s
+scripts=1
+cookies=no-third-party
+colors=system
+zoom=100
+block=1
+downloads=
+</pre>
+<p>
+	Le bouton « Clear the cookies and logins » efface tous les cookies
+	et les identifiants HTTP. Les réglages des scripts et des cookies
+	s'appliquent aux pages chargées ensuite. Les autres fenêtres
+	lisent les réglages à leur ouverture.
+</p>
+
+<!-- Téléchargements -->
+<h3 id="downloads">Téléchargements</h3>
+<p>
+	Certains fichiers ne sont pas affichés comme des pages : les
+	archives, les images ISO, tout ce qui est envoyé avec
+	<code>Content-Disposition: attachment</code>, et tout type autre
+	que texte, images, HTML, XML, JSON ou JavaScript. Ces fichiers
+	sont téléchargés, et la page affichée reste en place. Le fichier
+	va dans le dossier des réglages, sinon dans
+	<code>$XDG_DOWNLOAD_DIR</code>, sinon dans <code>~/Downloads</code>,
+	créé si besoin. Le nom du fichier vient du serveur, sinon de l'URL.
+	Un nom déjà pris reçoit un numéro, par exemple
+	<code>file-1.iso</code>. Le contenu est écrit au fil de l'eau dans
+	un fichier temporaire de <code>~/.cache/soie</code>, si bien
+	qu'une grosse ISO ne remplit pas la RAM. La ligne d'état affiche
+	« Downloading to ... », puis « Saved to ... » ou « Download
+	failed: ... ».
+</p>
+
+<!-- Identifiants -->
+<h3 id="logins">Identifiants HTTP</h3>
+<p>
+	Quand une page demande une authentification HTTP Basic (les pages
+	de CUPS sur <code>localhost:631</code>, un routeur), Soie affiche
+	<code>about:auth</code> avec un formulaire de nom d'utilisateur et
+	de mot de passe. En http simple vers une autre machine, la page
+	avertit que le mot de passe circule en clair. Un identifiant est
+	gardé en mémoire jusqu'à la fermeture du navigateur et n'est envoyé
+	qu'à ce serveur. Si le serveur le refuse, le formulaire revient.
+	Cancel affiche la page 401 du serveur. Seul Basic est pris en
+	charge : ni Digest ni Kerberos.
+</p>
+
+<!-- Vie privée -->
+<h3 id="privacy">Cookies, blocage et vie privée</h3>
+<ul>
+	<li><strong>Cookies</strong> : les cookies persistants sont gardés
+		dans <code>~/.local/share/soie/cookies.txt</code> (format
+		Netscape, mode 0600). Les cookies de session restent en
+		mémoire. Par défaut, les cookies tiers sont refusés dans les
+		deux sens.</li>
+	<li><strong>Blocage de contenu</strong> : block.so lit
+		<code>~/.config/soie/block.txt</code>, ou le fichier désigné
+		par <code>$SOIE_BLOCK</code>. C'est une liste au format hosts,
+		un hôte par ligne, et les listes habituelles
+		<code>0.0.0.0 host</code> fonctionnent telles quelles. Un hôte
+		listé bloque aussi ses sous-domaines. Seules les ressources
+		d'une page sont bloquées, jamais la page demandée. Sans liste,
+		rien n'est bloqué.</li>
+	<li><strong>localStorage</strong> : gardé dans
+		<code>~/.local/share/soie/storage/</code>, un fichier par
+		site. <code>$SOIE_STORAGE</code> le déplace ailleurs ;
+		définissez-la vide pour garder le localStorage en mémoire
+		seulement.</li>
+	<li><strong>Cache HTTP</strong> : en mémoire seulement, jamais sur
+		le disque. Il est cloisonné par site visité.</li>
+	<li><strong>Protection du réseau privé</strong> : une page web
+		publique ne peut atteindre ni votre réseau local ni cette
+		machine (routeur, imprimante, serveurs locaux). Une page du
+		réseau local ne peut pas atteindre cette machine. Les adresses
+		que vous tapez et les liens que vous suivez ne sont pas
+		limités.</li>
+	<li><strong>Fichiers locaux</strong> : une page web ne peut jamais
+		ouvrir une URL <code>file://</code>. Seuls vous et les pages
+		locales le pouvez.</li>
+</ul>
+<p>
+	Les requêtes envoient un en-tête <code>Accept-Language</code> tiré
+	de votre locale (<code>LC_ALL</code>, <code>LC_MESSAGES</code>,
+	<code>LANG</code>).
+</p>
+
+<!-- Média -->
+<h3 id="media">Audio et vidéo</h3>
+<p>
+	L'audio et la vidéo nécessitent media.so. Une vidéo ne démarre que
+	lorsque vous cliquez dessus : <code>autoplay</code> est ignoré, si
+	bien qu'une page pleine de vidéos reste légère. Les fichiers
+	simples (mp4, webm, ogg, mp3, wav, flac...) sont lus directement.
+	Les sites de streaming comme YouTube passent par les Media Source
+	Extensions. Les codecs pris en charge sont H.264, VP8, AAC, Opus,
+	Vorbis, FLAC, MP3 et AC-3. VP9, AV1 et HEVC sont refusés, et les
+	sites se rabattent alors sur H.264. Le son va directement à ALSA,
+	sans PulseAudio. Sur une machine lente, la vidéo reste
+	synchronisée en sautant des images.
+</p>
+<table class="opts">
+	<tr><td>SOIE_AUDIO=none</td><td>Lire sans le son.</td></tr>
+	<tr><td>SOIE_AUDIO=hw:0</td><td>Utiliser ce périphérique ALSA.</td></tr>
+</table>
+<p>
+	Les iframes affichent leurs pages, mais sans scripts. Une iframe
+	n'est chargée que lorsqu'elle arrive à l'écran.
+</p>
+
+<!-- Fichiers -->
+<h3 id="files">Fichiers et environnement</h3>
+<table class="opts">
+	<tr><th>Fichier</th><th>Usage</th></tr>
+	<tr><td>~/.config/soie/settings</td><td>Réglages (about:settings)</td></tr>
+	<tr><td>~/.config/soie/block.txt</td><td>Liste de blocage</td></tr>
+	<tr><td>~/.local/share/soie/cookies.txt</td><td>Cookies</td></tr>
+	<tr><td>~/.local/share/soie/storage/</td><td>localStorage</td></tr>
+	<tr><td>~/.cache/soie/</td><td>Rapports de plantage, busy.log, pages
+		enregistrées avec F12, téléchargements en cours</td></tr>
+	<tr><td>~/Downloads</td><td>Fichiers téléchargés (par défaut)</td></tr>
+	<tr><td>/usr/lib/soie/ext/</td><td>Extensions</td></tr>
+</table>
+<table class="opts">
+	<tr><th>Variable</th><th>Effet</th></tr>
+	<tr><td>SOIE_SEARCH</td><td>URL de recherche avec <code>%s</code>,
+		utilisée quand les réglages n'en définissent pas.</td></tr>
+	<tr><td>SOIE_EXT_DIR</td><td>Charger les extensions depuis ce
+		dossier. Sans elle, Soie utilise le dossier <code>ext/</code>
+		de l'arbre des sources s'il est lancé depuis cet arbre, sinon
+		les extensions installées.</td></tr>
+	<tr><td>SOIE_BLOCK</td><td>Fichier de la liste de blocage.</td></tr>
+	<tr><td>SOIE_STORAGE</td><td>Dossier du localStorage ; vide :
+		mémoire seulement.</td></tr>
+	<tr><td>SOIE_COOKIES</td><td>Définie vide, garde les cookies en
+		mémoire seulement.</td></tr>
+	<tr><td>SOIE_AUDIO</td><td><code>none</code>, ou un périphérique
+		ALSA.</td></tr>
+	<tr><td>XDG_DOWNLOAD_DIR</td><td>Dossier des téléchargements.</td></tr>
+	<tr><td>XDG_CONFIG_HOME, XDG_CACHE_HOME</td><td>Dossiers de base des
+		réglages et du cache.</td></tr>
+	<tr><td>GTK_THEME</td><td>Un nom contenant « dark » rend les pages
+		sombres. Sans elle, xsoie lit <code>gtk-theme-name</code> et
+		<code>gtk-application-prefer-dark-theme</code> dans les
+		fichiers <code>settings.ini</code> de gtk-3.0 et gtk-4.0 :
+		les vôtres d'abord, puis ceux du système
+		(<code>/etc/xdg</code>).</td></tr>
+	<tr><td>SOIE_DEBUG, SOIE_DEBUG_JS, ...</td><td>Voir
+		<a href="#debug">Débogage</a>.</td></tr>
+</table>
+
+<!-- wsoie -->
+<h3 id="wsoie">wsoie (Wayland)</h3>
+<pre>
+$ wsoie [-s] [-w WIDTH] [-H HEIGHT] [-o out.png] [URL]
+</pre>
+<p>
+	wsoie est le même navigateur sur un compositeur Wayland. Il a les
+	mêmes barres, touches, réglages et fichiers que xsoie. Le
+	compositeur dessine la barre de titre. Les touches utilisent la
+	disposition clavier du compositeur via xkbcommon, avec les touches
+	mortes et la touche compose. Les différences avec xsoie : le
+	presse-papiers fonctionne (Ctrl+C, Ctrl+V), mais il n'y a pas de
+	sélection primaire, donc une sélection n'est pas copiée
+	d'elle-même et le bouton du milieu ne colle pas ; et la fenêtre
+	n'a pas d'icône. Son entrée de menu est « Soie Mini Browser (Wayland) ».
+	Elle
+	est masquée dans les sessions LXDE et Openbox, où il faut utiliser
+	xsoie.
+</p>
+
+<!-- gsoie -->
+<h3 id="gsoie">gsoie (GTK)</h3>
+<pre>
+$ gsoie [URL...]
+</pre>
+<p>
+	gsoie est un petit navigateur GTK 3 à onglets, construit sur
+	SoieView, le widget qu'utilise Toile. Chaque URL de la ligne de
+	commande ouvre un onglet ; sans URL, il ouvre
+	<code>about:soie</code>. La fenêtre a les boutons Précédent,
+	Suivant et Recharger, un champ d'adresse (URL, chemin ou mots à
+	rechercher) et une ligne d'état. La ligne d'état affiche le lien
+	sous le pointeur et la progression des téléchargements, qui vont
+	dans <code>$XDG_DOWNLOAD_DIR</code> ou <code>~/Downloads</code>.
+	Les alertes des scripts ouvrent une boîte de dialogue. gsoie n'a
+	pas d'<code>about:settings</code>.
+</p>
+<table class="opts">
+	<tr><td>Ctrl+T</td><td>Nouvel onglet</td></tr>
+	<tr><td>Ctrl+W</td><td>Fermer l'onglet (la fenêtre, s'il s'agit du
+		dernier)</td></tr>
+	<tr><td>Ctrl+Q</td><td>Quitter</td></tr>
+	<tr><td>Ctrl+L</td><td>Champ d'adresse</td></tr>
+	<tr><td>Ctrl+R, F5</td><td>Recharger</td></tr>
+	<tr><td>Alt+Left, Alt+Right</td><td>Précédent, suivant</td></tr>
+	<tr><td>Ctrl+plus, Ctrl+minus, Ctrl+0</td><td>Zoom avant, arrière,
+		100 %</td></tr>
+	<tr><td>Clic du milieu, Ctrl+clic sur un lien</td><td>L'ouvrir dans
+		un nouvel onglet</td></tr>
+	<tr><td>Clic droit</td><td>Menu : Ouvrir le lien dans un nouvel
+		onglet, Précédent, Suivant, Recharger, Copier, Copier l'adresse
+		du lien, Copier l'adresse de l'image, Coller</td></tr>
+</table>
+<p>
+	Le menu contextuel et les pages intégrées (erreurs, identifiants,
+	téléchargements) suivent votre locale ; le français est la
+	première traduction. Les pages suivent le thème GTK, y compris
+	quand vous en changez pendant que gsoie tourne. Un onglet en
+	arrière-plan ralentit ses scripts pour économiser le CPU.
+</p>
+
+<!-- soie-render -->
+<h3 id="render">soie-render</h3>
+<pre>
+$ soie-render [options] FILE|-
+</pre>
+<p>
+	soie-render effectue le rendu d'une page locale (ou de l'entrée
+	standard) sans fenêtre, pour les tests, les scripts et les
+	captures d'écran. Il ne lit que des ressources
+	<code>file://</code> ; il n'utilise jamais le réseau.
+</p>
+<table class="opts">
+	<tr><td>-d</td><td>Afficher l'arbre DOM (par défaut).</td></tr>
+	<tr><td>-c CHARSET</td><td>Encodage fourni par le transport ; saute
+		la détection de l'encodage.</td></tr>
+	<tr><td>-f CONTEXT</td><td>Analyser comme un fragment à l'intérieur
+		de l'élément CONTEXT.</td></tr>
+	<tr><td>-s</td><td>Indicateur de script activé
+		(<code>&lt;noscript&gt;</code> en texte brut).</td></tr>
+	<tr><td>-p PROPS</td><td>Afficher ces propriétés calculées,
+		séparées par des virgules.</td></tr>
+	<tr><td>-l</td><td>Afficher l'arbre des boîtes avec leur
+		géométrie.</td></tr>
+	<tr><td>-o FILE.png</td><td>Rendre la zone d'affichage dans un PNG.
+		Avec -a, rendre toute la page (65536 lignes au plus).</td></tr>
+	<tr><td>-w WIDTH, -H HEIGHT</td><td>Taille de la zone d'affichage
+		(1024x768).</td></tr>
+	<tr><td>-D</td><td>prefers-color-scheme: dark.</td></tr>
+	<tr><td>-S</td><td>Police factice (chaque caractère large de
+		0.5em), comme dans les tests.</td></tr>
+	<tr><td>-b URL</td><td>URL de base (par défaut : l'URL file:// du
+		fichier).</td></tr>
+	<tr><td>-r DIR</td><td>Racine des documents : <code>file:///P</code>
+		lit <code>DIR/P</code>.</td></tr>
+	<tr><td>-j</td><td>Exécuter les scripts de la page (et leurs
+		minuteurs, 2 s au plus). Nécessite script.so.</td></tr>
+	<tr><td>-T MS</td><td>Temps accordé aux scripts, en
+		millisecondes.</td></tr>
+	<tr><td>-x MODULE</td><td>Charger un module d'extension ; peut être
+		répété.</td></tr>
+	<tr><td>-X</td><td>Charger les extensions installées.</td></tr>
+	<tr><td>-V</td><td>Afficher la version de la bibliothèque.</td></tr>
+</table>
+<pre>
+$ soie-render page.html                        # le DOM
+$ soie-render -p display,color,margin-top page.html
+$ soie-render -l -w 800 page.html               # les boîtes
+$ soie-render -o page.png -a page.html          # toute la page
+$ soie-render -X -j page.html                   # avec ses scripts
+</pre>
+
+<!-- Débogage -->
+<h3 id="debug">Rapports de bogue et débogage</h3>
+<ul>
+	<li><strong>Plantage</strong> : un plantage écrit
+		<code>~/.cache/soie/crash-PID.txt</code> avec la page, les
+		derniers événements et la pile d'appels. Quand
+		<code>/usr/bin/gdb</code> est présent, le rapport contient
+		aussi la pile d'appels de chaque thread
+		(<code>SOIE_NO_GDB=1</code> l'évite). Joignez ce fichier à
+		votre rapport.</li>
+	<li><strong>Blocages</strong> : chaque tâche qui bloque la fenêtre
+		une seconde ou plus ajoute une ligne à
+		<code>~/.cache/soie/busy.log</code>. Ce journal est tenu même
+		sans débogage et contient l'adresse sans sa partie requête.
+		Au-delà de 64 Ko, l'ancien journal devient
+		<code>busy.log.old</code>.</li>
+	<li><strong>F12</strong> : enregistre la page telle qu'elle est
+		après l'exécution de ses scripts, sous
+		<code>page-TIME.html</code> avec un <code>.txt</code> à côté,
+		dans <code>~/.cache/soie</code>. Le .txt contient l'adresse,
+		les derniers événements, le DOM avec les styles calculés, les
+		boîtes et une ligne de commande soie-render qui la rejoue. La
+		ligne d'état affiche le chemin.</li>
+</ul>
+<table class="opts">
+	<tr><td>SOIE_DEBUG=1</td><td>Sur stderr : chargements, statuts
+		HTTP, ressources en échec, durées, erreurs de script.</td></tr>
+	<tr><td>SOIE_DEBUG=2</td><td>En plus : saisies, console.log,
+		requêtes des scripts et cache.</td></tr>
+	<tr><td>SOIE_DEBUG=3</td><td>En plus : défilement et
+		dessin.</td></tr>
+	<tr><td>SOIE_DEBUG_JS=file.js</td><td>Script exécuté dans la page
+		avec Ctrl+Shift+J. Le fichier est relu à chaque fois.</td></tr>
+	<tr><td>SOIE_DEBUG_JS_START=file.js</td><td>Script exécuté avant
+		les scripts de la page.</td></tr>
+	<tr><td>SOIE_DEBUG_PAINT=1</td><td>Compare chaque redessin partiel
+		à un redessin complet et signale les différences.</td></tr>
+</table>
+<pre>
+$ SOIE_DEBUG=1 xsoie https://example.org/ 2&gt;soie.log
+</pre>
+<p>
+	Bogues et idées : <a href="https://maille.slitaz.org/tags/soie">maille.slitaz.org/tags/soie</a>.
+</p>
+
+<!-- Intégration -->
+<h3 id="embed">Intégrer le moteur</h3>
+<p>
+	Le moteur est <code>libsoie</code> (<code>libsoie.so.0</code> et
+	<code>libsoie.a</code>). Incluez <code>&lt;soie/soie.h&gt;</code>
+	et compilez avec pkg-config :
+</p>
+<pre>
+$ cc app.c $(pkg-config --cflags --libs soie)
+</pre>
+<p>
+	Le moteur n'ouvre jamais de socket : l'hôte lui fournit les octets
+	via une fonction de rappel de récupération
+	(<code>soie_fetch_fn</code>), qui peut répondre
+	<code>SOIE_FETCH_LATER</code> pendant que les octets arrivent. Un
+	programme typique appelle ces fonctions :
+</p>
+<ul>
+	<li><code>soie_html_parse()</code>, <code>soie_html_parse_fragment()</code></li>
+	<li><code>soie_style_document()</code> avec <code>soie_style_options</code></li>
+	<li><code>soie_layout_document()</code>, <code>soie_layout_height()</code></li>
+	<li><code>soie_paint()</code>, <code>soie_paint_bgra()</code>,
+		<code>soie_layout_damage()</code>, <code>soie_layout_scroll()</code></li>
+	<li><code>soie_hit_test()</code>, <code>soie_element_rect()</code>,
+		<code>soie_find()</code>, <code>soie_select()</code></li>
+	<li><code>soie_document_update()</code> après des modifications,
+		<code>soie_node_free()</code> à la fin</li>
+	<li>Extensions : <code>soie_ext_load_dir()</code>,
+		<code>soie_ext_register()</code> ; scripts :
+		<code>soie_script_start()</code> ; accès au DOM via les
+		fonctions <code>soie_node_*</code> et
+		<code>soie_element_*</code></li>
+</ul>
+<p>
+	Pour GTK 3, <code>soie-gtk</code> (<code>libsoie-gtk.so.0</code>,
+	en-tête <code>soie-view.h</code>) fournit SoieView, un widget de
+	vue web défilante dont l'API s'inspire de WebKitWebView :
+	<code>soie_view_new()</code>, <code>soie_view_load_uri()</code>,
+	<code>soie_view_go()</code>, <code>soie_view_register_uri_scheme()</code>,
+	les propriétés <code>uri</code>, <code>title</code>,
+	<code>loading</code> et <code>zoom-level</code>, et les signaux
+	<code>create</code>, <code>context-menu</code> et
+	<code>download-started</code>. Toile et gsoie sont construits
+	dessus. L'ABI n'est pas stable avant la 1.0 (ABI des extensions
+	0.3).
+</p>
+
+<!-- Limites -->
+<h3 id="limits">Limites connues</h3>
+<ul>
+	<li>La recherche Google et YouTube peuvent cesser de répondre au
+		bout d'un moment : leurs contrôles anti-robots ne font pas
+		confiance au moteur JavaScript de Soie.</li>
+	<li>Pas de JavaScript dans les iframes.</li>
+	<li>Pas de HSTS, et une page https peut être redirigée vers
+		http.</li>
+	<li>Les identifiants HTTP sont en Basic seulement.</li>
+	<li>Pas de <code>:hover</code>, <code>:focus</code> ni d'autres
+		états utilisateur dans les feuilles de style.</li>
+	<li>Pas d'onglets dans xsoie et wsoie : utilisez des fenêtres
+		(Ctrl+N), ou gsoie et Toile pour les onglets.</li>
+	<li>Pas d'envoi de fichiers dans les formulaires, pas d'annulation
+		(Ctrl+Z) dans les champs de texte.</li>
+</ul>
+
+<!-- À propos -->
+<h3 id="about">À propos</h3>
+<p>
+	Soie est un logiciel libre sous licence BSD (2 clauses). Sources :
+	<a href="https://hg.slitaz.org/soie">hg.slitaz.org/soie</a>, avec
+	un miroir git en lecture seule sur
+	<a href="https://github.com/SliTazOS/soie">github.com/SliTazOS/soie</a>.
+</p>
+
+<!-- Fin du contenu -->
+</div>
+
+<footer>
+	Copyright &copy; 2026
+	<a href="http://www.slitaz.org/">SliTaz GNU/Linux</a>
+</footer>
+
+</body>
+</html>

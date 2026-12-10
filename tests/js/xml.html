@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<title>XML documents</title>
+<script>
+function log() { console.log(Array.prototype.join.call(arguments, ' ')); }
+var src = '<?xml version="1.0"?><Cfg xmlns:dc="urn:dc"><maxEntries val="16"/>' +
+	'<Item instance="1"><Name>a &amp; b</Name></Item>' +
+	'<Item instance="2"><Name><![CDATA[<c>]]></Name></Item>' +
+	'<dc:creator>me</dc:creator></Cfg>';
+var d = new DOMParser().parseFromString(src, 'text/xml');
+var r = d.documentElement;
+log('root', r.tagName, r.nodeName, r.localName, r.namespaceURI, d.contentType);
+log('case', d.getElementsByTagName('maxEntries').length,
+	d.getElementsByTagName('maxentries').length,
+	d.querySelectorAll('Item').length, r.firstChild.getAttribute('val'),
+	r.firstChild.hasChildNodes());
+var it = d.getElementsByTagName('Item');
+log('text', it[0].firstChild.textContent, it[1].textContent,
+	it[1].getAttribute('instance'), d.querySelector('Item[instance="2"] Name') !== null);
+var c = d.getElementsByTagName('dc:creator')[0];
+log('prefix', c.tagName, c.localName, c.prefix,
+	d.getElementsByTagNameNS('urn:dc', 'creator').length,
+	d.getElementsByTagNameNS('*', '*').length);
+var n = d.createElement('NewOne');
+r.appendChild(n);
+log('create', n.tagName, n.namespaceURI, r.lastChild === n);
+log('serialize', new XMLSerializer().serializeToString(it[0]));
+var bad = new DOMParser().parseFromString('<a><b></a>', 'application/xml');
+log('bad', bad.documentElement.tagName, bad.getElementsByTagName('parsererror').length,
+	bad.documentElement.textContent);
+var x = new DOMParser().parseFromString(
+	'<html xmlns="http://www.w3.org/1999/xhtml"><body><p>x</p></body></html>',
+	'application/xhtml+xml');
+log('xhtml', x.documentElement.tagName, x.querySelector('p').namespaceURI);
+var h = new DOMParser().parseFromString('<Cfg><maxEntries/></Cfg>', 'text/html');
+log('html', h.querySelector('maxentries') !== null, h.contentType);
+function get(url, type, mime) {
+	var q = new XMLHttpRequest();
+	q.open('GET', url, false);
+	if (type)
+		q.responseType = type;
+	if (mime)
+		q.overrideMimeType(mime);
+	q.send(null);
+	return q;
+}
+var q = get('data:text/xml,' + encodeURIComponent(src));
+log('xhr', q.status, q.responseXML.documentElement.tagName,
+	q.responseXML === q.responseXML,
+	q.responseXML.getElementsByTagName('Item').length);
+log('xhr text', get('data:text/plain,' + encodeURIComponent(src)).responseXML);
+log('xhr override', get('data:text/plain,' + encodeURIComponent(src), '',
+	'application/xml').responseXML.documentElement.tagName);
+log('xhr bad', get('data:text/xml,<a>').responseXML);
+log('xhr svg', get('data:image/svg+xml,' + encodeURIComponent(
+	'<svg xmlns="http://www.w3.org/2000/svg"><g/></svg>'))
+	.responseXML.documentElement.namespaceURI);
+q = get('data:text/html,<p>h</p>', 'document');
+log('xhr html', q.response.querySelector('p').textContent,
+	get('data:text/html,<p>h</p>').responseXML);
+log('xhr json', get('data:text/xml,<a/>', 'json').responseXML);
+</script>

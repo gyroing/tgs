@@ -1,0 +1,26 @@
+# Build artifacts
+*.o
+*.a
+*.so
+*.so.*
+*.dylib
+*.pc
+lib/ua-css.c
+browser/tgs
+tools/tgs-render
+tools/soie-render
+ext/script/dom-js.c
+ext/script/dom-bc
+tests/unit
+tests/exttest
+tests/test_liboctant
+
+# Auto-fetched third-party sources & release tarballs
+vendor/
+dist/
+
+# Logs, dumps, temp & archives
+*.log
+*.tmp
+*.zip
+*.tar.gz

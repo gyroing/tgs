@@ -1,0 +1,186 @@
+/*
+ * Soie user agent style sheet, after the HTML standard's rendering
+ * section (15). Compiled into the library.
+ */
+@namespace "http://www.w3.org/1999/xhtml";
+
+/* 15.3.1 Hidden elements */
+area, base, basefont, datalist, head, link, meta, noembed,
+noframes, param, rp, script, style, template, title { display: none; }
+[hidden]:not([hidden=until-found i]):not(embed) { display: none; }
+embed[hidden] { display: inline; height: 0; width: 0; }
+input[type=hidden i] { display: none !important; }
+dialog:not([open]) { display: none; }
+/* scripts run: <noscript> holds raw text, never shown */
+@media (scripting) { noscript { display: none !important; } }
+
+/* A slot shows its assigned nodes (else its own children) in
+ * place, it has no box */
+slot { display: contents; }
+
+/* 15.3.2 The page */
+html, body { display: block; }
+body { margin: 8px; }
+
+/* 15.3.3 Flow content */
+address, blockquote, center, dialog, div, figure, figcaption, footer,
+form, header, hr, legend, listing, main, p, plaintext, pre, search,
+xmp { display: block; }
+blockquote, figure, listing, p, plaintext, pre, xmp {
+  margin-block: 1em;
+}
+blockquote, figure { margin-inline: 40px; }
+address { font-style: italic; }
+listing, plaintext, pre, xmp {
+  font-family: monospace; white-space: pre;
+}
+dialog {
+  position: absolute; inset-inline: 0; margin: auto;
+  border: solid; padding: 1em; background-color: Canvas; color: CanvasText;
+  width: fit-content; height: fit-content;
+}
+center { text-align: -webkit-center; }
+
+/* 15.3.4 Phrasing content */
+cite, dfn, em, i, var { font-style: italic; }
+b, strong { font-weight: bolder; }
+code, kbd, samp, tt { font-family: monospace; }
+big { font-size: larger; }
+small { font-size: smaller; }
+sub { vertical-align: sub; }
+sup { vertical-align: super; }
+sub, sup { line-height: normal; font-size: smaller; }
+ruby { display: ruby; }
+rt { display: ruby-text; }
+:link { color: LinkText; }
+:visited { color: VisitedText; }
+:link, :visited { text-decoration: underline; cursor: pointer; }
+mark { background: yellow; color: black; }
+abbr[title], acronym[title] { text-decoration: dotted underline; }
+ins, u { text-decoration: underline; }
+del, s, strike { text-decoration: line-through; }
+q::before { content: open-quote; }
+q::after { content: close-quote; }
+br { display-outside: newline; }
+nobr { white-space: nowrap; }
+wbr { display-outside: break-opportunity; }
+
+/* 15.3.6 Sections and headings */
+article, aside, h1, h2, h3, h4, h5, h6, hgroup, nav, section {
+  display: block;
+}
+h1 { margin-block: 0.67em; font-size: 2.00em; font-weight: bold; }
+h2 { margin-block: 0.83em; font-size: 1.50em; font-weight: bold; }
+h3 { margin-block: 1.00em; font-size: 1.17em; font-weight: bold; }
+h4 { margin-block: 1.33em; font-size: 1.00em; font-weight: bold; }
+h5 { margin-block: 1.67em; font-size: 0.83em; font-weight: bold; }
+h6 { margin-block: 2.33em; font-size: 0.67em; font-weight: bold; }
+:is(article, aside, nav, section) h1 {
+  margin-block: 0.83em; font-size: 1.50em;
+}
+
+/* 15.3.7 Lists */
+dir, dd, dl, dt, menu, ol, ul { display: block; }
+li { display: list-item; text-align: match-parent; }
+dir, dl, menu, ol, ul { margin-block: 1em; }
+:is(dir, dl, menu, ol, ul) :is(dir, dl, menu, ol, ul) {
+  margin-block: 0;
+}
+dd { margin-inline-start: 40px; }
+dir, menu, ol, ul { padding-inline-start: 40px; }
+ol { list-style-type: decimal; }
+dir, menu, ul { list-style-type: disc; }
+:is(dir, menu, ol, ul) :is(dir, menu, ul) { list-style-type: circle; }
+:is(dir, menu, ol, ul) :is(dir, menu, ol, ul) :is(dir, menu, ul) {
+  list-style-type: square;
+}
+
+/* 15.3.8 Tables */
+table { display: table; }
+caption { display: table-caption; }
+colgroup, colgroup[hidden] { display: table-column-group; }
+col, col[hidden] { display: table-column; }
+thead, thead[hidden] { display: table-header-group; }
+tbody, tbody[hidden] { display: table-row-group; }
+tfoot, tfoot[hidden] { display: table-footer-group; }
+tr, tr[hidden] { display: table-row; }
+td, th { display: table-cell; }
+table {
+  box-sizing: border-box; border-spacing: 2px; border-collapse: separate;
+  text-indent: initial;
+}
+td, th { padding: 1px; }
+th { font-weight: bold; }
+caption { text-align: center; }
+thead, tbody, tfoot, table > tr { vertical-align: middle; }
+tr, td, th { vertical-align: inherit; }
+th { text-align: -webkit-center; }
+
+/* 15.3.10 Form controls */
+input, select, button, textarea {
+  letter-spacing: initial; word-spacing: initial; line-height: initial;
+  text-transform: initial; text-indent: initial; text-shadow: initial;
+  font: 13.333333px sans-serif;
+}
+input, select, textarea { text-align: initial; }
+input, textarea, select {
+  background-color: Field; color: FieldText;
+  border: 2px inset ButtonBorder; padding: 1px 2px;
+}
+/* the engine paints the box and the ring itself (forms.c), with the
+ * margins of Firefox's and Chrome's */
+input[type=checkbox i], input[type=radio i] {
+  background-color: initial; border: initial; padding: initial;
+  margin: 3px 3px 3px 4px;
+}
+button, input[type=button i], input[type=submit i], input[type=reset i] {
+  background-color: ButtonFace; color: ButtonText;
+  border: 2px outset ButtonBorder; padding: 1px 4px;
+}
+select { padding: 1px 4px; }
+/* drawn whole by the engine (forms.c) */
+input[type=range i], input[type=file i] {
+  background-color: initial; border: initial; padding: initial;
+}
+input[type=range i] { margin: 2px; }
+input[type=color i] {
+  background-color: ButtonFace; border: 2px outset ButtonBorder;
+  padding: 4px; box-sizing: border-box; width: 64px; height: 32px;
+}
+/* what browsers do: a button's or a select's size includes its border */
+button, select, input[type=button i], input[type=submit i],
+input[type=reset i], input[type=image i] {
+  box-sizing: border-box;
+}
+button { text-align: center; }
+textarea { white-space: pre-wrap; font-family: monospace; }
+fieldset {
+  display: block; margin-inline: 2px;
+  border: groove 2px ButtonBorder;
+  padding-block: 0.35em 0.625em; padding-inline: 0.75em;
+}
+legend { padding-inline: 2px; }
+option, optgroup { display: block; }
+
+/* 15.3.11 The hr element */
+hr {
+  color: gray; border-style: inset; border-width: 1px;
+  margin-block: 0.5em; margin-inline: auto; overflow: hidden;
+}
+
+/* 15.3.12 The fieldset and legend elements, 15.4 replaced elements */
+iframe { border: 2px inset; }
+video { object-fit: contain; }
+img, svg, video, canvas, audio, iframe, embed, object, select, input,
+textarea, button { display: inline-block; }
+audio:not([controls]) { display: none; }
+
+details, summary { display: block; }
+summary { display: list-item; list-style: disclosure-closed inside; }
+details[open] > summary { list-style-type: disclosure-open; }
+marquee { display: inline-block; text-align: initial; }
+meter, progress { display: inline-block; }
+
+/* 15.3.5 Bidirectional text (HTML5 dir attribute -> CSS direction) */
+[dir="rtl" i] { direction: rtl; }
+[dir="ltr" i] { direction: ltr; }

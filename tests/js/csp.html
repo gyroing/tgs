@@ -1,0 +1,32 @@
+<!doctype html><head>
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'nonce-abc'">
+</head><p id=p onclick="console.log('HANDLER RAN')">p</p>
+<script>console.log('NO NONCE RAN')</script>
+<script nonce=abc>
+var o = [];
+try { Function(); o.push('NO THROW'); } catch (e) { o.push(e.name); }
+try { eval('1 + 1'); o.push('NO THROW'); } catch (e) { o.push(e.name); }
+o.push(eval(5), (function () {}) instanceof Function, typeof Function);
+try { (function () {}).constructor('return 1'); o.push('NO THROW'); } catch (e) { o.push(e.name); }
+try { (async function () {}).constructor('return 1'); o.push('NO THROW'); } catch (e) { o.push(e.name); }
+try { new Function('a', 'return a'); o.push('NO THROW'); } catch (e) { o.push(e.name); }
+console.log(o.join(' | '));
+document.getElementById('p').click();
+setTimeout('console.log("STRING TIMER RAN")', 0);
+setTimeout(function () { console.log('function timer'); }, 0);
+var s = document.createElement('script');
+s.textContent = 'console.log("DYNAMIC INLINE RAN")';
+document.body.appendChild(s);
+s = document.createElement('script');
+s.setAttribute('nonce', 'abc');
+s.textContent = 'console.log("dynamic inline with nonce")';
+document.body.appendChild(s);
+s = document.createElement('script');
+s.src = 'load-dynamic.js';
+var log = function (m) { console.log(m); };
+document.body.appendChild(s);
+s = document.createElement('script');
+s.src = 'https://evil.example/x.js';
+s.onerror = function () { console.log('evil script: error event'); };
+document.body.appendChild(s);
+</script>

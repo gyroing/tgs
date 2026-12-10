@@ -1,0 +1,140 @@
+name: Multi-Platform Build & Test
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  linux-ubuntu-wsl2:
+    name: Linux & WSL2 (${{ matrix.arch }} / ${{ matrix.cc }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+            cc: gcc
+            pkg_tag: linux-x86_64
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            cc: clang
+            pkg_tag: linux-arm64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang pkg-config git python3 \
+            libfreetype-dev libharfbuzz-dev libfribidi-dev \
+            libpng-dev libjpeg-dev libwebp-dev zlib1g-dev libbrotli-dev libgnutls28-dev \
+            libavformat-dev libavcodec-dev libswscale-dev libswresample-dev libavutil-dev \
+            libpulse-dev
+
+      - name: Build, test, and package
+        run: |
+          make info CC=${{ matrix.cc }}
+          make -j$(nproc) CC=${{ matrix.cc }}
+          make check CC=${{ matrix.cc }}
+          make package CC=${{ matrix.cc }} PKG_TAG=${{ matrix.pkg_tag }}
+
+      - name: Upload release tarball
+        uses: actions/upload-artifact@v4
+        with:
+          name: tgs-${{ matrix.pkg_tag }}
+          path: dist/*.tar.gz
+
+  linux-alpine-musl:
+    name: Linux & WSL Alpine (musl x86_64)
+    runs-on: ubuntu-24.04
+    container:
+      image: alpine:3.21
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Alpine/musl dependencies
+        run: |
+          apk add --no-cache build-base pkgconf git python3 \
+            freetype-dev harfbuzz-dev fribidi-dev \
+            libpng-dev libjpeg-turbo-dev libwebp-dev zlib-dev brotli-dev gnutls-dev \
+            ffmpeg-dev pulseaudio-dev
+
+      - name: Build, test, and package
+        run: |
+          make info
+          make -j$(nproc)
+          make check
+          make package PKG_TAG=linux-musl-x86_64
+
+      - name: Upload Alpine tarball
+        uses: actions/upload-artifact@v4
+        with:
+          name: tgs-linux-musl-x86_64
+          path: dist/*.tar.gz
+
+  linux-fedora:
+    name: Linux Fedora (x86_64)
+    runs-on: ubuntu-24.04
+    container:
+      image: fedora:41
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Fedora dependencies
+        run: |
+          dnf install -y gcc make pkgconf-pkg-config git python3 \
+            freetype-devel harfbuzz-devel fribidi-devel \
+            libpng-devel libjpeg-turbo-devel libwebp-devel zlib-devel brotli-devel gnutls-devel \
+            pulseaudio-libs-devel
+
+      - name: Build and test
+        run: |
+          make info
+          make -j$(nproc)
+          make check
+
+  linux-minimal-offline:
+    name: Linux Minimal / Offline (NO_JS=1 NO_TTF=1 AUDIO=none)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install minimal dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config \
+            libfreetype-dev libpng-dev libjpeg-dev zlib1g-dev
+
+      - name: Build and test minimal configuration
+        run: |
+          make info NO_JS=1 NO_TTF=1 AUDIO=none
+          make -j$(nproc) NO_JS=1 NO_TTF=1 AUDIO=none
+          make check NO_JS=1 NO_TTF=1 AUDIO=none
+
+  macos-arm64:
+    name: macOS (Apple Silicon / Homebrew)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Homebrew dependencies
+        run: |
+          brew install pkg-config freetype harfbuzz fribidi libpng jpeg-turbo webp \
+            brotli gnutls ffmpeg pulseaudio
+
+      - name: Build, test, and package
+        run: |
+          export PKG_CONFIG_PATH="$(brew --prefix)/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+          make info
+          make -j$(sysctl -n hw.ncpu)
+          make check
+          make package PKG_TAG=macos-arm64
+
+      - name: Upload macOS tarball
+        uses: actions/upload-artifact@v4
+        with:
+          name: tgs-macos-arm64
+          path: dist/*.tar.gz

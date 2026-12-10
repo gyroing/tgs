@@ -1,0 +1,12 @@
+log: 2 2 été b null
+log: a,b true false true {"a":"2","b":"été"}
+log: a,b
+log: QuotaExceededError 22 2
+log: 1 undefined b
+log: 0
+log: 2 2 été b null
+log: a,b true false true {"a":"2","b":"été"}
+log: a,b
+log: QuotaExceededError 22 2
+log: 1 undefined b
+log: 0

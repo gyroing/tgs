@@ -1,0 +1,412 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+	<meta charset="UTF-8">
+	<title>Soie - a light web engine, written to last</title>
+	<meta name="description" content="Soie (French for silk, say swah) is a web engine in plain C99: HTML, CSS, JavaScript and video in under 65,000 lines of code, plus QuickJS and FFmpeg as dependencies, a download under 1 MB, for old PCs and new ones." />
+	<meta name="robots" content="index, follow, all" />
+	<meta name="author" content="Christophe Lincoln"/>
+	<meta name="viewport" content="width=device-width, initial-scale=1" />
+	<link rel="shortcut icon" href="favicon.ico" />
+	<link rel="apple-touch-icon" href="images/soie-256.png" />
+	<meta property="og:type" content="website" />
+	<meta property="og:site_name" content="SliTaz" />
+	<meta property="og:url" content="https://soie.slitaz.org/" />
+	<meta property="og:title" content="Soie - the web, light" />
+	<meta property="og:description" content="A web engine in plain C99: HTML, CSS, JavaScript and video in a download under 1 MB, 13 times less memory than Firefox, for old PCs and new ones." />
+	<meta property="og:image" content="https://soie.slitaz.org/images/share.png" />
+	<meta property="og:image:width" content="1200" />
+	<meta property="og:image:height" content="630" />
+	<meta property="og:image:alt" content="The Soie logo, a silk ribbon shaped as an S: Soie, the web, light." />
+	<meta name="twitter:card" content="summary_large_image" />
+	<link rel="stylesheet" href="slitaz.css" />
+	<link rel="stylesheet" href="soie.css" />
+	<link rel="alternate" type="application/atom+xml" title="Soie releases" href="releases.atom" />
+</head>
+<body>
+
+<!-- Header -->
+<header id="header">
+	<input type="checkbox" id="nav-toggle">
+	<div class="top">
+		<h1>
+			<a href="./">
+				<img src="images/slitaz-spider-red.svg" alt="SliTaz logo" width="40" height="40">
+				Soie
+			</a>
+		</h1>
+		<nav id="network" aria-label="SliTaz network">
+			<ul>
+				<li><a href="https://www.slitaz.org/">Home</a></li>
+				<li><a href="https://doc.slitaz.org/">Doc</a></li>
+				<li><a href="https://wiki.slitaz.org/">Wiki</a></li>
+				<li><a href="https://maille.slitaz.org/">Forum</a></li>
+				<li><a href="https://filature.slitaz.org/bugs">Bugs</a></li>
+				<li><a href="https://hg.slitaz.org/?sort=lastchange">Repos</a></li>
+			</ul>
+		</nav>
+		<label for="nav-toggle" id="nav-burger" aria-label="Menu">&#9776;</label>
+	</div>
+	<nav id="nav" aria-label="Site">
+		<ul>
+			<li><a href="./" class="on">Soie</a></li>
+			<li><a href="#why">Why</a></li>
+			<li><a href="#bench">Benchmarks</a></li>
+			<li><a href="https://hg.slitaz.org/soie">Source</a></li>
+			<li class="tab"><a href="#get">Get it</a></li>
+		</ul>
+	</nav>
+</header>
+
+<!-- Lead -->
+<section class="lead">
+	<div class="lead-in">
+		<div>
+			<h2>The web, <span>light</span>.</h2>
+			<p class="say">Soie (French for silk, say <i>swah</i>): what a
+				web is made of.</p>
+			<p>
+				Soie is a web engine written from scratch in plain C99:
+				HTML, CSS, JavaScript and video in under 65,000 lines of
+				code, plus QuickJS and FFmpeg as dependencies. It
+				fits in a download under 1&nbsp;MB, runs on the
+				32-bit PCs every big browser has left behind and leaves
+				the memory of new machines to the work that matters.
+			</p>
+			<div class="hero-buttons">
+				<a href="#get" class="button">Get Soie 0.2.1</a>
+				<a href="#why" class="button ghost">Why Soie?</a>
+			</div>
+			<small>Free software, BSD licence. Made for and by SliTaz.</small>
+		</div>
+		<div class="window">
+			<img src="images/shot-slitaz.jpg" alt="xsoie showing www.slitaz.org" width="1024" height="760">
+		</div>
+	</div>
+</section>
+
+<!-- Numbers -->
+<section class="stats">
+	<div class="stats-in">
+		<div class="stat"><b>0.9&nbsp;MB</b><span>To download Soie and its X11 browser, against 84&nbsp;MB for Firefox ESR</span></div>
+		<div class="stat"><b>2.5&nbsp;MB</b><span>Installed, against 294&nbsp;MB</span></div>
+		<div class="stat"><b>13&times;</b><span>Less memory than Firefox: 35&nbsp;MB against 450&nbsp;MB, on six sites</span></div>
+		<div class="stat"><b>i486</b><span>Plus x86_64: one engine, tested on both</span></div>
+	</div>
+</section>
+
+<!-- Why -->
+<section id="why"><div class="part">
+	<h2>Why we wrote Soie</h2>
+	<p class="intro">
+		SliTaz has always run on old machines. In ten years the web
+		engines we relied on left those machines, one after the other.
+		These are the facts, with their sources.
+	</p>
+	<ol class="timeline">
+		<li>
+			<span class="when">March 2016</span>
+			<h3>Chrome stops on 32-bit Linux</h3>
+			<p>Google ends Chrome for 32-bit Linux: no more updates, no
+				more security fixes.
+				<a class="src" href="https://groups.google.com/a/chromium.org/g/chromium-dev/c/FoE6sL-p6oU/m/xwZjPAaCAgAJ">chromium-dev announcement</a></p>
+		</li>
+		<li>
+			<span class="when">April 2016</span>
+			<h3>The last WebKitGTK SliTaz can build</h3>
+			<p>WebKitGTK 2.4.11 comes out. It is still the WebKit in the
+				SliTaz packages today: no release of its series has come
+				since and the newer ones do not build on our tool chain.
+				<a class="src" href="https://webkitgtk.org/2016/04/10/webkitgtk2.4.11-released.html">webkitgtk.org</a></p>
+		</li>
+		<li>
+			<span class="when">April 2017</span>
+			<h3>Firefox 53 needs a Pentium&nbsp;4</h3>
+			<p>Firefox ends Linux support for processors older than the
+				Pentium&nbsp;4 and the AMD Opteron (SSE2): a Pentium&nbsp;III
+				or an Athlon&nbsp;XP no longer starts it.
+				<a class="src" href="https://support.mozilla.org/kb/your-hardware-no-longer-supported">Mozilla support</a></p>
+		</li>
+		<li>
+			<span class="when">June 2024</span>
+			<h3>WebKit needs GCC 11.2</h3>
+			<p>WebKit raises its compiler requirement to GCC 11.2, to build
+				with C++23. A small distribution has to change its whole
+				tool chain just to follow one library.
+				<a class="src" href="https://bugs.webkit.org/show_bug.cgi?id=275507">WebKit bug 275507</a></p>
+		</li>
+		<li>
+			<span class="when">October 2025</span>
+			<h3>Firefox 144, the last for 32-bit Linux</h3>
+			<p>Mozilla ends 32-bit x86 Linux with Firefox 144. Firefox ESR
+				140 keeps getting security updates "until at least
+				September 2026".
+				<a class="src" href="https://blog.mozilla.org/futurereleases/2025/09/05/firefox-32-bit-linux-support-to-end-in-2026/">Mozilla blog</a></p>
+		</li>
+		<li class="now">
+			<span class="when">October 2026</span>
+			<h3>Soie 0.1.0</h3>
+			<p>So we wrote our own engine, one a single person can read
+				from end to end, built with the compilers SliTaz has for
+				the machines SliTaz runs on. It does not try to be Firefox:
+				it tries to show the web as it is, with as little as possible.</p>
+		</li>
+	</ol>
+	<p>
+		There is a second reason. A browser that needs half a gigabyte to
+		show a page takes that memory from everything else and today
+		everything else includes the AI models people want to run on
+		their own machine. A light engine is not only for old PCs.
+	</p>
+</div></section>
+
+<!-- Benchmarks -->
+<section id="bench" class="band">
+	<div class="part">
+		<h2>Soie and Firefox, side by side</h2>
+		<p class="intro">
+			The same pages, opened in xsoie 0.1.1 and Firefox 153 ESR, on
+			the same machine, each in a fresh window, scripts on. Soie
+			needs a thirteenth of the memory and a third of the processor
+			time; Firefox, which loads in parallel on every core, shows the
+			page a little sooner.
+		</p>
+		<div class="bench">
+		<div class="chart">
+			<h3>Memory at its peak</h3>
+			<div class="row soie"><span class="who">Soie</span><span class="bar"><i style="width: 7.8%"></i></span><span class="val">35 MB</span></div>
+			<div class="row"><span class="who">Firefox</span><span class="bar"><i style="width: 100%"></i></span><span class="val">450 MB</span></div>
+		</div>
+		<div class="chart">
+			<h3>Processor time</h3>
+			<div class="row soie"><span class="who">Soie</span><span class="bar"><i style="width: 31.2%"></i></span><span class="val">0.8 s</span></div>
+			<div class="row"><span class="who">Firefox</span><span class="bar"><i style="width: 100%"></i></span><span class="val">2.5 s</span></div>
+		</div>
+		<div class="chart">
+			<h3>Until the page is ready</h3>
+			<div class="row soie"><span class="who">Soie</span><span class="bar"><i style="width: 100%"></i></span><span class="val">1.8 s</span></div>
+			<div class="row"><span class="who">Firefox</span><span class="bar"><i style="width: 76.6%"></i></span><span class="val">1.4 s</span></div>
+		</div>
+		</div>
+		<p class="note">Averages over the six pages below.</p>
+		<div class="table"><table class="data">
+			<tr><th>Page</th><th>Memory</th><th>CPU</th><th>Ready</th></tr>
+			<tr><td>www.slitaz.org</td><td><b class="s">16</b> / 392 MB</td><td><b class="s">0.14</b> / 0.83 s</td><td><b class="s">0.6</b> / 0.5 s</td></tr>
+			<tr><td>Wikipedia, Linux</td><td><b class="s">50</b> / 467 MB</td><td><b class="s">2.46</b> / 3.80 s</td><td><b class="s">3.3</b> / 2.0 s</td></tr>
+			<tr><td>Hacker News</td><td><b class="s">18</b> / 407 MB</td><td><b class="s">0.11</b> / 1.16 s</td><td><b class="s">2.0</b> / 1.6 s</td></tr>
+			<tr><td>LWN.net</td><td><b class="s">18</b> / 419 MB</td><td><b class="s">0.13</b> / 1.16 s</td><td><b class="s">1.5</b> / 1.4 s</td></tr>
+			<tr><td>MDN, CSS</td><td><b class="s">24</b> / 436 MB</td><td><b class="s">0.28</b> / 1.73 s</td><td><b class="s">1.5</b> / 1.0 s</td></tr>
+			<tr><td>GitHub, torvalds/linux</td><td><b class="s">83</b> / 576 MB</td><td><b class="s">1.56</b> / 6.35 s</td><td><b class="s">2.2</b> / 2.0 s</td></tr>
+		</table></div>
+		<p class="note">In each cell, <b class="s">Soie</b> / Firefox.</p>
+		<p class="note">
+			Measured with <code>tools/browser-bench.sh -W</code> from the
+			Soie sources, October 30 2026 on an Intel i7-13700H under
+			SliTaz x86_64, live sites, median of 5 runs, the two browsers
+			taking turns on each page. Each browser is started on an empty
+			page and left to settle, then sent the address; the clock
+			starts there. Ready is the last change of the page on screen
+			(the window less its top 100 pixels) before 2 seconds without
+			any, sampled about every 0.3 s. CPU is the processor time of all
+			the browser's processes until ready. Memory is their PSS at its
+			peak (shared pages counted once). Firefox runs on a fresh
+			profile started once beforehand, telemetry, studies, updates,
+			sync and the captive portal check off; <code>TRACE=1</code>
+			shows every sample.
+		</p>
+
+		<h2 class="more">The same page, two engines</h2>
+		<p class="intro">Screenshots of the same 1024&times;768 view, taken the same minute (October 31, 2026; www.slitaz.org on December 9). The fonts differ (Soie uses DejaVu, as SliTaz does), the layout is the page's.</p>
+		<h3 class="pair-title">www.slitaz.org</h3>
+		<div class="pair">
+			<figure><img src="images/cmp-slitaz-soie.jpg" alt="www.slitaz.org in Soie" width="1024" height="768"><figcaption><b>Soie</b> 0.2.1</figcaption></figure>
+			<figure><img src="images/cmp-slitaz-firefox.jpg" alt="www.slitaz.org in Firefox" width="1024" height="768"><figcaption><b>Firefox</b> 153 ESR</figcaption></figure>
+		</div>
+		<h3 class="pair-title">Wikipedia</h3>
+		<div class="pair">
+			<figure><img src="images/cmp-wikipedia-soie.jpg" alt="Wikipedia in Soie" width="1024" height="768"><figcaption><b>Soie</b> 0.1.2</figcaption></figure>
+			<figure><img src="images/cmp-wikipedia-firefox.jpg" alt="Wikipedia in Firefox" width="1024" height="768"><figcaption><b>Firefox</b> 153 ESR</figcaption></figure>
+		</div>
+		<p class="note">Wikipedia content under CC BY-SA.</p>
+		<h3 class="pair-title">MDN Web Docs</h3>
+		<div class="pair">
+			<figure><img src="images/cmp-mdn-soie.jpg" alt="MDN Web Docs in Soie" width="1024" height="768"><figcaption><b>Soie</b> 0.1.2</figcaption></figure>
+			<figure><img src="images/cmp-mdn-firefox.jpg" alt="MDN Web Docs in Firefox" width="1024" height="768"><figcaption><b>Firefox</b> 153 ESR</figcaption></figure>
+		</div>
+		<p class="note">MDN content under CC BY-SA. Some of MDN's top bar controls are still missing in Soie.</p>
+		<h3 class="pair-title">Hacker News</h3>
+		<div class="pair">
+			<figure><img src="images/cmp-hn-soie.jpg" alt="Hacker News in Soie" width="1024" height="768"><figcaption><b>Soie</b> 0.1.2</figcaption></figure>
+			<figure><img src="images/cmp-hn-firefox.jpg" alt="Hacker News in Firefox" width="1024" height="768"><figcaption><b>Firefox</b> 153 ESR</figcaption></figure>
+		</div>
+	</div>
+</section>
+
+<!-- Inside -->
+<section><div class="part">
+	<h2>What is inside</h2>
+	<p class="intro">
+		One engine, a few extensions, small browsers: each piece does one
+		thing and every choice is written down in
+		<a href="https://hg.slitaz.org/soie/file/tip/doc/DECISIONS.md">DECISIONS.md</a>.
+	</p>
+	<div class="cards">
+		<div class="card">
+			<h3>libsoie</h3>
+			<p>The engine. HTML parsed the way the WHATWG says (it passes
+				the html5lib tree tests), the CSS cascade (it passes
+				css-parsing-tests), blocks, inline text, tables, flexbox,
+				grid, SVG and the 2D canvas, painted with FreeType and
+				HarfBuzz. Restyle and layout are incremental: a page that
+				changes costs what changed.</p>
+		</div>
+		<div class="card">
+			<h3>Extensions</h3>
+			<p>What a browser needs beyond the engine, each a small module:
+				cookies, content blocking, WebP, JavaScript with QuickJS
+				(DOM, fetch, workers), plus audio and video with FFmpeg,
+				Media Source Extensions included: YouTube plays.</p>
+		</div>
+		<div class="card">
+			<h3>Browsers</h3>
+			<p><b>xsoie</b> for X11 and <b>wsoie</b> for Wayland, for the
+				lightest systems; <b>SoieView</b>, a GTK&nbsp;3 widget for
+				<a href="https://hg.slitaz.org/toile">Toile</a>, the SliTaz
+				desktop browser.</p>
+		</div>
+		<div class="card">
+			<h3>Solid</h3>
+			<p>Reviewed before release by AI models other than the one
+				that wrote the code: a security audit by Grok, a second one
+				by Claude Fable&nbsp;5.1 with AddressSanitizer and a fuzzer,
+				and a performance review. The tests run under
+				AddressSanitizer and on real sites; random changes to pages
+				are checked against a fresh layout.</p>
+		</div>
+		<div class="card">
+			<h3>Simple</h3>
+			<p>Plain C99, a plain Makefile, no toolkit in the engine, no
+				code generator, no build system to learn: <code>make</code>
+				and it builds on old compilers too. Under 65,000 lines of
+				code, blank lines and comments left out:
+				<code>tools/loc.sh</code> counts them.</p>
+		</div>
+		<div class="card">
+			<h3>Yours</h3>
+			<p>BSD licence. A C API to embed the engine (<code>soie.h</code>),
+				an ABI for extensions (<code>ext.h</code>) and a headless
+				renderer <code>soie-render</code>, for tests and
+				screenshots.</p>
+		</div>
+	</div>
+	<p class="note">Against the Web Platform Tests, the test suite the
+		big engines share: 66&nbsp;% of 100 flexbox reftests and
+		53&nbsp;% of 100 grid reftests pass, compared as WPT compares
+		them. A fixed subset at a pinned WPT commit, run by
+		<a href="https://hg.slitaz.org/soie/file/tip/tests/wpt">tests/wpt</a>
+		in 35 seconds; each failure is a layout bug on the list.</p>
+</div></section>
+
+<!-- Story -->
+<section id="story"><div class="part">
+	<h2>How Soie was built</h2>
+	<p>Soie was written in a week by one person and an AI. Christophe
+		Lincoln designed the engine, set the constraints (plain C99, old
+		compilers, i486), decided every architecture question and wrote
+		them down in
+		<a href="https://hg.slitaz.org/soie/file/tip/doc/DECISIONS.md">DECISIONS.md</a>.
+		Claude wrote the code. Every change was tested and approved by
+		Christophe, who created SliTaz twenty years ago and has
+		shipped free software ever since; the AI reviews above came on
+		top of that. Pages were tested by hand on dozens of real sites;
+		every bug was reported back and fixed, and most fixes came with a
+		test in the
+		<a href="https://hg.slitaz.org/soie/file/tip/tests">test corpus</a>.
+		Two things made this possible: twenty years of building a Linux
+		that fits on anything, and a willingness to read what was
+		written. The result is a code base a single person can read from
+		end to end, and we expect it to be read.</p>
+</div></section>
+
+<!-- Get it -->
+<section id="get" class="band">
+	<div class="part">
+		<h2>Get Soie 0.2.1</h2>
+		<p>On SliTaz, the lightest way to browse the web:</p>
+		<pre><code>spk-add xsoie</code></pre>
+		<p>Soie comes in many packages, so that a system installs only what it
+			needs:</p>
+		<div class="table"><table class="data text">
+			<tr><th>Package</th><th>What it holds</th></tr>
+			<tr><td><b>soie</b></td><td>the engine, with cookies, content blocking, WebP and JavaScript</td></tr>
+			<tr><td><b>xsoie</b></td><td>the X11 browser</td></tr>
+			<tr><td><b>wsoie</b></td><td>the Wayland browser (x86_64)</td></tr>
+			<tr><td><b>soie-gtk</b></td><td>SoieView, the GTK 3 widget Toile uses</td></tr>
+			<tr><td><b>soie-media</b></td><td>audio and video, with FFmpeg and ALSA</td></tr>
+			<tr><td><b>soie-dev</b></td><td>headers, static library, pkg-config files, soie-render</td></tr>
+		</table></div>
+		<p>From the sources on any
+			GNU/Linux with a C99 compiler, GNU make, pkg-config, FreeType,
+			HarfBuzz, libpng and libjpeg (the browsers also want Xlib or
+			Wayland, GnuTLS and zlib; the extensions libwebp, FFmpeg and
+			ALSA, and QuickJS 2026-06-04):</p>
+		<pre><code>wget https://hg.slitaz.org/soie/archive/0.2.1.tar.gz
+tar xzf 0.2.1.tar.gz &amp;&amp; cd soie-0.2.1
+make &amp;&amp; make check
+make install PREFIX=/usr</code></pre>
+		<p>The <a href="https://hg.slitaz.org/soie/file/tip/README.md">README</a>
+			tells the rest; what changed in each release is in the
+			<a href="https://hg.slitaz.org/soie/file/tip/doc/CHANGELOG.md">changelog</a>
+			(also as an <a href="releases.atom">Atom feed</a>), the history
+			in the <a href="https://hg.slitaz.org/soie">Mercurial repository</a>,
+			mirrored on <a href="https://github.com/SliTazOS/soie">GitHub</a>.</p>
+	</div>
+</section>
+
+<!-- Limits -->
+<section><div class="part">
+	<h2>What Soie does not do yet</h2>
+	<p>Soie is only young, and we would rather say it here than let you find
+		out:</p>
+	<ul class="limits">
+		<li>Google search and YouTube may stop answering after a while:
+			their bot checks do not trust a JavaScript engine that is not
+			SpiderMonkey or V8.</li>
+		<li>No JavaScript inside iframes yet.</li>
+		<li>No HSTS: an https page may be redirected to http.</li>
+		<li>No <code>:hover</code> or <code>:focus</code> styles.</li>
+		<li>No tabs in xsoie and wsoie (Toile has them).</li>
+		<li>Some pages still lay out differently from Firefox: the
+			comparisons above show where we stand.</li>
+	</ul>
+	<h3 class="pair-title">YouTube, forty seconds apart</h3>
+	<div class="pair">
+		<figure><img src="images/youtube-playing.jpg" alt="Big Buck Bunny playing on YouTube in xsoie" width="1024" height="768"><figcaption><b>Playing</b>, xsoie 0.1.1, 329 MB</figcaption></figure>
+		<figure><img src="images/youtube-stopped.jpg" alt="YouTube's player saying something went wrong, in xsoie" width="1024" height="768"><figcaption><b>Stopped</b> by YouTube, the same session</figcaption></figure>
+	</div>
+	<p class="note">October 30, 2026, Big Buck Bunny (Blender Foundation,
+		CC BY 3.0), cookies refused. Memory is the PSS of xsoie while it
+		played. Video plays, Media Source Extensions included; it is
+		YouTube that stops sending it, sometimes after a minute,
+		sometimes not at all.</p>
+	<p>Bugs and ideas are welcome on the
+		<a href="https://maille.slitaz.org/tags/soie">SliTaz forum</a>.</p>
+</div></section>
+
+<!-- Footer -->
+<footer id="footer">
+	<p>
+		Copyright &copy; 2026
+		<a href="https://www.slitaz.org/">SliTaz</a> -
+		<a href="https://hg.slitaz.org/soie">Repository</a>
+		<a href="https://github.com/SliTazOS/soie">GitHub mirror</a>
+		<a href="https://maille.slitaz.org/tags/soie">Forum</a>
+		<a href="https://x.com/SliTazOS">X</a>
+	</p>
+	<p>Soie is free software, under the BSD licence (2 clauses). This page
+		is rendered by Soie as well as by the others.</p>
+</footer>
+
+<script src="menu.js"></script>
+</body>
+</html>

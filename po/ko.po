@@ -1,0 +1,236 @@
+#
+msgid ""
+msgstr ""
+"Project-Id-Version: soie\n"
+"Report-Msgid-Bugs-To: \n"
+"POT-Creation-Date: 2026-11-23 23:00+0100\n"
+"PO-Revision-Date: 2026-12-07 13:25+0900\n"
+"Last-Translator: Otrona <otrona@slitaz.org>\n"
+"Language-Team: Korean\n"
+"Language: ko\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+
+msgid "_Back"
+msgstr "뒤로(_B)"
+
+msgid "_Forward"
+msgstr "앞으로(_F)"
+
+msgid "_Reload"
+msgstr "새로 고침(_R)"
+
+msgid "_Copy"
+msgstr "복사(_C)"
+
+msgid "Copy _Link Address"
+msgstr "링크 주소 복사(_L)"
+
+msgid "Copy _Image Address"
+msgstr "이미지 주소 복사(_I)"
+
+msgid "_Paste"
+msgstr "붙여넣기(_P)"
+
+#, c-format
+msgid "not found"
+msgstr "찾을 수 없음"
+
+msgid "Error"
+msgstr "오류"
+
+msgid "Cannot open this page"
+msgstr "이 페이지를 열 수 없습니다"
+
+msgid "This site does not allow its pages in frames"
+msgstr "이 사이트는 프레임 내 페이지 표시를 허용하지 않습니다"
+
+msgid "Files are not downloaded from frames"
+msgstr "프레임에서는 파일을 다운로드할 수 없습니다"
+
+msgid "Wrong user name or password."
+msgstr "사용자 이름 또는 비밀번호가 올바르지 않습니다."
+
+#, c-format
+msgid "Downloading to %s"
+msgstr "%s에 다운로드 중"
+
+msgid "cancelled"
+msgstr "취소됨"
+
+msgid "failed"
+msgstr "실패"
+
+#, c-format
+msgid "Download failed: %s"
+msgstr "다운로드 실패: %s"
+
+#, c-format
+msgid "Saved to %s"
+msgstr "%s에 저장됨"
+
+msgid "Log in"
+msgstr "로그인"
+
+msgid "No page is asking for a login."
+msgstr "로그인을 요청하는 페이지가 없습니다."
+
+msgid " asks for a user name and a password."
+msgstr "에서 사용자 이름과 비밀번호를 요청합니다."
+
+msgid "The server says:"
+msgstr "서버 메시지:"
+
+msgid ""
+"This connection is not encrypted: the password goes over the network as it "
+"is."
+msgstr ""
+"암호화되지 않은 연결입니다. 비밀번호가 네트워크를 통해 그대로 전송됩니다."
+
+msgid "User name"
+msgstr "사용자 이름"
+
+msgid "Password"
+msgstr "비밀번호"
+
+msgid "Cancel"
+msgstr "취소"
+
+msgid "Kept in memory until the browser closes, sent to this server only."
+msgstr "브라우저를 닫을 때까지 메모리에 임시 보관되며 이 서버로만 전송됩니다."
+
+msgid "The cookies and logins are cleared."
+msgstr "쿠키와 로그인 정보를 삭제했습니다."
+
+msgid "Could not write ~/.config/soie/settings."
+msgstr "~/.config/soie/settings 파일을 저장할 수 없습니다."
+
+msgid "Saved; what was not valid was left as it was."
+msgstr "저장했습니다. 유효하지 않은 값은 기존 설정을 유지했습니다."
+
+msgid "Saved."
+msgstr "저장했습니다."
+
+msgid "All"
+msgstr "모두 허용"
+
+msgid "No third-party"
+msgstr "제3자 제외"
+
+msgid "None"
+msgstr "허용 안 함"
+
+msgid "As the system's"
+msgstr "시스템 설정 따름"
+
+msgid "Light"
+msgstr "밝게"
+
+msgid "Dark"
+msgstr "어둡게"
+
+msgid "Settings"
+msgstr "설정"
+
+msgid "Browsing"
+msgstr "웹 탐색"
+
+msgid "Start page"
+msgstr "시작 페이지"
+
+#, no-c-format
+msgid "Search with (a URL, %s for the words)"
+msgstr "검색 URL(검색어 자리에 %s 입력)"
+
+msgid "Pages"
+msgstr "페이지"
+
+msgid "Colours:"
+msgstr "색상:"
+
+msgid "Zoom, in percent (30 to 300)"
+msgstr "확대/축소 비율(30~300%)"
+
+msgid "Privacy"
+msgstr "개인정보 보호"
+
+msgid "Cookies:"
+msgstr "쿠키:"
+
+msgid "Block the hosts of my list"
+msgstr "목록에 있는 호스트 차단"
+
+msgid "The list:"
+msgstr "목록:"
+
+msgid ", a host a line."
+msgstr " (한 줄에 호스트 하나씩)"
+
+msgid "Downloads"
+msgstr "다운로드"
+
+msgid "Save files in"
+msgstr "파일 저장 위치"
+
+msgid "Save"
+msgstr "저장"
+
+msgid "Clear the cookies and logins"
+msgstr "쿠키와 로그인 정보 삭제"
+
+msgid ""
+"Scripts and cookies apply to the next pages; other windows take the settings "
+"when they open."
+msgstr ""
+"스크립트와 쿠키 설정은 다음에 여는 페이지부터 반영되며, 다른 창은 새로 열 때 "
+"적용됩니다."
+
+msgid "a public page may not reach the local network"
+msgstr "외부 페이지는 로컬 네트워크에 접근할 수 없음"
+
+msgid "a local network page may not reach this machine"
+msgstr "로컬 네트워크 페이지는 이 시스템에 접근할 수 없음"
+
+msgid "could not connect"
+msgstr "연결할 수 없음"
+
+msgid "TLS unavailable"
+msgstr "TLS 사용 불가"
+
+msgid "not a readable file"
+msgstr "읽을 수 없는 파일"
+
+msgid "bad data: URL"
+msgstr "잘못된 data: URL"
+
+msgid "bad method"
+msgstr "잘못된 메서드"
+
+msgid "bad URL"
+msgstr "잘못된 URL"
+
+msgid "download cut"
+msgstr "다운로드 중단됨"
+
+msgid "no response"
+msgstr "응답 없음"
+
+msgid "not HTTP"
+msgstr "HTTP 응답 아님"
+
+msgid "body too large"
+msgstr "응답 본문이 너무 큼"
+
+msgid "blocked"
+msgstr "차단됨"
+
+msgid "file:// from a web page"
+msgstr "웹 페이지에서는 file://에 접근할 수 없음"
+
+msgid "unsupported URL scheme"
+msgstr "지원하지 않는 URL 스킴"
+
+msgid "bad redirection"
+msgstr "잘못된 리디렉션"

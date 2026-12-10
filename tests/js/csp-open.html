@@ -1,0 +1,10 @@
+<!doctype html><head>
+<meta http-equiv="Content-Security-Policy" content="script-src 'self' 'unsafe-inline' 'unsafe-eval'; img-src 'none'">
+</head><p id=p onclick="console.log('handler ran')">p</p>
+<script>
+var o = [];
+o.push(eval('1 + 1'), Function('return 3')(), (async function () {}).constructor === Object.getPrototypeOf(async function () {}).constructor);
+console.log(o.join(' | '));
+document.getElementById('p').click();
+setTimeout('console.log("string timer ran")', 0);
+</script>

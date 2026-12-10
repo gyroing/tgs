@@ -1,0 +1,287 @@
+# TGS (`tgs` — Text Graphic Soie) — Complete User & Technical Guide
+
+---
+
+## 1. Overview & Zero-Compositor Architecture
+
+**TGS (`tgs` — Text Graphic Soie)** is a standalone, pure-C99 terminal web browser built on the **Soie 0.2.1** web engine (SliTazOS) and the **liboctant** terminal graphics/text/editor toolkit.
+
+### Zero GUI / Zero Compositor Design
+Unlike headless-browser streamers or GUI toolkits, TGS (Text Graphic Soie) requires **no display server, no compositor, and no GUI framework**:
+* **No X11 / Xvfb / Wayland / SurfaceFlinger**
+* **No GTK / Qt / SDL / OpenGL / Vulkan / Cairo**
+* **No Chromium / Electron / Gecko / WebKit**
+
+Every web page is parsed, styled, laid out, and rasterized directly into an in-memory RGBA buffer, then composited onto a unified terminal cell grid (`OctCellGrid`) using **Unicode 16 Octant (`2×4` sub-pixel)** characters and native terminal text, and emitted via differential ANSI escape sequences (**Cell-Diff** with DEC `?2026` synchronized updates).
+
+### Core Architecture Components
+1. **Web Engine (`lib/libsoie.so.0`):** HTML5 tokenizer/treebuilder, CSS3 cascade/selectors/Flexbox/Grid/`@media`/`@font-face`/`calc()`/custom properties/`prefers-color-scheme`, SVG renderer, Canvas 2D, and native HTTP/HTTPS networking (`shell/` with GnuTLS, Gzip, Brotli, UA-partitioned disk cache, HTTP Basic Auth, and content blocking).
+2. **JavaScript Engine (`ext/script.so` — QuickJS):** ES2023 runtime with DOM, Events, Fetch/XHR, Promises, Web Workers, `MutationObserver`, `IntersectionObserver`, `ResizeObserver`, `MediaSource (MSE)`, `Shadow DOM`, and persistent `localStorage`. Compiled with `-O1 -fno-strict-aliasing -fwrapv` plus automated `WeakMap/WeakSet` primitive-key guards for ARM64/Clang stability.
+3. **Terminal Graphics, Text & Editor (`liboctant/liboctant.a`):**
+   * **`NATIVE` text mode:** Crisp native terminal font rendering with exact RTL/LTR BiDi alignment and unbroken SGR runs per span.
+   * **`OCT-TTF` text mode:** Direct integration with Soie's resolved `@font-face` and system TTF/OTF fonts via `FreeType + HarfBuzz + FriBidi`, using `FT_LOAD_TARGET_MONO` for sharp small text (`<= 11px`).
+   * **True Reflow:** Changing font scale (`[` / `]`) or zoom (`+` / `-`) updates `soie_fonts_scale()` / `soie_fonts_cell_min()`, invalidates cached layout boxes (`fmetrics`), and reflows every line cleanly without left-edge clipping.
+   * **Zero-Alloc Video Compositor & Cell-Diff:** Specialized `2×2` integer box filter on `4×8` cells with zero per-frame `malloc`, paired with `oct_grid_render_ansi_diff()` to transmit only changed cells over the PTY.
+4. **Media & Audio (`ext/media.so` — FFmpeg + PulseAudio/ALSA):** Multi-threaded FFmpeg decoding (`2..4` threads, `FRAME + SLICE`), dirty-rect video repaints (`repaint == 2` via `shell_dirty()` + `shell_paint_rect()`), MSE streaming (YouTube & modern HTML5 players), direct local media playback (`.webm`, `.mp4`, `.ogg`, `.mp3`, `.wav`), and cross-platform **PulseAudio** (cached latency clock) or **ALSA** audio.
+5. **Other Dynamic Extensions:** `ext/webp.so` (WebP decoding), `ext/cookies.so` (persistent + private-tab cookie jars), and `ext/block.so` (host-based ad/tracker blocking).
+
+---
+
+## 1.5. Unicode 16.0 Octant Font Requirement (`font_octant/`)
+
+**TGS requires a terminal font with Unicode 16.0 Octant glyphs (`U+1CD00`–`U+1CDE5` + 26 legacy block/quadrant/sextant characters).** Introduced in Unicode 16.0 (2024), Octants provide all 256 solid `2×4` sub-pixel block combinations per character cell, enabling high-density graphics and video in plain UTF-8 terminals without any display server or compositor.
+
+* **Bundled `font_octant/4x8-octant.ttf` / `4x8-octant.bdf` (Recommended):** Matches TGS's default `4×8` CSS cell grid 1:1 for razor-sharp readability and maximum detail in **Termux** (`~/.termux/font.ttf`), **Linux framebuffer console (`fbterm`)**, **Windows Terminal (WSL)**, and desktop terminals. Supports basic Latin (from `https://hea-www.harvard.edu/~fine/Tech/x11fonts.html`), Persian, and Arabic (designed by Amirhossein Navabi), and is user-extensible via `font_octant/bdf_letters_octant_to_ttf.py`.
+* **Microsoft Cascadia Code (`CascadiaCode-2407.24` or newer):** Available at `https://github.com/microsoft/cascadia-code/releases` — full Unicode coverage with complete Octant glyphs.
+* Full setup & font-editing guide: see **[font_octant/README.md](font_octant/README.md)**.
+
+---
+
+## 2. Building & Installation Summary
+
+See **[BUILD.md](BUILD.md)** for full per-platform instructions (Termux, Debian/Ubuntu, WSL/WSL2, Alpine/musl, Fedora, Arch, macOS, FreeBSD).
+
+```sh
+# Automatic platform dependency install + build + check:
+sh tools/build.sh --install-deps
+
+# Or manual single-command build (auto-fetches/patches QuickJS once into vendor/quickjs):
+make
+make check
+make help    # Show all targets and variables
+make info    # Show detected platform, compiler, and optional libraries
+```
+
+### `Makefile` Targets Quick Reference
+* `make` / `make all` — Build core libraries, `browser/tgs`, CLI tools, and all extensions including `ext/script.so`.
+* `make check` — Run `tests/unit`, `tests/test_liboctant`, and offline `tools/tgs-render` smoke test.
+* `make package` — Package portable release tarball into `dist/tgs-<version>-<os>-<arch>.tar.gz`.
+* `make install` — Install binaries, libraries, headers, and extensions to `$(DESTDIR)$(PREFIX)`.
+* `make clean` — Remove compiled build artifacts while keeping `vendor/` intact.
+* `make upstream-sync` — Optionally clone pinned upstream Soie `0.2.1` into `vendor/soie-upstream` (skipped if present).
+
+### `Makefile` Build Variables Quick Reference
+* `NO_JS=0|1` — Toggle QuickJS auto-fetch and `ext/script.so` build (`1` for offline no-JS builds).
+* `NO_TTF=0|1` — Toggle `OCT-TTF` (`FreeType + HarfBuzz + FriBidi`) vs native-only build (auto-detected).
+* `AUDIO=pulse|alsa|none` — Select audio backend for `ext/media.so` (auto: `pulse` -> `alsa` -> `none`).
+* `HARFBUZZ=0|1` — Toggle HarfBuzz shaping inside `libsoie` (auto-detected).
+* `QUICKJS_SRC=<dir>` / `QUICKJS=<prefix>` — Override QuickJS source path or system library prefix.
+* `PREFIX=<dir>` / `DESTDIR=<dir>` — Installation prefix (auto-detects Termux, Homebrew, BSD, Linux) and staging root.
+* `CC=<cc>` / `AR=<ar>` / `PKG_CONFIG=<pc>` / `CFLAGS=...` / `LDFLAGS=...` — Toolchain overrides.
+
+---
+
+## 3. Complete Environment Variables Reference
+
+Every environment variable recognized by `tgs`, `libsoie`, `shell`, `liboctant`, and extensions:
+
+### User-Agent, Viewport & Appearance
+| Variable | Default | Description |
+|---|---|---|
+| `SOIE_UA_MODE` | `auto` | Unified User-Agent mode for HTTP headers and JS `navigator.userAgent`:<br>• `auto`: Desktop Firefox (`AD`) by default; switches automatically to Mobile (`AM`) when effective CSS width `< 300px`; uses `Soie/0.2` (`AS`) on `youtube.com`/`youtu.be` for full ShadyDOM/MSE compatibility.<br>• `desktop`: Desktop Firefox 128 (`D`).<br>• `mobile`: Mobile Firefox Android (`M`), preserving YouTube compatibility.<br>• `mobile-strict`: Force Mobile UA on all sites including YouTube.<br>• `soie`: Native `Mozilla/5.0 (X11; Linux) Soie/0.2` (`S`). |
+| `SOIE_USER_AGENT` | Unset | Custom User-Agent string (overrides `SOIE_UA_MODE`; displays `C` in status badge). |
+| `SOIE_VIEW_CSS_W` | Managed by `tgs` | Effective viewport CSS width in pixels used by `auto` UA mode to detect very narrow viewports (`< 300px`). |
+| `SOIE_DARK` | Auto | `1`: force `prefers-color-scheme: dark`. `0`: force light. Falls back to `COLORFGBG` when unset. |
+| `COLORFGBG` | Terminal env | `"fg;bg"` hint; if background index `< 7`, dark mode is auto-selected. |
+| `COLORTERM` | Terminal env | `truecolor` or `24bit` enables automatic 24-bit TrueColor (`rgb2-fast-24c`). |
+| `TERM` | Terminal env | Used for automatic 16/256/24-bit color depth detection. |
+
+### Media, Audio & Network
+| Variable | Default | Description |
+|---|---|---|
+| `SOIE_AUDIO` | Auto | `none`: disable audio output (silent video playback). On ALSA builds, selects the ALSA device name (e.g. `default`, `hw:0,0`). |
+| `SOIE_MEDIA_SLOW` | `0` | Artificial `N` ms delay per decoded video frame for testing frame-drop/keep-up behavior. |
+| `SOIE_SEARCH` | DuckDuckGo Lite | Search engine URL template containing `%s` used when typing keywords into the address bar (overridden by `about:settings`). |
+| `LANG` / `LC_ALL` / `LC_MESSAGES` | System locale | Determines the HTTP `Accept-Language` header. |
+
+### Storage, Extensions, Cookies & Blocking
+| Variable | Default | Description |
+|---|---|---|
+| `SOIE_EXT_DIR` | `./ext` next to binary or `$(PREFIX)/lib/soie/ext` | Custom directory from which dynamic `.so` extensions (`script.so`, `media.so`, `webp.so`, `cookies.so`, `block.so`) are loaded. |
+| `SOIE_COOKIES` | `$XDG_DATA_HOME/soie/cookies.txt` | Path to persistent cookie jar. Set to empty string `""` for RAM-only cookies. |
+| `SOIE_STORAGE` | `$XDG_DATA_HOME/soie/storage` | Directory for per-origin `localStorage` JSON files. Set to `""` for RAM-only storage. |
+| `SOIE_BLOCK` | `$XDG_CONFIG_HOME/soie/block.txt` | Host blocklist file (one hostname per line) for `ext/block.so`. |
+| `XDG_CONFIG_HOME` | `~/.config` | Stores `soie/settings`, `soie/bookmarks.tsv`, `soie/history.tsv`, and `soie/block.txt`. |
+| `XDG_DATA_HOME` | `~/.local/share` | Stores `soie/cookies.txt` and `soie/storage/`. |
+| `XDG_CACHE_HOME` | `~/.cache` | Stores HTTP cache, crash reports (`soie/crash-<PID>.txt`), and slow-task logs (`soie/busy.log`). |
+| `XDG_DOWNLOAD_DIR` | `~/Downloads` | Default destination folder for downloaded files (configurable in `about:settings`). |
+| `HOME` / `PREFIX` | System env | Used for font discovery (`$PREFIX/share/fonts`, `~/.local/share/fonts`) and default paths. |
+
+### Debugging & Profiling
+| Variable | Default | Description |
+|---|---|---|
+| `SOIE_DEBUG` | Unset | `1`: JS errors, `.so` load errors, and page load summary.<br>`2`: full network/script requests, cache stats, key events, and `busy` timings.<br>`3`: detailed per-frame paint timings. |
+| `SOIE_DEBUG_HEAP` | Unset | `1`: logs QuickJS heap stats, object counts, and largest detached DOM wrapper trees every 10 s. |
+| `SOIE_DEBUG_JS` | Unset | Path to a JavaScript file executed inside the current page via debug API. |
+| `SOIE_DEBUG_JS_START` | Unset | Path to a JavaScript file injected at the start of `<head>` before page scripts run. |
+| `SOIE_NO_GDB` | Unset | `1`: skip spawning `gdb` on crash and write only the fast internal `_Unwind_Backtrace`. |
+| `OCTANT_DEBUG` | Unset | `1`: print `liboctant` image pipeline debug info. |
+
+---
+
+## 4. Command-Line Parameters (CLI)
+
+### Interactive Browser: `./browser/tgs`
+```sh
+./browser/tgs [options] [url | local_file.html | local_video.webm]
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `-h`, `--help` | — | Print CLI usage and shortcut summary. |
+| `--ua <mode\|string>` | `auto` | User-Agent policy: `auto`, `desktop`, `mobile`, `mobile-strict`, `soie`, or custom UA string. |
+| `--text-mode <m>` | `native` | Text renderer: `native` (terminal font) or `octant` (`OCT-TTF` browser font). |
+| `--mode <spec>` | `auto` (`rgb2-fast-24c`) | Octant image pipeline: `rgb2-fast-24c`, `rgb2-fast-256c`, `fs-err-16c`, `bayer-lin-16c`, `clahe-stroke-1bit`, `luma-1bit`, `lab-km-24c`, `rgb2-exact-24c`. |
+| `--cell <WxH>` | `4x8` | CSS pixels per terminal cell (e.g., `4x8` compact default, `8x16` wider view). |
+| `--font <path.ttf>` | Auto | Optional TTF/OTF override font in `OCT-TTF` mode. |
+| `--font-size <px>` / `--size <px>` | `0` (follow CSS) | Force a fixed pixel font size in `OCT-TTF` mode. |
+| `--font-scale <mult>` | `1.0` | Font size multiplier in `OCT-TTF` mode (with full layout reflow). |
+| `--shape` / `--no-shape` | `--no-shape` | Enable/disable manual pure-C99 Arabic/Persian shaping in `NATIVE` mode (only for legacy terminals without native BiDi). |
+| `--dark` / `--light` | Auto | Force dark or light `prefers-color-scheme`. |
+| `--no-scripts` | Enabled | Disable JavaScript execution completely. |
+
+### Headless ANSI Renderer: `./tools/tgs-render`
+Renders a local HTML file to ANSI UTF-8 output (for piping, scripts, or `less -R`):
+```sh
+./tools/tgs-render [options] <file.html>
+```
+Supported options: `--cols N` (default `100`), `--rows N` (default `36`; `0` = full document height), `--cell WxH`, `--zoom F`, `--mode <spec>`, `--text-mode octant|native`, `--font <path.ttf>`, `--font-size <px>`, `--font-scale <mult>`, `--shape`/`--no-shape`, `--dark`, `-o <file.ans>`.
+
+### Practical Examples
+```sh
+# Start PulseAudio on Termux
+pulseaudio --start 2>/dev/null || true
+
+# Open YouTube (auto mode selects AS / Soie/0.2 for reliable MSE video)
+./browser/tgs https://www.youtube.com
+
+# Open local HTML or local video with relative paths
+./browser/tgs website/index.html
+./browser/tgs tests/media/clip.webm
+
+# Force desktop UA with OCT-TTF font rendering
+./browser/tgs --ua desktop --text-mode octant https://en.wikipedia.org
+
+# Silent video with verbose debug log
+SOIE_AUDIO=none SOIE_DEBUG=2 ./browser/tgs https://example.com 2> ./soie.log
+```
+
+---
+
+## 5. Complete Keyboard Shortcuts & Mouse Reference
+
+Shortcuts are cleanly split into **universal standard browser shortcuts** (`Ctrl` / `F`-keys, portable across every terminal) and **safe render/engine toggles** (`Alt+Shift+<Key>` with `F`-key fallbacks).
+
+### A. Standard Browser Shortcuts
+
+| Shortcut | Action |
+|---|---|
+| `Ctrl+L` or `F6` | Focus Address Bar (selects current URL) |
+| `Ctrl+Space` or `F2` | Cycle built-in IME keyboard layout (`EN` / `FA ISIRI-9147` / `AR` / `RU`) in Address Bar, Find Bar, and page text inputs |
+| `Ctrl+T` | Open a new tab |
+| `Alt+Shift+N` | Open a new **Private Tab** (RAM-only private cookie jar, no history saved) |
+| `Ctrl+W` | Close the active tab |
+| `Ctrl+E` or `F4` or click `[1/N]` | Toggle floating Tab Switcher (`Up`/`Down`/`1..9`/`Enter` switch, `x` close, `+` new tab, `Esc` dismiss) |
+| `Ctrl+Tab` or `Ctrl+PgDn` | Switch to next tab |
+| `Ctrl+Shift+Tab` or `Ctrl+PgUp` | Switch to previous tab (`Alt+1`..`Alt+9` jump directly to tab) |
+| `Ctrl+B` / `Alt+Left` / `Backspace` / `[<]` | Navigate Back |
+| `Ctrl+N` / `Alt+Right` / `[>]` | Navigate Forward |
+| `Ctrl+R` / `F5` / `[R]` | Reload current page |
+| `Ctrl+F` or `/` | Open Find Bar (`Enter`: next match, `F3` / `Shift+Enter`: previous match, `Esc`: close) |
+| `Ctrl+D` | Toggle Downloads Manager (`Up`/`Down` select, `x` cancel active download, `Esc` close) |
+| `Ctrl+S` | Toggle Bookmark for the current page |
+| `Ctrl+K` | Open Bookmarks page (`tgs:bookmarks`) |
+| `Ctrl+H` | Open Browsing History page (`tgs:history`) |
+| `F12` | Open built-in Settings page (`about:settings`) |
+| `Ctrl+C` | Copy selected text to internal clipboard + **system clipboard (OSC 52)** |
+| `Ctrl+X` | Cut selected text from focused input to clipboard + OSC 52 |
+| `Ctrl+V` | Paste from internal clipboard (OS paste also works automatically via **Bracketed Paste**) |
+| `Ctrl+A` | Select all text on the page or in the focused input (`Esc` clears selection) |
+| `Tab` / `Shift+Tab` | Move keyboard focus across links, buttons, inputs, and `<video>`/`<audio>` elements (drawn with a dashed blue `#38BDF8` perimeter ring and auto-scroll) |
+| `Space` / `Enter` | On focused `<video>`/`<audio>`: Play/Pause. On focused link/button: activate. Outside focused elements: `Space` pages down |
+| `Up`/`Down` · `j`/`k` · `PgUp`/`PgDn` · `Home`/`End` · `g`/`G` | Smooth page scrolling |
+| `+` (or `=`) / `-` / `0` | Zoom in / Zoom out (with true layout reflow) / Reset zoom & font scale to `100%` |
+| `[` / `]` | Decrease / Increase font size with **true layout reflow** (adjusts `OCT-TTF` font scale, or zoom in `NATIVE` mode) |
+| `Esc` | Dismiss overlays / leave URL or Find bar / clear selection / blur focused input |
+| `Ctrl+Q` or `q` (outside inputs) | Quit cleanly and restore terminal state |
+
+### B. Safe Engine & Render Toggles (`Alt+Shift+<Key>` + `F`-key fallbacks)
+
+| Shortcut | Action |
+|---|---|
+| `Alt+Shift+T` or `F9` | Toggle text rendering mode (`NATIVE` <-> `OCT-TTF`) with full reflow |
+| `Alt+Shift+R` or `F8` | Cycle Octant image pipeline (`rgb2-fast-24c`, `256c`, `fs-err-16c`, `1bit`, `lab-km-24c`, ...) |
+| `Alt+Shift+U` | Cycle User-Agent (`auto` -> `desktop` -> `mobile` -> `soie`) and reload |
+| `Alt+Shift+D` | Toggle Dark / Light theme (`prefers-color-scheme`) across all tabs |
+| `Alt+Shift+P` | Toggle terminal pinch resize mode (`Pinch-Zoom` <-> `Lock-Width HiDPI`) |
+| `Alt+Shift+S` or `F10` | Toggle manual Arabic/Persian shaping for legacy terminals without native BiDi |
+
+### C. Mouse & Touch Controls
+
+| Action | Behavior |
+|---|---|
+| **Hover (Mouse Move)** | Shows link target URL in bottom bar, `[LINK]`/`[TEXT]` cursor state, and subtle cell cursor highlight |
+| **Left Click** | Clicks links, buttons, video controls, inputs, and top-bar buttons (`[<]`, `[>]`, `[R]`, `[1/N]`, Address Bar) |
+| **Click & Drag** | Selects page or input text with live blue selection highlight in both `NATIVE` and `OCT-TTF` modes |
+| **Double / Triple Click** | Selects word / selects paragraph |
+| **Middle Click** | Opens link under cursor in a background tab |
+| **Right Click** | Opens context menu (Open Link/Image in New Tab, Copy Link/Image URL, Copy Selection, Paste, Cut, Back, Forward, Reload, Bookmark Page, Save Debug Dump) |
+| **Scroll Wheel** | Smooth burst-coalesced vertical scrolling |
+
+---
+
+## 6. Built-In Pages, Status Badge & Data Files
+
+### Built-In URLs
+* `about:soie` — Default home page.
+* `about:settings` (`F12`) — Persistent preferences (home page, search engine, scripts toggle, cookie policy, color scheme, default zoom, content blocking, download folder).
+* `tgs:bookmarks` (`Ctrl+K`) — Manage saved bookmarks with one-click delete (`[x]`).
+* `tgs:history` (`Ctrl+H`) — Last 200 visited URLs with one-click `[Clear]`.
+* `about:auth` — Automatic HTTP Basic Auth login form.
+* `about:blank` — Blank page.
+
+### Top-Right Status Badge Format
+Example: `AS|JS+AV|OCT-TTF 115%|rgb2-fast-24c`
+* **User-Agent:** `AD` (`auto` Desktop), `AM` (`auto` Mobile `<300px`), `AS` (`auto` YouTube `Soie/0.2`), or explicit `D` / `M` / `S` / `C`.
+* **Extensions:** `JS` / `!JS` (QuickJS loaded) and `+AV` / `!AV` (FFmpeg media loaded).
+* **Text & Zoom:** `NATIVE` or `OCT-TTF` + effective zoom percentage.
+* **Image Pipeline:** Active `liboctant` rendering spec.
+
+### On-Disk Files
+* `~/.config/soie/settings` — Settings from `about:settings`
+* `~/.config/soie/bookmarks.tsv` — Saved bookmarks (`URL \t Title`)
+* `~/.config/soie/history.tsv` — Visit history (`Timestamp \t URL \t Title`)
+* `~/.config/soie/block.txt` — Blocked hostnames
+* `~/.local/share/soie/cookies.txt` — Persistent cookies
+* `~/.local/share/soie/storage/` — Per-origin `localStorage` JSON files
+* `~/.cache/soie/crash-<PID>.txt` — Crash reports with full backtrace
+* `~/.cache/soie/busy.log` — Slow-task diagnostics
+
+---
+
+## 7. Troubleshooting
+
+1. **Inspect JS errors, network failures, or extension loading:**
+   ```sh
+   SOIE_DEBUG=2 ./browser/tgs https://example.com 2> ./soie.log
+   grep -E "js error|failed|busy|ext load" ./soie.log | head -n 40
+   ```
+2. **No audio in Termux or headless Linux:**
+   ```sh
+   pulseaudio --start 2>/dev/null || true
+   # Or test silent playback to isolate audio daemon issues:
+   SOIE_AUDIO=none ./browser/tgs tests/media/clip.webm
+   ```
+3. **Broken Persian/Arabic joining on legacy terminals:**
+   Toggle `Alt+Shift+S` (`F10`) or start with `--shape`. Keep it **off** on modern BiDi-aware terminals (Termux, Windows Terminal, Kitty, WezTerm).
+4. **Inspect the latest crash report:**
+   ```sh
+   ls -lt ~/.cache/soie/crash-*.txt | head -n 3
+   tail -n 45 "$(ls -t ~/.cache/soie/crash-*.txt | head -n 1)"
+   ```
+
+---
+
+## 8. License
+
+TGS (Text Graphic Soie) and the bundled `font_octant/` font and build scripts are licensed under **CC BY 4.0 (Creative Commons Attribution 4.0 International)**. See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

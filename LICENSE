@@ -1,0 +1,53 @@
+Creative Commons Attribution 4.0 International (CC BY 4.0)
+===============================================================================
+
+Copyright (C) 2026 Amirhossein Navabi — TGS (Text Graphic Soie) & 4x8 Octant Font
+
+This project — TGS (Text Graphic Soie), including its terminal browser frontend
+(`browser/tgs.c`, `browser/term_render.*`), `liboctant`, build scripts,
+documentation, and the bundled 4x8 Persian/Arabic/Latin Octant font and build
+toolchain (`font_octant/`) — is licensed under the Creative Commons Attribution
+4.0 International License (CC BY 4.0).
+
+You are free to:
+
+  * Share — copy and redistribute the material in any medium or format for any
+    purpose, even commercially.
+  * Adapt — remix, transform, and build upon the material for any purpose, even
+    commercially.
+
+Under the following terms:
+
+  * Attribution — You must give appropriate credit, provide a link to the
+    license, and indicate if changes were made. You may do so in any reasonable
+    manner, but not in any way that suggests the licensor endorses you or your
+    use.
+  * No additional restrictions — You may not apply legal terms or technological
+    measures that legally restrict others from doing anything the license
+    permits.
+
+Full legal code:
+  https://creativecommons.org/licenses/by/4.0/legalcode
+
+Summary:
+  https://creativecommons.org/licenses/by/4.0/
+
+THE WORK IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT.
+
+-------------------------------------------------------------------------------
+Third-Party & Upstream Attributions
+-------------------------------------------------------------------------------
+* Upstream Soie 0.2.1 HTML/CSS engine (`lib/`, `shell/`, `ext/`):
+  Copyright (C) 2026 SliTaz GNU/Linux (Christophe Lincoln) — BSD-2-Clause.
+* Base Latin 4x8 bitmap glyphs in `font_octant/4x8-octant.bdf` & `.ttf`:
+  Adapted from the X11 4x8 bitmap font published at:
+  https://hea-www.harvard.edu/~fine/Tech/x11fonts.html
+  Persian and Arabic 4x8 glyphs and Unicode 16.0 Octant assembly designed and
+  created by Amirhossein Navabi (CC BY 4.0).
+* Optional third-party runtime dependencies fetched at build time or linked
+  dynamically (QuickJS: MIT; FFmpeg, FreeType, HarfBuzz, FriBidi, GnuTLS,
+  PulseAudio) remain under their respective licenses.
+
+See THIRD_PARTY_NOTICES.md for full upstream license texts.

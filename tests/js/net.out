@@ -1,0 +1,18 @@
+log: xhr sent 1
+log: sync xhr 200 3
+log: url http://example.org/d/a/b.html?x=1&y=2#top example.org /d/a/b.html ?x=1&y=2 #top http://example.org
+log: params ?x=1&y=2&z=a+b 2
+log: url2 http://example.org/ false
+log: search params a=1&b=%C3%A9%26 a,b
+log: base64 U29pZSE= Soie!
+log: utf8 2 é
+log: json {"a":[1,{"b":null}]}
+log: headers text/html false
+log: body types text/plain;charset=UTF-8 application/x-www-form-urlencoded;charset=UTF-8 image/png null multipart/form-data
+log: aborted AbortError
+log: formdata true "--B\r\nContent-Disposition: form-data; name=\"altcha\"\r\n\r\neyJ\r\n--B\r\nContent-Disposition: form-data; name=\"a%22b\"\r\n\r\nx\r\ny\r\n--B\r\nContent-Disposition: form-data; name=\"f\"; filename=\"h.txt\"\r\nContent-Type: text/plain\r\n\r\nhi\r\n--B--\r\n"
+log: xhr state 4 200
+log: xhr load soie null
+log: fetch true 200
+log: json soie 1+2+3
+log: fetch failed TypeError

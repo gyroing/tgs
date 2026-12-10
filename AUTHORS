@@ -1,0 +1,21 @@
+TGS (Text Graphic Soie) Authors & Credits
+=========================================
+
+TGS (Text Graphic Soie), liboctant & 4x8 Persian/Arabic Octant Font
+-------------------------------------------------------------------
+Amirhossein Navabi
+    Creator and maintainer of TGS (Text Graphic Soie), pure-terminal Octant
+    compositor, liboctant integration, 4x8 Persian/Arabic bitmap glyphs, and
+    the BDF-to-TTF Octant font toolchain (License: CC BY 4.0).
+
+Upstream Soie 0.2.1 Web Engine
+------------------------------
+Christophe Lincoln <pankso@slitaz.org> (SliTaz GNU/Linux)
+    Creator, architect and maintainer of Soie (License: BSD-2-Clause).
+    With assistance from Claude (Anthropic), Opencode and Navette.
+
+Base Latin 4x8 Bitmap Glyphs
+----------------------------
+Harvard X11 4x8 Font Collection
+    Source for the base 4x8 Latin ASCII bitmap glyphs:
+    https://hea-www.harvard.edu/~fine/Tech/x11fonts.html

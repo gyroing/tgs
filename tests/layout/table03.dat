@@ -1,0 +1,78 @@
+#data
+<!DOCTYPE html><body style="margin:0"><table style="border-spacing:0"><tr><td style="width:20px;padding:0">abcdefgh</td><td style="padding:0">i</td></tr></table>
+#errors
+#layout
+width=200
+#document
+| block <html> 0,0 200x20
+|   block <body> 0,0 200x20
+|     block <table> 0,0 72x20
+|       block <tbody> 0,0 72x20
+|         block <tr> 0,0 72x20
+|           block <td> 0,0 64x20
+|             line 0,0 64x20
+|               text "abcdefgh" 0,2 64x16
+|           block <td> 64,0 8x20
+|             line 64,0 8x20
+|               text "i" 64,2 8x16
+
+#data
+<!DOCTYPE html><body style="margin:0"><div style="width:160px"><table style="border-spacing:0"><tr><td style="width:100%;padding:0">ab</td><td style="padding:0">cd</td></tr></table><table style="border-spacing:0"><tr><td style="width:25%;padding:0">abcd</td><td style="padding:0">x</td></tr></table><table style="border-spacing:0"><tr><td style="width:100%;padding:0">ab</td></tr></table></div>
+#errors
+#layout
+width=200
+#document
+| block <html> 0,0 200x60
+|   block <body> 0,0 200x60
+|     block <div> 0,0 160x60
+|       block <table> 0,0 160x20
+|         block <tbody> 0,0 160x20
+|           block <tr> 0,0 160x20
+|             block <td> 0,0 144x20
+|               line 0,0 144x20
+|                 text "ab" 0,2 16x16
+|             block <td> 144,0 16x20
+|               line 144,0 16x20
+|                 text "cd" 144,2 16x16
+|       block <table> 0,20 128x20
+|         block <tbody> 0,20 128x20
+|           block <tr> 0,20 128x20
+|             block <td> 0,20 32x20
+|               line 0,20 32x20
+|                 text "abcd" 0,22 32x16
+|             block <td> 32,20 96x20
+|               line 32,20 96x20
+|                 text "x" 32,22 8x16
+|       block <table> 0,40 16x20
+|         block <tbody> 0,40 16x20
+|           block <tr> 0,40 16x20
+|             block <td> 0,40 16x20
+|               line 0,40 16x20
+|                 text "ab" 0,42 16x16
+
+#data
+<!DOCTYPE html><body style="margin:0"><span style="display:inline-block"><span style="display:table-cell;vertical-align:middle;height:60px;width:40px">a</span></span><span style="display:inline-block"><span style="display:table-cell;vertical-align:middle;height:60px;width:40px">b c d e f g</span></span>
+#errors
+#layout
+width=200
+#document
+| block <html> 0,0 200x66
+|   block <body> 0,0 200x66
+|     line 0,0 200x66
+|       inline-block <span> 0,0 40x60
+|         block anonymous 0,0 40x60
+|           block anonymous 0,0 40x60
+|             block anonymous 0,0 40x60
+|               block <span> 0,0 40x60
+|                 line 0,20 40x20
+|                   text "a" 0,22 8x16
+|       inline-block <span> 40,0 40x60
+|         block anonymous 40,0 40x60
+|           block anonymous 40,0 40x60
+|             block anonymous 40,0 40x60
+|               block <span> 40,0 40x60
+|                 line 40,10 40x20
+|                   text "b c d" 40,12 40x16
+|                 line 40,30 40x20
+|                   text "e f g" 40,32 40x16
+

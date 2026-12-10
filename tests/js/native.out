@@ -1,0 +1,2 @@
+log: function getComputedStyle() { [native code] } | function setTimeout() { [native code] } | function get firstChild() { [native code] } | function toString() { [native code] } | function HTMLDivElement() { [native code] } | function mine(a) { return a + 1; }
+log: 1 | [object CSSStyleDeclaration] | true | block | "" | true | true

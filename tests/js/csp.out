@@ -1,0 +1,15 @@
+error: Refused to run an inline script: it violates the Content Security Policy directive script-src
+error: Refused to evaluate a string as JavaScript: it violates the Content Security Policy directive script-src
+error: Refused to evaluate a string as JavaScript: it violates the Content Security Policy directive script-src
+error: Refused to evaluate a string as JavaScript: it violates the Content Security Policy directive script-src
+error: Refused to evaluate a string as JavaScript: it violates the Content Security Policy directive script-src
+error: Refused to evaluate a string as JavaScript: it violates the Content Security Policy directive script-src
+log: EvalError | EvalError | 5 | true | function | EvalError | EvalError | EvalError
+error: Refused to run an inline event handler or javascript: URL: it violates the Content Security Policy directive script-src
+error: Refused to run an inline script: it violates the Content Security Policy directive script-src
+log: dynamic inline with nonce
+error: Refused to evaluate a string as JavaScript: it violates the Content Security Policy directive script-src
+log: function timer
+log: dynamic external
+error: Refused to load the script 'https://evil.example/x.js': it violates the Content Security Policy directive script-src
+log: evil script: error event

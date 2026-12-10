@@ -1,0 +1,263 @@
+#data
+<!DOCTYPE html><body style="margin:0"><span>a<div>b</div>c</span>
+#errors
+#layout
+width=100
+#document
+| block <html> 0,0 100x60
+|   block <body> 0,0 100x60
+|     block anonymous 0,0 100x20
+|       line 0,0 100x20
+|         text "a" 0,2 8x16
+|         inline <span> 0,2 8x16
+|     block <div> 0,20 100x20
+|       line 0,20 100x20
+|         text "b" 0,22 8x16
+|     block anonymous 0,40 100x20
+|       line 0,40 100x20
+|         text "c" 0,42 8x16
+|         inline <span> 0,42 8x16
+
+#data
+<!DOCTYPE html><body style="margin:0"><ol start=3 style="margin:0;padding-left:30px"><li>x<li style="list-style-position:inside">y</ol>
+#errors
+#layout
+width=100
+#document
+| block <html> 0,0 100x40
+|   block <body> 0,0 100x40
+|     block <ol> 0,0 100x40
+|       block <li> 30,0 70x20
+|         line 30,0 70x20
+|           text "3. " 6,2 24x16
+|           text "x" 30,2 8x16
+|       block <li> 30,20 70x20
+|         line 30,20 70x20
+|           text "4. " 30,22 24x16
+|           inline ::marker 30,22 24x16
+|           text "y" 54,22 8x16
+
+#data
+<!DOCTYPE html><body style="margin:0"><p style="margin:0;white-space:pre-line">a   b
+c</p><p style="margin:0;white-space:nowrap">aaa bbb ccc</p><p style="margin:0;overflow-wrap:anywhere">abcdefghijkl</p>
+#errors
+#layout
+width=40
+#document
+| block <html> 0,0 40x120
+|   block <body> 0,0 40x120
+|     block <p> 0,0 40x40
+|       line 0,0 40x20
+|         text "a b" 0,2 24x16
+|       line 0,20 40x20
+|         text "c" 0,22 8x16
+|     block <p> 0,40 40x20
+|       line 0,40 40x20
+|         text "aaa bbb ccc" 0,42 88x16
+|     block <p> 0,60 40x60
+|       line 0,60 40x20
+|         text "abcde" 0,62 40x16
+|       line 0,80 40x20
+|         text "fghij" 0,82 40x16
+|       line 0,100 40x20
+|         text "kl" 0,102 16x16
+
+#data
+<!DOCTYPE html><style>p::before{content:"[" attr(id)}p::after{content:"]"}</style><body style="margin:0"><p id=k style="margin:0">t<span style="display:contents">u</span></p>
+#errors
+#layout
+width=100
+#document
+| block <html> 0,0 100x20
+|   block <body> 0,0 100x20
+|     block <p> 0,0 100x20
+|       line 0,0 100x20
+|         text "[k" 0,2 16x16
+|         inline ::before 0,2 16x16
+|         text "t" 16,2 8x16
+|         text "u" 24,2 8x16
+|         text "]" 32,2 8x16
+|         inline ::after 32,2 8x16
+
+#data
+<!DOCTYPE html><body style="margin:0"><div style="height:100px"><div style="height:50%"></div><p style="margin:10px 0"></p><img width=40 height=20 style="width:20px;display:block"></div>
+#errors
+#layout
+width=100
+#document
+| block <html> 0,0 100x100
+|   block <body> 0,0 100x100
+|     block <div> 0,0 100x100
+|       block <div> 0,0 100x50
+|       block <p> 0,60 100x0
+|       replaced <img> 0,60 20x20
+
+#data
+<!DOCTYPE html><body style="margin:0"><p style="margin:0">aa <img width=16 height=16 style="float:right"> bb cc dd</p>
+#errors
+#layout
+width=72
+#document
+| block <html> 0,0 72x40
+|   block <body> 0,0 72x40
+|     block <p> 0,0 72x40
+|       line 0,0 56x20
+|         text "aa " 0,2 24x16
+|         text "bb" 24,2 16x16
+|       line 0,20 72x20
+|         text "cc dd" 0,22 40x16
+|       replaced float <img> 56,0 16x16
+
+#data
+<!DOCTYPE html><body style="margin:0"><input type=submit value=Go style="height:40px;border:0;padding:0;font:16px sans-serif">
+#errors
+#layout
+width=100
+#document
+| block <html> 0,0 100x46
+|   block <body> 0,0 100x46
+|     line 0,0 100x46
+|       replaced <input> 0,0 16x40
+
+#data
+<!DOCTYPE html><body style="margin:0"><div style="height:100px;width:200px"><span><img style="display:inline-block;height:100%;width:50%"></span><span style="display:inline-block;height:50%;width:20px"></span></div>
+#errors
+#layout
+width=200
+#document
+| block <html> 0,0 200x100
+|   block <body> 0,0 200x100
+|     block <div> 0,0 200x100
+|       line 0,0 200x106
+|         replaced <img> 0,0 100x100
+|         inline <span> 0,88 100x16
+|         inline-block <span> 100,50 20x50
+
+#data
+<!DOCTYPE html><body style="margin:0"><div style="position:relative;width:200px;height:100px"><div style="position:absolute;top:50%;left:50%;width:40px;height:20px;transform:translate(-50%,-50%)"></div><div style="width:30px;height:10px;transform:translateX(10px) translateY(5px)"></div><div style="width:30px;height:10px;transform:matrix(1,0,0,1,7,3) scale(2)"></div><div style="width:30px;height:10px;position:relative;top:4px;transform:translate3d(2em,0,0)"></div></div>
+#errors
+#layout
+width=400
+#document
+| block <html> 0,0 400x100
+|   block <body> 0,0 400x100
+|     block <div> 0,0 200x100
+|       block abs <div> 80,40 40x20
+|       block <div> 10,5 30x10
+|       block <div> 0,10 30x10
+|       block <div> 32,24 30x10
+
+#data
+<!DOCTYPE html><body style="margin:0"><div style="position:relative;padding-top:50%"><div style="position:absolute;top:0;bottom:0;left:0;right:0"><div style="height:100%"><div style="height:50%"></div></div></div></div>
+#errors
+#layout
+width=100
+#document
+| block <html> 0,0 100x50
+|   block <body> 0,0 100x50
+|     block <div> 0,0 100x50
+|       block abs <div> 0,0 100x50
+|         block <div> 0,0 100x50
+|           block <div> 0,0 100x25
+
+#data
+<!DOCTYPE html><body style="margin:0"><div style="padding-left:calc(0% - 100px);background:red">x</div>
+#errors
+#layout
+width=400
+#document
+| block <html> 0,0 400x20
+|   block <body> 0,0 400x20
+|     block <div> 0,0 400x20
+|       line 0,0 400x20
+|         text "x" 0,2 8x16
+
+#data
+<!DOCTYPE html><body style="margin:0"><p style="text-transform:uppercase;margin:0">communauté ωσς</p><p style="text-transform:lowercase;margin:0">ÉCOLE ŁÓDŹ</p>
+#errors
+#layout
+width=400
+#document
+| block <html> 0,0 400x40
+|   block <body> 0,0 400x40
+|     block <p> 0,0 400x20
+|       line 0,0 400x20
+|         text "COMMUNAUTÉ ΩΣΣ" 0,2 112x16
+|     block <p> 0,20 400x20
+|       line 0,20 400x20
+|         text "école łódź" 0,22 80x16
+
+#data
+<!DOCTYPE html><body style="margin:0"><div style="display:flex"><svg viewBox="0 0 112 32" style="height:40px"></svg><span>x</span></div>
+#errors
+#layout
+width=300
+#document
+| block <html> 0,0 300x40
+|   block <body> 0,0 300x40
+|     block <div> 0,0 300x40
+|       replaced <svg> 0,0 140x40
+|       block <span> 140,0 8x40
+|         line 140,0 8x20
+|           text "x" 140,2 8x16
+
+#data
+<!DOCTYPE html><body style="margin:0"><p style="margin:0;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden">a<b>b</b><br>c<br>d</p><div style="display:-webkit-box"><i>e</i>f</div>
+#errors
+#layout
+width=100
+#document
+| block <html> 0,0 100x60
+|   block <body> 0,0 100x60
+|     block <p> 0,0 100x40
+|       line 0,0 100x20
+|         text "a" 0,2 8x16
+|         text "b" 8,2 8x16
+|         inline <b> 8,2 8x16
+|       line 0,20 100x20
+|         text "c" 0,22 8x16
+|       line 0,40 100x20
+|         text "d" 0,42 8x16
+|     block <div> 0,40 100x20
+|       block <i> 0,40 8x20
+|         line 0,40 8x20
+|           text "e" 0,42 8x16
+|       block anonymous 8,40 8x20
+|         line 8,40 8x20
+|           text "f" 8,42 8x16
+
+#data
+<!DOCTYPE html><body style="margin:0"><details>t<summary>s</summary>hidden<p>hidden<summary>2nd</summary></details><details open><summary>o</summary>shown</details>
+#errors
+#layout
+width=100
+#document
+| block <html> 0,0 100x60
+|   block <body> 0,0 100x60
+|     block <details> 0,0 100x20
+|       block <summary> 0,0 100x20
+|         line 0,0 100x20
+|           text "▸ " 0,2 16x16
+|           inline ::marker 0,2 16x16
+|           text "s" 16,2 8x16
+|     block <details> 0,20 100x40
+|       block <summary> 0,20 100x20
+|         line 0,20 100x20
+|           text "▾ " 0,22 16x16
+|           inline ::marker 0,22 16x16
+|           text "o" 16,22 8x16
+|       block anonymous 0,40 100x20
+|         line 0,40 100x20
+|           text "shown" 0,42 40x16
+
+#data
+<!DOCTYPE html><body style="margin:0"><div style="width:380px"><img width=800 height=600 style="max-width:100%;height:auto;display:block"><img width=800 height=600 style="max-width:100%;max-height:150px;height:auto;display:block"></div>
+#errors
+#layout
+width=400
+#document
+| block <html> 0,0 400x435
+|   block <body> 0,0 400x435
+|     block <div> 0,0 380x435
+|       replaced <img> 0,0 380x285
+|       replaced <img> 0,285 380x150

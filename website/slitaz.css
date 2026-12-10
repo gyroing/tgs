@@ -1,0 +1,605 @@
+/*
+ * slitaz.css: the SliTaz web standard. The same file, byte for byte, on
+ * every SliTaz site; a site adds what is its own in a second file
+ * (www.css, lab.css...) and never edits this one. The master copy lives
+ * in the website repository.
+ *
+ * Black, white and one red thread: the line under the header, the name
+ * of the current page, the line the news hang on. A title needs no
+ * ornament. Corners barely rounded, hairlines, a little air between
+ * the cells; no shadow, no gradient, no pill.
+ *
+ * A drop of orange is SliTaz itself and "mind this": the dot of a hero,
+ * a warning, a state to look at, what to notice in code. Red is what you
+ * act on; orange is never a button, a link or a background.
+ *
+ * Plain CSS that Soie renders as well as Firefox: flexbox and grid; no
+ * web font, no framework, no JavaScript needed. Dark follows the system;
+ * a site with a theme switch sets data-theme on <html>.
+ *
+ *   1. Colours and sizes      5. Hero
+ *   2. Base                   6. Cells: numbers and cards
+ *   3. Header and menus       7. Sections and titles
+ *   4. Buttons and icons      8. The thread
+ *                             9. Tables and forms
+ *                            10. Footer
+ *                            11. Narrow screens
+ */
+
+/* 1. Colours and sizes */
+
+:root {
+	color-scheme: light;
+	--red:    #e74c3c;	/* the thread, and the buttons under black text */
+	--red-up: #ff6a5a;	/* red under the pointer */
+	--orange: #e67e22;	/* SliTaz itself and "mind this", never an action */
+	--ink:    #141414;	/* text on red */
+	--bg:     #ffffff;
+	--band:   #ebebeb;
+	--card:   #f5f5f5;
+	--text:   #161616;
+	--title:  #404040;	/* titles: a softer grey than the text */
+	--muted:  #595959;
+	--line:   #cfcfcf;
+	--code:   #e3e3e3;
+	--link:   #c0392b;
+	/* The header and the footer are black in both themes */
+	--head:      #0d0d0d;
+	--head-nav:  #191919;
+	--head-line: #2c2c2c;
+	--head-text: #f2f2f2;
+	--head-dim:  #a6a6a6;
+	--sans:   system-ui, -apple-system, "Segoe UI", Roboto, "DejaVu Sans",
+		sans-serif;
+	--mono:   ui-monospace, "DejaVu Sans Mono", Menlo, Consolas, monospace;
+	--radius: 5px;		/* buttons, cells, frames */
+	--gap:    .7rem;	/* between the cells of a grid */
+	--wide:   1280px;	/* header, hero, numbers */
+	--page:   1040px;	/* the reading column */
+}
+/* Dark: the system's choice, unless the switch said light... */
+@media (prefers-color-scheme: dark) {
+	:root:not([data-theme="light"]) {
+		color-scheme: dark;
+		--bg:    #141414;
+		--band:  #0f0f0f;
+		--card:  #1a1a1a;
+		--text:  #ececec;
+		--title: #ececec;
+		--muted: #929292;
+		--line:  #2e2e2e;
+		--code:  #262626;
+		--link:  #ff6a5a;
+	}
+}
+/* ...and the switch's choice, whatever the system says */
+:root[data-theme="dark"] {
+	color-scheme: dark;
+	--bg:    #141414;
+	--band:  #0f0f0f;
+	--card:  #1a1a1a;
+	--text:  #ececec;
+	--title: #ececec;
+	--muted: #929292;
+	--line:  #2e2e2e;
+	--code:  #262626;
+	--link:  #ff6a5a;
+}
+
+/* 2. Base */
+
+/* The ::before and ::after too: a knot of 12px is 12px, border included */
+*, *::before, *::after { box-sizing: border-box; }
+
+html { scroll-behavior: smooth; }
+
+body {
+	margin: 0;
+	background: var(--bg);
+	color: var(--text);
+	font: 16px/1.6 var(--sans);
+}
+
+/* A link is its colour: no line under it */
+a { color: var(--link); text-decoration: none; }
+img { max-width: 100%; }
+a:focus-visible, button:focus-visible, label:focus-visible {
+	outline: 2px solid var(--red);
+	outline-offset: 2px;
+}
+::selection { background: var(--red); color: var(--ink); }
+
+h1, h2, h3, h4 { color: var(--title); }
+h1, h2, h3 { line-height: 1.2; margin: 0 0 .5em; }
+h2 { font-size: 1.9rem; font-weight: 800; letter-spacing: -.01em; }
+h3 { font-size: 1.1rem; }
+p { margin: 0 0 1rem; }
+hr { border: 0; border-top: 1px solid var(--line); margin: 2.5rem 0; }
+
+code {
+	font-family: var(--mono);
+	font-size: .88em;
+	background: var(--code);
+	padding: .1em .35em;
+	border-radius: 3px;
+}
+/* Code blocks: black in both themes, they scroll inside their own box */
+pre {
+	background: #0d0d0d;
+	color: #ececec;
+	font: .88em/1.55 var(--mono);
+	padding: 1rem 1.2rem;
+	border: 1px solid #2e2e2e;
+	border-radius: var(--radius);
+	overflow-x: auto;
+	margin: 0 0 1.2rem;
+}
+pre code { background: none; padding: 0; color: inherit; font-size: 1em; }
+pre a { color: #ff6a5a; }
+/* In code, b is what to notice (the prompt, a value), i a comment */
+pre b { color: var(--orange); font-weight: 400; }
+pre i { color: #a6a6a6; font-style: normal; }
+
+blockquote {
+	margin: 0 0 1.2rem;
+	padding: .2rem 0 .2rem 1.2rem;
+	border-left: 3px solid var(--red);
+	color: var(--muted);
+}
+
+/*
+ * 3. Header: two black bars, closed by the red thread.
+ *
+ * .top is the same on every SliTaz site: the spider, the name of the
+ * site and the network links (#network). #nav is the menu of the site
+ * itself; its li.tab, if any, is the one thing to do here (Download,
+ * New topic...), a red tab on the right.
+ *
+ *   <header id="header">
+ *     <input type="checkbox" id="nav-toggle">
+ *     <div class="top"> .brand > a > img, nav#network > ul,
+ *       [button#theme-toggle], label#nav-burger </div>
+ *     <nav id="nav"> ul > li > a[.on], li.tab > a </nav>
+ *   </header>
+ *
+ * .brand is the name of the site: a <p class="brand"> where each page has
+ * its own h1 (a wiki, a forum), the h1 itself where it is the only one.
+ * A bare h1 in the header is styled the same.
+ */
+#header {
+	background: var(--head);
+	color: var(--head-text);
+	border-bottom: 2px solid var(--red);
+}
+.top {
+	max-width: var(--wide);
+	margin: 0 auto;
+	padding: 0 1.2rem;
+	min-height: 54px;
+	display: flex;
+	align-items: center;
+	gap: 1rem;
+}
+/* The site name takes the room left, the rest goes to the right */
+#header .brand, #header h1 {
+	margin: 0 auto 0 0;
+	font-size: 1.3rem;
+	font-weight: 800;
+	line-height: 1.2;
+}
+#header .brand a, #header h1 a {
+	display: flex;
+	align-items: center;
+	gap: .55rem;
+	color: var(--head-text);
+	text-decoration: none;
+}
+#header .brand img, #header h1 img { width: 30px; height: 30px; display: block; }
+#nav-toggle, #nav-burger { display: none; }
+#network ul, #nav ul {
+	display: flex;
+	align-items: center;
+	margin: 0;
+	padding: 0;
+	list-style: none;
+}
+#network ul { gap: 1.3rem; }
+#network a {
+	color: var(--head-dim);
+	font-size: .9rem;
+	text-decoration: none;
+	white-space: nowrap;
+}
+#network a:hover { color: var(--head-text); }
+
+#nav { background: var(--head-nav); border-top: 1px solid var(--head-line); }
+#nav ul { max-width: var(--wide); margin: 0 auto; padding: 0 1.2rem 0 .3rem; }
+#nav a {
+	display: block;
+	padding: .6rem .9rem;
+	color: var(--head-text);
+	font-weight: 600;
+	text-decoration: none;
+	white-space: nowrap;
+}
+#nav a:hover { color: var(--red-up); }
+/* The current page is in red; no border, the colour says enough */
+#nav a.on { color: var(--red); }
+#nav li.tab { margin-left: auto; }
+#nav li.tab a, #nav li.tab a:hover {
+	background: var(--red);
+	color: var(--ink);
+	font-weight: 700;
+	padding-left: 1.4rem;
+	padding-right: 1.4rem;
+}
+#nav li.tab a:hover { background: var(--red-up); }
+
+/* The light/dark switch: a small box, the site's script draws its icon */
+#theme-toggle {
+	width: 2rem;
+	height: 2rem;
+	padding: 0;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	flex-shrink: 0;
+	background: transparent;
+	color: var(--head-dim);
+	border: 1px solid var(--head-line);
+	border-radius: var(--radius);
+	cursor: pointer;
+}
+#theme-toggle:hover { color: var(--head-text); border-color: var(--head-dim); }
+#theme-toggle svg { display: block; }
+
+/* 4. Buttons: a red block under black text; the ghost is an outline,
+ * the small one a tag. .pills is a row of them. */
+.button {
+	display: inline-block;
+	padding: calc(.7rem - 2px) 1.3rem;
+	background: var(--red);
+	border: 2px solid var(--red);
+	border-radius: var(--radius);
+	color: var(--ink);
+	font-weight: 700;
+	text-decoration: none;
+	cursor: pointer;
+}
+.button:hover { background: var(--red-up); border-color: var(--red-up); }
+.button.ghost {
+	background: transparent;
+	border-color: var(--text);
+	color: var(--text);
+}
+.button.ghost:hover { background: transparent; border-color: var(--red); color: var(--link); }
+.button.small {
+	font-size: .88rem;
+	font-weight: 600;
+	padding: .25rem .7rem;
+	border-width: 1px;
+	border-color: var(--line);
+}
+.pills { display: flex; flex-wrap: wrap; gap: .4rem; }
+
+/* A tag: a small label that is not a link. With a state it gets a dot:
+ * grey when all is well, orange to look at it, red when it is broken.
+ *   <span class="tag">i486</span> <span class="tag warn">Unchecked</span> */
+.tag {
+	display: inline-block;
+	padding: .1rem .55rem;
+	border: 1px solid var(--line);
+	border-radius: 3px;
+	background: var(--bg);
+	color: var(--text);
+	font: 700 .78rem/1.5 var(--mono);
+	white-space: nowrap;
+}
+.tag.ok::before, .tag.warn::before, .tag.bad::before {
+	content: "";
+	display: inline-block;
+	width: .7em;
+	height: .7em;
+	margin-right: .5em;
+	border-radius: 50%;
+	background: var(--muted);
+}
+.tag.warn::before { background: var(--orange); }
+.tag.bad::before { background: var(--red); }
+
+/* An icon lives in a tile: black in both themes like the header, as
+ * tall as a button so the two line up, the drawing in red. In an
+ * .icon-row the tile and what it goes with sit side by side.
+ *   <span class="icon"><svg viewBox="0 0 24 24" ...></svg></span> */
+.icon {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	flex-shrink: 0;
+	width: 3rem;
+	height: 3rem;
+	background: var(--head);
+	border: 1px solid var(--head-line);
+	border-radius: var(--radius);
+	color: var(--red);
+	line-height: 0;
+}
+.icon svg, .icon img { display: block; width: 1.5rem; height: 1.5rem; }
+.icon-row { display: flex; align-items: center; gap: .9rem; }
+
+/* 5. Hero: the pitch on the left, a picture on the right (.window) */
+.lead { overflow: hidden; }
+.lead-in {
+	max-width: var(--wide);
+	margin: 0 auto;
+	padding: 4.5rem 1.2rem 3.5rem;
+	display: grid;
+	grid-template-columns: minmax(0, 5fr) minmax(0, 6fr);
+	gap: 3rem;
+	align-items: center;
+}
+/* The line above the title, behind a red knot */
+.kicker {
+	color: var(--muted);
+	font-family: var(--mono);
+	font-size: .85rem;
+	margin: 0 0 1rem;
+}
+.kicker::before {
+	content: "";
+	display: inline-block;
+	width: .6em;
+	height: .6em;
+	margin-right: .7em;
+	background: var(--orange);
+	border-radius: 50%;
+}
+.lead h2 {
+	font-size: clamp(2.4rem, 5vw, 3.7rem);
+	line-height: 1.05;
+	letter-spacing: -.025em;
+	margin: 0 0 1rem;
+}
+.lead h2 span { color: var(--red); }
+.lead p { font-size: 1.1rem; }
+.hero-buttons {
+	display: flex;
+	flex-wrap: wrap;
+	gap: .8rem;
+	margin: 1.6rem 0 1rem;
+}
+.lead small { display: block; color: var(--muted); font-size: .88rem; }
+.window {
+	position: relative;
+	background: var(--card);
+	border: 1px solid var(--line);
+	border-radius: var(--radius);
+}
+.window img { display: block; width: 100%; height: auto; border-radius: 4px; }
+
+/*
+ * 6. Cells: the boxes of a grid. A hairline around each one, corners
+ * barely rounded and a little air between them. .stat is a number and
+ * its caption, .card a title and a few lines.
+ */
+.stat, .card {
+	background: var(--card);
+	border: 1px solid var(--line);
+	border-radius: var(--radius);
+	padding: 1.3rem 1.4rem;
+}
+.stats-in {
+	max-width: var(--wide);
+	margin: 0 auto;
+	padding: 0 1.2rem 4rem;
+	display: grid;
+	grid-template-columns: repeat(4, minmax(0, 1fr));
+	gap: var(--gap);
+}
+/* What the machine says is in mono: sizes, versions, dates */
+.stat b {
+	color: var(--title);
+	display: block;
+	font-family: var(--mono);
+	font-size: 2rem;
+	line-height: 1.1;
+	letter-spacing: -.03em;
+	word-spacing: -.25em;
+}
+.stat span {
+	display: block;
+	color: var(--muted);
+	font-size: .9rem;
+	line-height: 1.45;
+	margin-top: .5rem;
+}
+.cards {
+	display: grid;
+	grid-template-columns: repeat(3, minmax(0, 1fr));
+	gap: var(--gap);
+	margin-top: 1.5rem;
+}
+.cards.two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.card h3 { margin: 0 0 .5rem; }
+.card h3 a { color: inherit; }
+.card h3 a:hover { color: var(--link); }
+.card p { margin: 0; font-size: .93rem; line-height: 1.6; }
+.card p + p, .card p + .pills, .card .pills + p { margin-top: 1rem; }
+/* The one that matters wears the thread; drawn inside, it moves nothing */
+.card.main { box-shadow: inset 0 3px 0 var(--red); }
+
+/* 7. Sections, a band every other one */
+.part {
+	max-width: var(--page);
+	margin: 0 auto;
+	padding: 4rem 1.2rem;
+}
+.band {
+	background: var(--band);
+	border-top: 1px solid var(--line);
+	border-bottom: 1px solid var(--line);
+}
+.intro {
+	font-size: 1.1rem;
+	color: var(--muted);
+	max-width: 46em;
+	margin-bottom: 2rem;
+}
+.note { color: var(--muted); font-size: .9rem; margin-top: 1.4rem; }
+/* Mind this: a cell with an orange edge */
+.warning {
+	margin: 0 0 1.2rem;
+	padding: .9rem 1.2rem;
+	background: var(--card);
+	border: 1px solid var(--line);
+	border-left: 3px solid var(--orange);
+	border-radius: var(--radius);
+}
+.warning > :last-child { margin-bottom: 0; }
+
+/*
+ * 8. The thread: a list hangs on a red line, a round knot for each
+ * item; the latest (li.now) is red. The line is 2px wide and the knot
+ * 12px: the knot starts 5px before the line, so both share one centre.
+ *
+ *   <ol class="timeline"> <li [class="now"]>
+ *     <span class="when">date</span> <h3>title</h3> <p>text</p> </li> </ol>
+ */
+.timeline {
+	list-style: none;
+	margin: 1.5rem 0 1.5rem 5px;
+	padding: 0;
+	border-left: 2px solid var(--red);
+}
+.timeline li {
+	position: relative;
+	margin: 0 0 1.6rem;
+	padding-left: 1.6rem;
+}
+.timeline li::before {
+	content: "";
+	position: absolute;
+	left: -7px;
+	top: .4rem;
+	width: 12px;
+	height: 12px;
+	background: var(--bg);
+	border: 2px solid var(--text);
+	border-radius: 50%;
+}
+.timeline li.now::before { background: var(--red); border-color: var(--red); }
+.timeline .when {
+	display: inline-block;
+	color: var(--muted);
+	font-family: var(--mono);
+	font-size: .82rem;
+}
+.timeline li.now .when { color: var(--link); }
+.timeline h3 { margin: .15rem 0 .25rem; }
+.timeline h3 a { color: inherit; text-decoration: none; }
+.timeline h3 a:hover { color: var(--link); }
+.timeline p { margin: 0; }
+
+/* 9. Tables: hairlines between the rows, the header cells on a band */
+table {
+	width: 100%;
+	border-collapse: collapse;
+	background: var(--card);
+	border: 1px solid var(--line);
+	margin: 0 0 1.5rem;
+	font-size: .93rem;
+}
+th, td {
+	padding: .55rem .9rem;
+	text-align: left;
+	vertical-align: top;
+	border-top: 1px solid var(--line);
+}
+tr:first-child > th, tr:first-child > td { border-top: 0; }
+th { background: var(--band); color: var(--muted); font-size: .85rem; font-weight: 600; }
+
+/* Forms: plain fields, the submit button is a red block */
+input, select, textarea, button { font: inherit; }
+input[type="text"], input[type="search"], input[type="email"],
+input[type="password"], input[type="url"], input[type="number"],
+select, textarea {
+	background: var(--card);
+	color: var(--text);
+	border: 1px solid var(--muted);
+	border-radius: var(--radius);
+	padding: .5rem .8rem;
+	max-width: 100%;
+}
+input[type="submit"] {
+	background: var(--red);
+	color: var(--ink);
+	border: 0;
+	border-radius: var(--radius);
+	padding: .55rem 1.3rem;
+	font-weight: 700;
+	cursor: pointer;
+}
+input[type="submit"]:hover { background: var(--red-up); }
+
+/* 10. Footer: black as the header, in both themes */
+#footer {
+	background: var(--head);
+	border-top: 1px solid var(--head-line);
+	padding: 2.5rem 1.2rem;
+	text-align: center;
+	color: var(--head-dim);
+	font-size: .9rem;
+}
+#footer p { margin: 0 0 .6rem; }
+#footer p:first-child { margin-bottom: 1rem; }
+#footer a { color: var(--head-dim); margin: 0 .3rem; }
+#footer a:hover { color: var(--head-text); }
+
+/* 11. Narrow screens: one column; minmax(0, 1fr), or the big numbers
+ * make the columns wider than a phone */
+@media (max-width: 860px) {
+	.lead-in, .cards, .cards.two {
+		grid-template-columns: minmax(0, 1fr);
+	}
+	.stats-in { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+	.lead-in { padding-top: 3rem; gap: 2rem; }
+}
+
+/* Both menus fold under a burger, a checkbox opens them: the menu of
+ * the site as a column, the network links as a row under the spider.
+ * The theme switch and the burger stay in the bar. */
+@media (max-width: 760px) {
+	#nav-burger {
+		display: block;
+		color: var(--head-text);
+		font-size: 1.5rem;
+		line-height: 1;
+		padding: .2rem .4rem;
+		cursor: pointer;
+	}
+	.top { flex-wrap: wrap; }
+	#network, #nav { display: none; }
+	#nav-toggle:checked ~ .top #network {
+		display: block;
+		order: 9;
+		flex-basis: 100%;
+		padding: .2rem 0 .8rem;
+	}
+	#nav-toggle:checked ~ .top #network ul { flex-wrap: wrap; gap: .4rem 1.2rem; }
+	#nav-toggle:checked ~ #nav { display: block; }
+	#nav ul { flex-direction: column; align-items: stretch; padding: .3rem 0 .8rem; }
+	#nav a { padding-left: 1.2rem; }
+	#nav li.tab { margin: .5rem 1.2rem 0; }
+	#nav li.tab a { text-align: center; border-radius: var(--radius); }
+}
+
+/* Phones */
+@media (max-width: 700px) {
+	.top { padding: 0 1rem; gap: .6rem; }
+	.lead-in { padding: 2.5rem 1rem 3rem; }
+	.part { padding: 3rem 1rem; }
+	.stats-in { padding: 0 1rem 3rem; }
+	.stat, .card { padding: 1.1rem 1.1rem; }
+	.stat b { font-size: 1.6rem; }
+	#footer { padding: 2rem 1rem; }
+}

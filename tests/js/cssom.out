@@ -1,0 +1,10 @@
+log: 2 3 1 p red 0 4 (min-width: 1px) 2 b { color: blue } 5 true
+log: fontface true
+log: 3 4 rgb(0, 128, 0)
+log: 3 rgb(255, 0, 0)
+log: rgb(0, 0, 255) p { color: blue; margin: 0 }
+log: 1 rgb(1, 2, 3) true true 4
+log: rgb(4, 5, 6)
+log: .b { color: green; background: url(data:image/png;base64,AAAA) } rgb(255, 0, 0)
+log: rgb(0, 128, 0) true
+log: rgb(9, 9, 9)

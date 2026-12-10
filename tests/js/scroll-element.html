@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<title>Element scrolling: scrollTop, scrollHeight, rects, hit test, events</title>
+<style>
+body { margin: 0; font: 10px/20px monospace; }
+#box { position: absolute; top: 50px; left: 10px; width: 100px; height: 60px;
+	overflow: auto; padding: 5px; border: 2px solid; }
+#box p { margin: 0; height: 20px; }
+#hid { position: absolute; top: 200px; left: 10px; width: 50px; height: 20px;
+	overflow: hidden; }
+#vis { position: absolute; top: 300px; left: 10px; height: 20px; }
+</style>
+<div id=box><p id=a>a</p><p>b</p><p>c</p><p>d</p><p>e</p><p>f</p><p>g</p><p id=h>h</p></div>
+<div id=hid><div style="height:100px">x</div></div>
+<div id=vis><div style="height:100px">x</div></div>
+<script>
+const box = document.getElementById('box'), a = document.getElementById('a');
+const h = document.getElementById('h');
+let events = 0;
+box.addEventListener('scroll', () => events++);
+console.log('size', box.clientWidth, box.clientHeight, box.scrollWidth,
+	box.scrollHeight, box.scrollTop);
+console.log('a at', a.getBoundingClientRect().top);
+box.scrollTop = 30;
+console.log('top', box.scrollTop, 'a at', a.getBoundingClientRect().top,
+	'hit', document.elementFromPoint(20, 60).id);
+box.scrollTop = 1000;
+console.log('clamped', box.scrollTop, 'h at', h.getBoundingClientRect().top);
+console.log('above the box', document.elementFromPoint(20, 45)?.tagName ?? 'nothing');
+box.scrollBy(0, -20);
+box.scrollTo({ top: 10 });
+console.log('by/to', box.scrollTop);
+box.scrollTop = 0;
+h.scrollIntoView({ block: 'nearest' });
+console.log('into view', box.scrollTop);
+const hid = document.getElementById('hid'), vis = document.getElementById('vis');
+hid.scrollTop = 40;
+vis.scrollTop = 40;
+console.log('hidden', hid.scrollTop, hid.scrollHeight, 'visible', vis.scrollTop,
+	vis.scrollHeight);
+box.scrollTop = 50;
+const q = document.createElement('p');
+q.textContent = 'i';
+box.append(q);
+console.log('after a layout', box.scrollTop, box.scrollHeight,
+	a.getBoundingClientRect().top);
+box.innerHTML = '<p>short</p>';
+console.log('content gone', box.scrollTop, box.scrollHeight);
+setTimeout(() => console.log('events', events), 10);
+</script>

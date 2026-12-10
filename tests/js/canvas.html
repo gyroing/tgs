@@ -1,0 +1,374 @@
+<!DOCTYPE html>
+<canvas id="c" width="100" height="60" style="color: rgb(1, 2, 3)"></canvas>
+<canvas id="d"></canvas>
+<script>
+var log = (...a) => console.log(a.map(String).join(' '));
+var cv = document.getElementById('c'), x = cv.getContext('2d');
+var px = (ctx, i, j) => Array.from(ctx.getImageData(i, j, 1, 1).data).join(',');
+var thrown = (f) => { try { f(); return 'no throw'; } catch (e) { return e.name; } };
+
+log('types', typeof CanvasRenderingContext2D, typeof CanvasGradient,
+	typeof CanvasPattern, typeof Path2D, typeof ImageData,
+	typeof TextMetrics, typeof DOMMatrix);
+log('context', x instanceof CanvasRenderingContext2D, x === cv.getContext('2d'),
+	x.canvas === cv, cv.getContext('webgl'), thrown(() => new CanvasRenderingContext2D()));
+var d = document.getElementById('d');
+log('size', cv.width, cv.height, d.width, d.height);
+
+// rects, colors, alpha
+log('empty', px(x, 5, 5));
+x.fillStyle = 'red';
+x.fillRect(0, 0, 50, 30);
+log('fill', px(x, 5, 5), px(x, 60, 5), px(x, 200, 5));
+x.clearRect(0, 0, 10, 10);
+log('clear', px(x, 5, 5), px(x, 15, 5));
+x.globalAlpha = 0.5;
+x.fillStyle = '#00f';
+x.fillRect(50, 0, 50, 30);
+log('alpha', px(x, 60, 5));
+x.globalAlpha = 1;
+x.fillStyle = 'rgba(0, 128, 255, 0.3)';
+log('style', x.fillStyle, x.strokeStyle);
+x.fillStyle = 'currentcolor';
+log('current', x.fillStyle);
+x.fillStyle = 'nope';
+x.fillStyle = 12;
+log('kept', x.fillStyle);
+
+// what is not a value changes nothing
+x.lineWidth = -1; x.lineWidth = 'x'; x.lineCap = 'flat'; x.lineJoin = 'x';
+x.miterLimit = 0; x.globalAlpha = 2; x.globalCompositeOperation = 'x';
+x.textAlign = 'x'; x.textBaseline = 'x'; x.shadowBlur = -1; x.font = 'x';
+x.font = 'inherit';
+log('defaults', x.lineWidth, x.lineCap, x.lineJoin, x.miterLimit, x.globalAlpha,
+	x.globalCompositeOperation, x.textAlign, x.textBaseline, x.shadowBlur,
+	x.font, x.shadowColor, x.lineDashOffset, x.imageSmoothingEnabled);
+x.setLineDash([4, 2, 1]);
+log('dash', x.getLineDash());
+x.setLineDash([1, -1]);
+log('dash kept', x.getLineDash().length);
+x.setLineDash([]);
+
+// state: save and restore, the transform, the size set again
+x.save();
+x.fillStyle = '#0f0';
+x.lineWidth = 7;
+x.translate(10, 40);
+x.scale(2, 2);
+x.fillRect(0, 0, 5, 5);
+log('transform', px(x, 12, 42), px(x, 19, 49), px(x, 21, 49), x.getTransform().a,
+	x.getTransform().e);
+x.restore();
+log('restore', x.fillStyle, x.lineWidth, x.getTransform().isIdentity);
+x.restore();
+cv.width = 100;
+log('reset', px(x, 12, 42), x.fillStyle, x.lineWidth);
+
+// paths: fill rules, the path under a transform, clip
+x.fillStyle = '#000';
+x.beginPath();
+x.rect(0, 0, 40, 40);
+x.rect(10, 10, 20, 20);
+x.fill('evenodd');
+log('evenodd', px(x, 5, 5), px(x, 20, 20));
+x.fill();
+log('nonzero', px(x, 20, 20));
+log('in path', x.isPointInPath(20, 20), x.isPointInPath(20, 20, 'evenodd'),
+	x.isPointInPath(50, 50));
+x.clearRect(0, 0, 100, 60);
+x.save();
+x.beginPath();
+x.arc(20, 20, 10, 0, 2 * Math.PI);
+x.clip();
+x.fillRect(0, 0, 100, 60);
+log('clip', px(x, 20, 20), px(x, 35, 20));
+x.restore();
+x.fillRect(40, 0, 5, 5);
+log('unclipped', px(x, 42, 2));
+
+// strokes: the pen takes the transform of the stroke() call
+x.clearRect(0, 0, 100, 60);
+x.beginPath();
+x.moveTo(10, 30);
+x.lineTo(90, 30);
+x.lineWidth = 10;
+x.stroke();
+log('stroke', px(x, 50, 27), px(x, 50, 33), px(x, 50, 37), px(x, 5, 30));
+x.lineCap = 'square';
+x.stroke();
+log('square cap', px(x, 7, 30));
+log('in stroke', x.isPointInStroke(50, 33), x.isPointInStroke(50, 40));
+x.clearRect(0, 0, 100, 60);
+x.beginPath();
+x.rect(20, 10, 60, 40);
+x.save();
+x.scale(4, 1);
+x.lineWidth = 2;
+x.lineCap = 'butt';
+x.stroke();
+x.restore();
+log('wide pen', px(x, 22, 30), px(x, 26, 30), px(x, 50, 10), px(x, 50, 13));
+
+// gradients and patterns
+x.clearRect(0, 0, 100, 60);
+var g = x.createLinearGradient(0, 0, 100, 0);
+g.addColorStop(0, '#f00');
+g.addColorStop(1, '#00f');
+x.fillStyle = g;
+x.fillRect(0, 0, 100, 60);
+var p = Array.from(x.getImageData(50, 5, 1, 1).data);
+log('gradient', px(x, 0, 5), px(x, 99, 5), p[0] > 120 && p[0] < 135 && p[2] > 120 && p[2] < 135,
+	x.fillStyle === g);
+log('stops', thrown(() => g.addColorStop(2, 'red')), thrown(() => g.addColorStop(0, 'nope')),
+	thrown(() => x.createRadialGradient(0, 0, -1, 0, 0, 1)),
+	thrown(() => x.createLinearGradient(0, 0, NaN, 0)));
+var r = x.createRadialGradient(50, 30, 0, 50, 30, 20);
+r.addColorStop(0, 'white');
+r.addColorStop(1, 'black');
+x.fillStyle = r;
+x.fillRect(0, 0, 100, 60);
+log('radial', px(x, 50, 30), px(x, 5, 5));
+var t = document.createElement('canvas');
+t.width = t.height = 4;
+var tx = t.getContext('2d');
+tx.fillStyle = '#0f0';
+tx.fillRect(0, 0, 2, 4);
+x.clearRect(0, 0, 100, 60);
+x.fillStyle = x.createPattern(t, 'repeat');
+x.fillRect(0, 0, 100, 60);
+log('pattern', px(x, 0, 0), px(x, 2, 0), px(x, 5, 9), px(x, 6, 9));
+x.clearRect(0, 0, 100, 60);
+x.fillStyle = x.createPattern(t, 'no-repeat');
+x.fillRect(0, 0, 100, 60);
+log('no-repeat', px(x, 1, 1), px(x, 5, 1));
+log('pattern errors', thrown(() => x.createPattern(t, 'x')), thrown(() => x.createPattern({}, 'repeat')));
+
+// images: a canvas as the source, scaled
+x.clearRect(0, 0, 100, 60);
+x.imageSmoothingEnabled = false;
+x.drawImage(t, 10, 10);
+x.drawImage(t, 20, 20, 40, 40);
+x.drawImage(t, 0, 0, 2, 2, 70, 0, 10, 10);
+log('draw', px(x, 10, 10), px(x, 12, 10), px(x, 39, 30), px(x, 40, 30), px(x, 79, 9));
+log('draw errors', thrown(() => x.drawImage({}, 0, 0)), thrown(() => x.drawImage(t, NaN, 0)));
+
+// pixels
+x.clearRect(0, 0, 100, 60);
+var id = x.createImageData(2, 2);
+log('image data', id instanceof ImageData, id.width, id.height, id.data.length,
+	new ImageData(new Uint8ClampedArray(16), 2).height);
+id.data.set([200, 100, 50, 100, 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 0]);
+x.putImageData(id, 1, 1);
+log('put', px(x, 1, 1), px(x, 2, 1), px(x, 1, 2), px(x, 2, 2));
+x.putImageData(id, 10, 10, 1, 0, 1, 2);
+log('dirty', px(x, 10, 10), px(x, 11, 10), px(x, 11, 11));
+var back = x.getImageData(-1, -1, 3, 3);
+log('get', back.width, back.height, back.data[3], back.data[4 * 8 + 3]);
+log('pixel errors', thrown(() => x.getImageData(0, 0, 0, 1)), thrown(() => x.createImageData(0, 1)),
+	thrown(() => new ImageData(new Uint8ClampedArray(3), 1)),
+	thrown(() => new ImageData(new Uint8ClampedArray(8), 3)), thrown(() => x.putImageData({}, 0, 0)));
+
+// compositing
+x.globalCompositeOperation = 'copy';
+x.fillStyle = 'rgba(0, 0, 255, 1)';
+x.fillRect(0, 0, 100, 60);
+x.globalCompositeOperation = 'destination-out';
+x.fillStyle = '#000';
+x.fillRect(0, 0, 10, 10);
+x.globalCompositeOperation = 'destination-over';
+x.fillStyle = '#f00';
+x.fillRect(0, 0, 20, 20);
+x.globalCompositeOperation = 'lighter';
+x.fillStyle = '#0f0';
+x.fillRect(30, 0, 10, 10);
+x.globalCompositeOperation = 'multiply';
+x.fillStyle = '#808080';
+x.fillRect(40, 0, 10, 10);
+x.globalCompositeOperation = 'difference';
+x.fillStyle = '#fff';
+x.fillRect(50, 0, 10, 10);
+x.globalCompositeOperation = 'luminosity';
+x.fillStyle = '#fff';
+x.fillRect(60, 0, 10, 10);
+log('composite', px(x, 5, 5), px(x, 15, 5), px(x, 35, 5), px(x, 45, 5), px(x, 55, 5),
+	px(x, 65, 5), px(x, 90, 50));
+// where the source is not, source-in leaves nothing either
+x.globalCompositeOperation = 'source-in';
+x.fillStyle = '#0f0';
+x.fillRect(0, 40, 10, 10);
+log('source-in', px(x, 5, 45), px(x, 90, 50));
+x.globalCompositeOperation = 'source-over';
+
+// shadows
+x.reset();
+x.shadowColor = 'rgba(255, 0, 0, 1)';
+x.shadowOffsetX = 30;
+x.fillRect(0, 0, 10, 10);
+log('shadow', px(x, 5, 5), px(x, 35, 5), px(x, 20, 5));
+x.reset();
+
+// Path2D, and an SVG path
+var path = new Path2D();
+path.rect(10, 10, 20, 20);
+x.fill(path);
+x.beginPath();
+x.rect(50, 10, 10, 10);
+x.fill(new Path2D('M 70 10 h 10 v 10 h -10 z'));
+x.fill();
+var both = new Path2D(path);
+both.addPath(path, { e: 0, f: 25 });
+log('path2d', px(x, 20, 20), px(x, 75, 15), px(x, 55, 15), x.isPointInPath(both, 20, 45),
+	x.isPointInPath(path, 20, 45));
+x.beginPath();
+x.roundRect(0, 40, 20, 20, 10);
+x.fill();
+log('round', px(x, 10, 50), px(x, 0, 40));
+log('errors', thrown(() => x.arc(0, 0, -1, 0, 1)), thrown(() => x.roundRect(0, 0, 1, 1, -1)),
+	thrown(() => x.ellipse(0, 0, 1, -1, 0, 0, 1)));
+
+// text (the tests' font: a box a character, half an em wide)
+x.reset();
+x.font = 'bold 20px serif';
+var m = x.measureText('abcd');
+log('text', x.font, m instanceof TextMetrics, m.width, x.measureText('').width,
+	m.actualBoundingBoxRight > 0, m.actualBoundingBoxAscent > 0);
+var ink = (ctx) => ctx.getImageData(0, 0, 100, 60).data.filter((v, i) => i % 4 === 3 && v).length;
+x.fillText('ab', 10, 40);
+var n1 = ink(x);
+x.strokeText('ab', 50, 40);
+log('ink', n1 > 0, ink(x) > n1, px(x, 13, 35));
+x.reset();
+x.font = '20px serif';
+x.textAlign = 'right';
+x.fillText('a', 100, 40);
+log('align', ink(x) > 0, px(x, 95, 35), px(x, 10, 35));
+x.reset();
+x.fillText('ab', 10, 40, 0);
+x.fillText('ab', NaN, 40);
+log('no text', ink(x));
+
+// sizes no canvas holds: drawn where they cross it, in no time
+x.reset();
+x.fillStyle = '#f00';
+x.fillRect(-3e9, -3e9, 6e9, 6e9);
+log('huge rect', px(x, 50, 30));
+x.reset();
+x.rotate(1e-9);
+x.fillStyle = '#0f0';
+x.fillRect(-1e8, -1e8, 2e8, 2e8);
+log('huge turned rect', px(x, 50, 30));
+x.reset();
+x.lineWidth = 4;
+x.setLineDash([10, 6]);
+x.beginPath(); x.moveTo(-3e38, 30); x.lineTo(3e38, 30); x.stroke();
+x.beginPath(); x.moveTo(0, 10); x.lineTo(1e9, 10); x.stroke();
+x.setLineDash([0, 1]);
+x.beginPath(); x.moveTo(0, 50); x.lineTo(1e8, 50); x.stroke();
+log('long dashes', px(x, 5, 10), px(x, 13, 10), px(x, 5, 50));
+x.reset();
+x.lineWidth = 6;
+x.beginPath(); x.moveTo(-5e7, 30); x.lineTo(5e7, 30); x.lineTo(5e7, 5e7); x.stroke();
+log('long line', px(x, 50, 30), px(x, 50, 40));
+x.reset();
+x.shadowColor = '#00f'; x.shadowOffsetX = 20000;
+x.fillRect(10 - 20000, 10, 20, 20);
+log('far shadow', px(x, 20, 20), px(x, 40, 20));
+x.reset();
+x.arc(50, 30, 1e15, 0, 7);
+x.fill();
+x.font = '1e30px serif';
+x.fillText('a', 10, 40);
+log('huge arc and font', px(x, 50, 30), thrown(() => x.measureText('a')));
+
+// drawImage(): rects whatever their signs, the source cut to the image
+x.reset();
+tx.reset();
+tx.fillStyle = '#f00'; tx.fillRect(0, 0, 2, 4);
+tx.fillStyle = '#00f'; tx.fillRect(2, 0, 2, 4);
+x.imageSmoothingEnabled = false;
+x.drawImage(t, 4, 4, -4, -4, 40, 20, -40, -20);
+log('negative sizes', px(x, 5, 10), px(x, 35, 10));
+x.clearRect(0, 0, 100, 60);
+x.drawImage(t, 2, 0, 4, 4, 0, 0, 40, 40);
+log('source half out', px(x, 10, 10), px(x, 30, 10));
+x.clearRect(0, 0, 100, 60);
+x.drawImage(t, 10, 10, 5, 5, 0, 0, 50, 50);
+x.drawImage(t, -1e300, 0, 4, 4, 0, 0, 50, 50);
+log('source out', px(x, 10, 10));
+
+// what a page must not do to the engine
+var fake = Object.create(ImageData.prototype), buf = new ArrayBuffer(40 * 40 * 4);
+Object.defineProperty(fake, 'data', { value: { buffer: buf, byteOffset: 0 } });
+Object.defineProperty(fake, 'width', { value: { valueOf() { buf.transfer(1); return 40; } } });
+Object.defineProperty(fake, 'height', { value: 40 });
+log('buffer freed in a call', thrown(() => x.putImageData(fake, 0, 0)));
+var own = x._c;
+x._c = document.body;
+log('not a canvas', Array.from(x.getImageData(0, 0, 4, 4).data).some((v) => v));
+x._c = own;
+// a canvas out of the tree, the rules made again: its style went with them
+var gone = document.createElement('canvas');
+document.body.appendChild(gone);
+getComputedStyle(gone).color;
+gone.remove();
+var sheet = document.createElement('style');
+sheet.textContent = 'p { color: blue }';
+document.head.appendChild(sheet);
+getComputedStyle(document.body).color;
+var gx = gone.getContext('2d');
+gx.font = '2em serif';
+gx.fillStyle = 'currentcolor';
+gx.fillRect(0, 0, 5, 5);
+log('out of the tree', gx.font, px(gx, 2, 2));
+// more fonts than are kept: the first one is still itself
+x.font = '20px serif';
+var w20 = x.measureText('abc').width;
+for (var i = 0; i < 100; i++) { x.font = (30 + i) + 'px serif'; x.measureText('abc'); }
+var w129 = x.measureText('abc').width;
+x.font = '20px serif';
+log('many fonts', x.measureText('abc').width === w20, w129 > w20);
+// more canvases than the budget holds, each dropped after use
+var had = 0;
+for (var i = 0; i < 120; i++) {
+	var tmp = document.createElement('canvas');
+	tmp.width = 1000; tmp.height = 700;
+	var tc = tmp.getContext('2d');
+	tc.fillRect(0, 0, 2, 2);
+	had += tc.getImageData(1, 1, 1, 1).data[3] === 255;
+}
+tmp = tc = null;
+log('dropped canvases', had);
+
+// out: a PNG, and back in through an image
+x.reset();
+x.fillStyle = '#123456';
+x.fillRect(0, 0, 100, 60);
+var url = cv.toDataURL();
+log('url', url.slice(0, 22), cv.toDataURL('image/jpeg', 0.5).slice(0, 23), d.toDataURL().length > 30);
+var img = new Image();
+log('before', img.complete, img.naturalWidth);
+img.onload = () => {
+	log('image', img.complete, img.naturalWidth, img.naturalHeight);
+	var o = document.createElement('canvas').getContext('2d');
+	o.drawImage(img, 0, 0);
+	log('drawn', px(o, 5, 5), px(o, 150, 5));
+	o.fillStyle = o.createPattern(img, 'repeat');
+	o.fillRect(200, 100, 10, 10);
+	log('image pattern', px(o, 205, 105));
+	cv.toBlob((b) => log('blob', b instanceof Blob, b.type, b.size > 50));
+};
+img.src = url;
+log('pending', img.complete);
+var bad = new Image();
+bad.onerror = () => log('bad image', bad.complete, bad.naturalWidth);
+bad.onload = () => log('BAD IMAGE LOADED');
+bad.src = 'data:image/png;base64,AAAA';
+var quiet = new Image();
+quiet.src = url;
+quiet.decode().then(() => {
+	x.reset();
+	x.drawImage(quiet, 0, 0);
+	log('decoded', quiet.complete, quiet.naturalWidth, px(x, 5, 5));
+});
+bad.decode().catch((e) => log('not decoded', e.name));
+</script>

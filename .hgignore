@@ -1,0 +1,26 @@
+syntax: glob
+*.o
+*.a
+*.so.*
+tools/soie-render
+tests/html5lib
+tests/unit
+tests/html5lib-tests
+tests/csstest
+tests/cssvalue
+tests/css-parsing-tests
+lib/ua-css.c
+tests/painttest
+tests/paint/*.out.png
+browser/xsoie
+browser/wsoie
+browser/xdg-shell.[ch]
+browser/xdg-decoration.[ch]
+tests/exttest
+ext/*.so
+ext/script/dom-js.c
+gtk/gsoie
+asan-build
+*.pc
+po/*.mo
+po/*.pot

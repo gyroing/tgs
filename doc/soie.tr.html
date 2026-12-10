@@ -1,0 +1,718 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+	<meta charset="utf-8" />
+	<meta name="viewport" content="width=device-width, initial-scale=1" />
+	<title>Soie Kılavuzu</title>
+	<link rel="stylesheet" type="text/css" href="../slitaz-doc.css" />
+	<script type="text/javascript" src="../slitaz-doc.js"></script>
+</head>
+<body>
+
+<header>
+	<h1>Soie Kılavuzu</h1>
+</header>
+
+<!-- Start content -->
+<div id="content">
+
+<h2>Hafif bir web motoru ve tarayıcısı</h2>
+
+<p>
+	Soie, i486'dan x86_64'e kadar eski ve küçük makineler için C99 ile
+	yazılmış bir HTML ve CSS işleme motorudur. Çekirdeğinde ne araç
+	takımı ne de JavaScript vardır. HTML'i WHATWG belirtiminin dediği
+	gibi ayrıştırır; CSS basamaklamasını, flexbox, grid, tabloları,
+	SVG'yi ve web yazı tiplerini destekler. Eklentiler çerezleri, içerik
+	engellemeyi, WebP görüntülerini, JavaScript'i (QuickJS) ve ses ile
+	videoyu (FFmpeg ve ALSA) ekler.
+</p>
+<p>
+	<code>xsoie</code>, motor üzerine kurulu başvuru tarayıcısıdır. Düz
+	bir Xlib programıdır. Adres çubuğu ve diğer çubukları, Soie'nin
+	kendisinin çizdiği küçük HTML sayfalarıdır. HTTPS'yi, formları,
+	geçmişi, çerezleri, betikleri ve videoyu destekler. Bu kılavuz
+	çoğunlukla xsoie'yi anlatır. Paketteki diğer programları da ele alır
+	ve motoru gömmek isteyenler için kısa bir bölüm içerir. Bu kılavuz
+	Soie 0.1.11'i anlatır.
+</p>
+
+<ul class="toc">
+	<li><a href="#install">Kurulum</a></li>
+	<li><a href="#programs">Programlar</a></li>
+	<li><a href="#xsoie">xsoie: başlatma</a></li>
+	<li><a href="#window">Pencere</a></li>
+	<li><a href="#address">Adres çubuğu</a></li>
+	<li><a href="#keys">Klavye ve fare</a></li>
+	<li><a href="#forms">Metin, alanlar ve listeler</a></li>
+	<li><a href="#find">Sayfada bul</a></li>
+	<li><a href="#settings">about:settings</a></li>
+	<li><a href="#downloads">İndirmeler</a></li>
+	<li><a href="#logins">HTTP oturum açma</a></li>
+	<li><a href="#privacy">Çerezler, engelleme ve gizlilik</a></li>
+	<li><a href="#media">Ses ve video</a></li>
+	<li><a href="#files">Dosyalar ve ortam</a></li>
+	<li><a href="#wsoie">wsoie (Wayland)</a></li>
+	<li><a href="#gsoie">gsoie (GTK)</a></li>
+	<li><a href="#render">soie-render</a></li>
+	<li><a href="#debug">Hata bildirimi ve hata ayıklama</a></li>
+	<li><a href="#embed">Motoru gömme</a></li>
+	<li><a href="#limits">Bilinen sınırlar</a></li>
+	<li><a href="#about">Hakkında</a></li>
+</ul>
+
+<!-- Install -->
+<h3 id="install">Kurulum</h3>
+<p>
+	SliTaz'da motor ve araçları <code>soie</code> paketiyle gelir. X11
+	tarayıcısı <code>xsoie</code> paketindedir ve xsoie sürümünün
+	tarayıcısıdır. GTK bileşeni, <code>gsoie</code> ve çeviriler
+	<code>soie-gtk</code> paketindedir.
+</p>
+<pre>
+# spk-add xsoie
+</pre>
+<p>
+	Eklentiler, <code>/usr/lib/soie/ext</code> dizinine kurulan
+	modüllerdir (<code>.so</code> dosyaları):
+</p>
+<table class="opts">
+	<tr><th>Modül</th><th>Getirdiği</th></tr>
+	<tr><td>cookies.so</td><td>Çerez deposu.</td></tr>
+	<tr><td>block.so</td><td>Sunucu adına göre içerik engelleme.</td></tr>
+	<tr><td>webp.so</td><td>WebP görüntüleri.</td></tr>
+	<tr><td>script.so</td><td>JavaScript (QuickJS).</td></tr>
+	<tr><td>media.so</td><td>Ses ve video (FFmpeg, ALSA). Yalnızca bir
+		sayfa ilk kez ses ya da video istediğinde yüklenir.</td></tr>
+</table>
+<p>
+	Tarayıcı hiçbir eklenti olmadan da çalışır: o zaman çerez, betik ve
+	video olmaz. Yazı tipleri <code>/usr/share/fonts</code>,
+	<code>/usr/local/share/fonts</code>, <code>~/.fonts</code> ve
+	<code>~/.local/share/fonts</code> taranarak bulunur. Fontconfig
+	kullanılmaz.
+</p>
+
+<!-- Programs -->
+<h3 id="programs">Programlar</h3>
+<table class="opts">
+	<tr><th>Program</th><th>Nedir</th></tr>
+	<tr><td><a href="#xsoie">xsoie</a></td><td>X11 üzerinde, araç
+		takımı olmayan tarayıcı. Menü girdisi: "Soie Mini
+		Browser".</td></tr>
+	<tr><td><a href="#wsoie">wsoie</a></td><td>Derlendiyse, aynı
+		tarayıcının Wayland sürümü. Menü girdisi: "Soie Mini Browser
+		(Wayland)".</td></tr>
+	<tr><td><a href="#gsoie">gsoie</a></td><td>Toile'un da kullandığı
+		Soie bileşeni SoieView üzerine kurulu, sekmeli küçük bir GTK 3
+		tarayıcısı.</td></tr>
+	<tr><td><a href="#render">soie-render</a></td><td>Komut satırından
+		işleyici: DOM'u, hesaplanmış stilleri, kutu ağacını gösterir
+		ya da bir PNG görüntüsü yazar.</td></tr>
+</table>
+
+<!-- xsoie -->
+<h3 id="xsoie">xsoie: başlatma</h3>
+<pre>
+$ xsoie [-s] [-w WIDTH] [-H HEIGHT] [-o out.png] [URL]
+</pre>
+<table class="opts">
+	<tr><td>URL</td><td>Açılacak sayfa. Verilmezse xsoie,
+		<a href="#settings">about:settings</a> içindeki başlangıç
+		sayfasını, o da yoksa <code>about:soie</code> sayfasını
+		açar.</td></tr>
+	<tr><td>-s</td><td>Bu pencerede betikler kapalı.</td></tr>
+	<tr><td>-w WIDTH, -H HEIGHT</td><td>Pencere boyutu (varsayılan
+		1024x768).</td></tr>
+	<tr><td>-o out.png</td><td>Pencere yok: sayfayı yükler, kaynaklarını
+		ve betiklerini bekler, sayfa alanının bir PNG'sini yazar
+		(yükseklikten 34 px'lik araç çubuğu düşülür). Bu kip sizin
+		ayarlarınızı değil, varsayılan ayarları kullanır.</td></tr>
+</table>
+<p>
+	Başka herhangi bir seçenek kullanım bilgisini yazdırır ve 2 durum
+	koduyla çıkar. Örnekler:
+</p>
+<pre>
+$ xsoie https://www.slitaz.org/
+$ xsoie -s /home/tux/notes.html
+$ xsoie -w 1280 -H 800 -o slitaz.png https://www.slitaz.org/
+</pre>
+<p>
+	Ctrl+N yeni bir pencere açar. Her pencere ayrı bir xsoie sürecidir,
+	bu yüzden bir çökme yalnızca bir pencereyi kapatır. xsoie'de sekme
+	yoktur.
+</p>
+
+<!-- Window -->
+<h3 id="window">Pencere</h3>
+<ul>
+	<li><strong>Araç çubuğu</strong>: Geri (&#9664;), İleri (&#9654;),
+		Yenile (&#8635;), adres alanı ve <code>about:settings</code>
+		sayfasını açan &#9881; düğmesi.</li>
+	<li><strong>Kaydırma çubuğu</strong>: sayfa pencereden uzun
+		olduğunda sağda ince bir çubuk. Tutamacını sürükleyin ya da bir
+		sayfa yukarı veya aşağı kaydırmak için oluğa tıklayın.</li>
+	<li><strong>Durum satırı</strong>: sol altta. İmlecin altındaki
+		bağlantıyı, yükleme sayısını ("Loading (N)..."), betik
+		uyarılarını ve indirme iletilerini gösterir.</li>
+	<li><strong>Bul çubuğu</strong>: yine sol altta, Ctrl+F ile
+		açılır.</li>
+</ul>
+<p>
+	Ayarlar renkleri belirlemedikçe sayfa ve çubuklar masaüstünün koyu
+	ya da açık temasını izler (bkz. <a href="#files">Dosyalar ve
+	ortam</a>). xsoie, pencere her odak aldığında temayı yeniden denetler.
+	X sunucusu aynı makinede çalışıyorsa MIT-SHM paylaşımlı belleğini
+	kullanır. 32, 24, 16 ve 15 bit ekranlarda ve 8 bit renk haritalarında
+	çalışır. Pencere sınıfı <code>xsoie</code>, <code>Xsoie</code>'dir.
+	xsoie arayüzü yalnızca İngilizcedir.
+</p>
+<p>
+	Yerleşik sayfalar: <code>about:soie</code> (ana sayfa),
+	<code>about:settings</code>, <code>about:auth</code> (oturum açma) ve
+	<code>about:blank</code>.
+</p>
+
+<!-- Address -->
+<h3 id="address">Adres çubuğu</h3>
+<p>
+	Ctrl+L, F6 ya da bir tıklama odağı adres çubuğuna verir. Adres o
+	zaman seçili olur ve yazdığınız ilk tuş onun yerine geçer. Enter,
+	yazdığınızı yükler. Escape geçerli adresi geri getirir. Yazdığınız
+	metin şöyle yorumlanır:
+</p>
+<table class="opts">
+	<tr><td><code>://</code> içeriyorsa ya da <code>about:</code> ile
+		başlıyorsa</td><td>Olduğu gibi yüklenir.</td></tr>
+	<tr><td><code>/</code> ile başlıyorsa</td><td>Yerel bir dosya.
+		İçindeki <code>#</code>, <code>?</code> ve <code>%</code> dosya
+		adının parçasıdır.</td></tr>
+	<tr><td>nokta ya da iki nokta içeren tek bir sözcük, ya da
+		<code>localhost</code></td><td><code>https://</code> üzerinden
+		açılır.</td></tr>
+	<tr><td>geri kalan her şey</td><td>Arama. Soie ayarlardaki arama
+		URL'sini, yoksa <code>$SOIE_SEARCH</code> değişkenini
+		(<code>%s</code> yerine sözcüklerin geldiği bir URL), o da yoksa
+		DuckDuckGo Lite'ı kullanır.</td></tr>
+</table>
+<pre>
+/usr/share/doc/index.html       -&gt; file:///usr/share/doc/index.html
+hg.slitaz.org                   -&gt; https://hg.slitaz.org
+localhost:631                   -&gt; https://localhost:631
+slitaz iso                      -&gt; arama
+</pre>
+
+<!-- Keys -->
+<h3 id="keys">Klavye ve fare</h3>
+<table class="opts">
+	<tr><th>Tuş</th><th>Eylem</th></tr>
+	<tr><td>Ctrl+L, F6</td><td>Adres çubuğu</td></tr>
+	<tr><td>Ctrl+N</td><td>about:soie üzerinde yeni pencere</td></tr>
+	<tr><td>Ctrl+Q, Ctrl+W</td><td>Pencereyi kapat</td></tr>
+	<tr><td>F5, Ctrl+R</td><td>Yenile</td></tr>
+	<tr><td>Alt+Left, Alt+Right</td><td>Geri, ileri</td></tr>
+	<tr><td>Backspace</td><td>Hiçbir alan odakta değilse geri</td></tr>
+	<tr><td>Ctrl+F</td><td>Bul çubuğu</td></tr>
+	<tr><td>F3, Shift+F3</td><td>Sonraki, önceki eşleşme</td></tr>
+	<tr><td>Ctrl+plus (ya da =), Ctrl+minus</td><td>Yakınlaştır,
+		uzaklaştır (adım başına %10)</td></tr>
+	<tr><td>Ctrl+0</td><td>Ayarlardaki yakınlaştırmaya dön</td></tr>
+	<tr><td>Ctrl+C</td><td>Odaktaki adresi, bir alandaki seçimi ya da
+		seçili sayfa metnini kopyala</td></tr>
+	<tr><td>Ctrl+X</td><td>Odaktaki sayfa alanının seçimini
+		kes</td></tr>
+	<tr><td>Ctrl+V</td><td>Panoyu yapıştır</td></tr>
+	<tr><td>Shift+Insert</td><td>Birincil seçimi yapıştır</td></tr>
+	<tr><td>Ctrl+A</td><td>Tüm sayfa metnini seç (bir alanda: alanın
+		tamamını)</td></tr>
+	<tr><td>Yukarı ve Aşağı okları</td><td>40 px kaydır</td></tr>
+	<tr><td>Page Up, Page Down, Space</td><td>Bir sayfa kaydır</td></tr>
+	<tr><td>Home, End</td><td>Sayfanın başı, sonu</td></tr>
+	<tr><td>F12</td><td>Hata bildirimi için sayfayı kaydet (bkz.
+		<a href="#debug">Hata ayıklama</a>)</td></tr>
+	<tr><td>Ctrl+Shift+J</td><td><code>$SOIE_DEBUG_JS</code> ile
+		belirtilen betik dosyasını sayfada çalıştır</td></tr>
+</table>
+<p>
+	Betikleri bir tuşu yakalayan sayfa o tuşu önce alır. Ctrl, Alt ya da
+	Meta ile basılan ve sayfanın yakalamadığı tuş, tarayıcı
+	kısayollarına gider.
+</p>
+<table class="opts">
+	<tr><th>Fare</th><th>Eylem</th></tr>
+	<tr><td>Sol tık</td><td>Bağlantıyı izle, düğmeye bas, alana odaklan.
+		Videoya tıklamak onu oynatır ya da duraklatır.</td></tr>
+	<tr><td>Sürükleme, çift tık, üçlü tık</td><td>Metin, sözcük, blok
+		seç. Shift+tık seçimi genişletir. Seçim birincil seçim
+		olur.</td></tr>
+	<tr><td>Orta tık</td><td>Bağlantıda: yeni pencerede aç. Metin
+		alanında ya da adres çubuğunda: birincil seçimi
+		yapıştır.</td></tr>
+	<tr><td>Tekerlek</td><td>Her çentikte 60 px kaydırır. Tekerlek önce
+		imlecin altındaki kaydırılabilir kutuyu (bir çerçeve, overflow
+		auto ya da scroll olan bir öğe), sonra sayfayı kaydırır.</td></tr>
+	<tr><td>8 ve 9 düğmeleri</td><td>Geri, ileri</td></tr>
+</table>
+<p>
+	<code>target="_blank"</code> olan bağlantılar ve bir tıklama ya da
+	tuştan sonra çağrılan <code>window.open()</code> yeni bir pencere
+	açar. Betiklerin kendiliğinden (örneğin bir zamanlayıcıdan) açtığı
+	açılır pencereler yok sayılır.
+</p>
+
+<!-- Forms -->
+<h3 id="forms">Metin, alanlar ve listeler</h3>
+<p>
+	Metin alanları diğer tarayıcılardaki gibi çalışır. Tıklama imleci
+	yerleştirir. Oklar, Home ya da End ile birlikte Shift metin seçer.
+	Oklarla birlikte Ctrl sözcük sözcük ilerler; Ctrl+Backspace ya da
+	Ctrl+Delete bir sözcük siler. Yazılan ya da yapıştırılan metin
+	seçimin yerine geçer. Bir textarea içinde Enter yeni satır açar,
+	Up ve Down görünen satırlar arasında gezinir. Tek satırlık alanda
+	Enter formu gönderir. Escape odağı alandan alır. Ctrl+C ve Ctrl+X
+	bir parolayı asla kopyalamaz.
+</p>
+<p>
+	Açılır bir <code>&lt;select&gt;</code>, tıklandığında seçeneklerinin
+	listesini açar. Oklar, Home, End, Page Up ve Page Down listede
+	gezinir. Enter, Space, Tab, F4 ya da tıklama bir seçeneği seçer.
+	Escape ya da listenin dışına tıklama listeyi kapatır. Yazılan
+	harfler, o harflerle başlayan seçeneğe atlar. Bir select odaktayken
+	ve listesi kapalıyken oklar ve harfler değerini hemen değiştirir;
+	Space, Enter, F4 ya da Alt+Down listeyi açar.
+</p>
+<p>
+	Formlar GET ya da POST (urlencoded) olarak gönderilir. Dosya yükleme
+	desteklenmez.
+</p>
+
+<!-- Find -->
+<h3 id="find">Sayfada bul</h3>
+<p>
+	Ctrl+F bul çubuğunu açar. Siz yazdıkça sayfada arama yapılır ve
+	çubuk "n of m" ya da "not found" gösterir. Geçerli eşleşme turuncuyla
+	vurgulanır ve görünür olacak şekilde kaydırılır. Enter sonraki
+	eşleşmeye, Shift+Enter öncekine gider, Escape çubuğu kapatır. ASCII
+	harflerde büyük/küçük harf ayrımı yapılmaz. Bir eşleşme hiçbir zaman
+	iki öğeye ya da iki satıra yayılmaz.
+</p>
+
+<!-- Settings -->
+<h3 id="settings">about:settings</h3>
+<p>
+	&#9881; düğmesi ayarlar sayfasını açar. Adres çubuğuna
+	<code>about:settings</code> da yazabilirsiniz. Web sayfaları bu
+	sayfayı asla açamaz ve ona veri gönderemez. Save, ayarları
+	<code>~/.config/soie/settings</code> dosyasına yazar (değişken
+	tanımlıysa <code>$XDG_CONFIG_HOME/soie/settings</code>).
+</p>
+<table class="opts">
+	<tr><th>Ayar</th><th>Anahtar ve değerler</th></tr>
+	<tr><td>Start page</td><td><code>home=</code> http://, https://,
+		file:/// ya da about: ile başlayan bir URL. Boş, about:soie
+		demektir.</td></tr>
+	<tr><td>Search with</td><td><code>search=</code> tam olarak bir
+		<code>%s</code> içeren bir http(s) URL'si. Boş,
+		<code>$SOIE_SEARCH</code> ya da DuckDuckGo Lite demektir.</td></tr>
+	<tr><td>JavaScript</td><td><code>scripts=</code> 1 (varsayılan) ya
+		da 0</td></tr>
+	<tr><td>Colours</td><td><code>colors=</code> system (varsayılan),
+		light ya da dark</td></tr>
+	<tr><td>Zoom</td><td><code>zoom=</code> yüzde olarak 30 ile 300
+		arası (varsayılan 100)</td></tr>
+	<tr><td>Cookies</td><td><code>cookies=</code> all,
+		no-third-party (varsayılan) ya da none</td></tr>
+	<tr><td>Block the hosts of my list</td><td><code>block=</code> 1
+		(varsayılan) ya da 0</td></tr>
+	<tr><td>Save files in</td><td><code>downloads=</code> mutlak bir
+		dizin. Boş, <code>$XDG_DOWNLOAD_DIR</code> ya da
+		<code>~/Downloads</code> demektir.</td></tr>
+</table>
+<p>
+	Dosya her satırda bir <code>key=value</code> içerir; <code>#</code>
+	bir yorum başlatır. Dosyayı elle düzenleyebilirsiniz. Hatalı
+	değerler atlanır ve varsayılanlar geçerli kalır.
+</p>
+<pre>
+# Soie's settings, written by about:settings
+home=https://www.slitaz.org/
+search=https://lite.duckduckgo.com/lite/?q=%s
+scripts=1
+cookies=no-third-party
+colors=system
+zoom=100
+block=1
+downloads=
+</pre>
+<p>
+	"Clear the cookies and logins" düğmesi tüm çerezleri ve HTTP oturum
+	bilgilerini siler. Betik ve çerez ayarları sonraki yüklenen
+	sayfalara uygulanır. Diğer pencereler ayarları açıldıklarında
+	okur.
+</p>
+
+<!-- Downloads -->
+<h3 id="downloads">İndirmeler</h3>
+<p>
+	Bazı dosyalar sayfa olarak gösterilmez: arşivler, ISO kalıpları,
+	<code>Content-Disposition: attachment</code> ile gönderilen her şey
+	ve metin, görüntü, HTML, XML, JSON ya da JavaScript dışındaki her
+	tür. Bu dosyalar indirilir ve ekrandaki sayfa olduğu yerde kalır.
+	Dosya ayarlardaki dizine, yoksa <code>$XDG_DOWNLOAD_DIR</code>
+	dizinine, o da yoksa gerektiğinde oluşturulan
+	<code>~/Downloads</code> dizinine gider. Dosya adı sunucudan, yoksa
+	URL'den alınır. Zaten kullanılan bir ada bir numara eklenir, örneğin
+	<code>file-1.iso</code>. Gövde geldikçe <code>~/.cache/soie</code>
+	içindeki geçici bir dosyaya yazılır, böylece büyük bir ISO belleği
+	doldurmaz. Durum satırı "Downloading to ...", ardından "Saved to ..."
+	ya da "Download failed: ..." gösterir.
+</p>
+
+<!-- Logins -->
+<h3 id="logins">HTTP oturum açma</h3>
+<p>
+	Bir sayfa HTTP Basic oturum açma istediğinde (<code>localhost:631</code>
+	üzerindeki CUPS sayfaları, bir yönlendirici), Soie kullanıcı adı ve
+	parola formu içeren <code>about:auth</code> sayfasını gösterir.
+	Başka bir makineye düz http ile bağlanıldığında sayfa, parolanın
+	şifrelenmeden gittiği konusunda uyarır. Oturum bilgisi tarayıcı
+	kapanana kadar bellekte tutulur ve yalnızca o sunucuya gönderilir.
+	Sunucu reddederse form yeniden gelir. Cancel, sunucunun kendi 401
+	sayfasını gösterir. Yalnızca Basic desteklenir: Digest ve Kerberos
+	desteklenmez.
+</p>
+
+<!-- Privacy -->
+<h3 id="privacy">Çerezler, engelleme ve gizlilik</h3>
+<ul>
+	<li><strong>Çerezler</strong>: kalıcı çerezler
+		<code>~/.local/share/soie/cookies.txt</code> dosyasında tutulur
+		(Netscape biçimi, 0600 kipi). Oturum çerezleri bellekte kalır.
+		Varsayılan olarak üçüncü taraf çerezleri her iki yönde de
+		reddedilir.</li>
+	<li><strong>İçerik engelleme</strong>: block.so,
+		<code>~/.config/soie/block.txt</code> dosyasını ya da
+		<code>$SOIE_BLOCK</code> ile belirtilen dosyayı okur. Bu, her
+		satırda bir sunucu olan hosts tarzı bir listedir; bilinen
+		<code>0.0.0.0 host</code> listeleri olduğu gibi çalışır. Listedeki
+		bir sunucu alt alan adlarını da engeller. Yalnızca bir sayfanın
+		kaynakları engellenir, istediğiniz sayfa asla engellenmez. Liste
+		yoksa hiçbir şey engellenmez.</li>
+	<li><strong>localStorage</strong>:
+		<code>~/.local/share/soie/storage/</code> içinde, site başına bir
+		dosyada tutulur. <code>$SOIE_STORAGE</code> onu başka bir yere
+		taşır; localStorage'ı yalnızca bellekte tutmak için boş
+		bırakın.</li>
+	<li><strong>HTTP önbelleği</strong>: yalnızca bellekte, asla diskte
+		değil. Ziyaret ettiğiniz siteye göre bölümlenir.</li>
+	<li><strong>Özel ağ koruması</strong>: herkese açık bir web sayfası
+		yerel ağınıza ya da bu makineye (yönlendirici, yazıcı, yerel
+		sunucular) erişemez. Yerel ağdaki bir sayfa bu makineye
+		erişemez. Yazdığınız adresler ve izlediğiniz bağlantılar
+		sınırlanmaz.</li>
+	<li><strong>Yerel dosyalar</strong>: bir web sayfası asla
+		<code>file://</code> URL'si açamaz. Bunu yalnızca siz ve yerel
+		sayfalar yapabilir.</li>
+</ul>
+<p>
+	İstekler, yerel ayarınızdan (<code>LC_ALL</code>,
+	<code>LC_MESSAGES</code>, <code>LANG</code>) alınan bir
+	<code>Accept-Language</code> başlığı gönderir.
+</p>
+
+<!-- Media -->
+<h3 id="media">Ses ve video</h3>
+<p>
+	Ses ve video için media.so gerekir. Bir video yalnızca ona
+	tıkladığınızda başlar: <code>autoplay</code> yok sayılır, böylece
+	videolarla dolu bir sayfa hafif kalır. Düz dosyalar (mp4, webm, ogg,
+	mp3, wav, flac...) doğrudan oynatılır. YouTube gibi akış siteleri
+	Media Source Extensions üzerinden oynatılır. Desteklenen kodekler
+	H.264, VP8, AAC, Opus, Vorbis, FLAC, MP3 ve AC-3'tür. VP9, AV1 ve
+	HEVC reddedilir, böylece siteler H.264'e geri döner. Ses PulseAudio
+	olmadan doğrudan ALSA'ya gider. Yavaş bir makinede video, kare
+	atlayarak zamanlamayı korur.
+</p>
+<table class="opts">
+	<tr><td>SOIE_AUDIO=none</td><td>Sessiz oynat.</td></tr>
+	<tr><td>SOIE_AUDIO=hw:0</td><td>Bu ALSA aygıtını kullan.</td></tr>
+</table>
+<p>
+	Iframe'ler sayfalarını gösterir, ancak betik çalıştırmaz. Bir iframe
+	yalnızca görünür alana kaydırıldığında yüklenir.
+</p>
+
+<!-- Files -->
+<h3 id="files">Dosyalar ve ortam</h3>
+<table class="opts">
+	<tr><th>Dosya</th><th>Kullanım</th></tr>
+	<tr><td>~/.config/soie/settings</td><td>Ayarlar (about:settings)</td></tr>
+	<tr><td>~/.config/soie/block.txt</td><td>Engelleme listesi</td></tr>
+	<tr><td>~/.local/share/soie/cookies.txt</td><td>Çerezler</td></tr>
+	<tr><td>~/.local/share/soie/storage/</td><td>localStorage</td></tr>
+	<tr><td>~/.cache/soie/</td><td>Çökme raporları, busy.log, F12 ile
+		kaydedilen sayfalar, süren indirmeler</td></tr>
+	<tr><td>~/Downloads</td><td>İndirilen dosyalar (varsayılan)</td></tr>
+	<tr><td>/usr/lib/soie/ext/</td><td>Eklentiler</td></tr>
+</table>
+<table class="opts">
+	<tr><th>Değişken</th><th>Etkisi</th></tr>
+	<tr><td>SOIE_SEARCH</td><td><code>%s</code> içeren arama URL'si;
+		ayarlarda arama URL'si yoksa kullanılır.</td></tr>
+	<tr><td>SOIE_EXT_DIR</td><td>Eklentileri bu dizinden yükle.
+		Tanımlı değilse Soie, kaynak ağacından çalıştırıldığında ağacın
+		<code>ext/</code> dizinini, yoksa kurulu eklentileri
+		kullanır.</td></tr>
+	<tr><td>SOIE_BLOCK</td><td>Engelleme listesi dosyası.</td></tr>
+	<tr><td>SOIE_STORAGE</td><td>localStorage dizini; boş: yalnızca
+		bellek.</td></tr>
+	<tr><td>SOIE_COOKIES</td><td>Çerezleri yalnızca bellekte tutmak için
+		boş bırakın.</td></tr>
+	<tr><td>SOIE_AUDIO</td><td><code>none</code> ya da bir ALSA
+		aygıtı.</td></tr>
+	<tr><td>XDG_DOWNLOAD_DIR</td><td>İndirme dizini.</td></tr>
+	<tr><td>XDG_CONFIG_HOME, XDG_CACHE_HOME</td><td>Ayarlar ve önbellek
+		için temel dizinler.</td></tr>
+	<tr><td>GTK_THEME</td><td>"dark" içeren bir ad sayfaları koyu yapar.
+		Tanımlı değilse xsoie, gtk-3.0 ve gtk-4.0
+		<code>settings.ini</code> dosyalarındaki
+		<code>gtk-theme-name</code> ve
+		<code>gtk-application-prefer-dark-theme</code> değerlerini okur:
+		önce sizinkileri, sonra sistemin dosyalarını
+		(<code>/etc/xdg</code>).</td></tr>
+	<tr><td>SOIE_DEBUG, SOIE_DEBUG_JS, ...</td><td>Bkz.
+		<a href="#debug">Hata ayıklama</a>.</td></tr>
+</table>
+
+<!-- wsoie -->
+<h3 id="wsoie">wsoie (Wayland)</h3>
+<pre>
+$ wsoie [-s] [-w WIDTH] [-H HEIGHT] [-o out.png] [URL]
+</pre>
+<p>
+	wsoie, bir Wayland bileşikleştiricisi üzerinde çalışan aynı
+	tarayıcıdır. xsoie ile aynı çubuklara, tuşlara, ayarlara ve
+	dosyalara sahiptir. Başlık çubuğunu bileşikleştirici çizer. Tuşlar,
+	ölü tuşlar ve compose dahil, xkbcommon aracılığıyla
+	bileşikleştiricinin tuş haritasını kullanır. xsoie'den farkları:
+	pano çalışır (Ctrl+C, Ctrl+V), ancak birincil seçim yoktur, yani bir
+	seçim kendiliğinden kopyalanmaz ve orta düğme yapıştırmaz; ayrıca
+	pencerenin simgesi yoktur. Menü girdisi "Soie Mini Browser
+	(Wayland)"dir. LXDE ve
+	Openbox oturumlarında gizlidir; orada kullanılacak olan xsoie'dir.
+</p>
+
+<!-- gsoie -->
+<h3 id="gsoie">gsoie (GTK)</h3>
+<pre>
+$ gsoie [URL...]
+</pre>
+<p>
+	gsoie, Toile'un kullandığı bileşen olan SoieView üzerine kurulu,
+	sekmeli küçük bir GTK 3 tarayıcısıdır. Komut satırındaki her URL bir
+	sekme açar; URL verilmezse <code>about:soie</code> açılır. Pencerede
+	Geri, İleri ve Yenile düğmeleri, bir adres girişi (URL, yol ya da
+	aranacak sözcükler) ve bir durum satırı vardır. Durum satırı
+	imlecin altındaki bağlantıyı ve <code>$XDG_DOWNLOAD_DIR</code> ya da
+	<code>~/Downloads</code> dizinine giden indirmelerin ilerleyişini
+	gösterir. Betik uyarıları bir iletişim kutusu açar. gsoie'de
+	<code>about:settings</code> yoktur.
+</p>
+<table class="opts">
+	<tr><td>Ctrl+T</td><td>Yeni sekme</td></tr>
+	<tr><td>Ctrl+W</td><td>Sekmeyi kapat (son sekmede
+		pencereyi)</td></tr>
+	<tr><td>Ctrl+Q</td><td>Çık</td></tr>
+	<tr><td>Ctrl+L</td><td>Adres girişi</td></tr>
+	<tr><td>Ctrl+R, F5</td><td>Yenile</td></tr>
+	<tr><td>Alt+Left, Alt+Right</td><td>Geri, ileri</td></tr>
+	<tr><td>Ctrl+plus, Ctrl+minus, Ctrl+0</td><td>Yakınlaştır,
+		uzaklaştır, %100</td></tr>
+	<tr><td>Bağlantıda orta tık, Ctrl+tık</td><td>Yeni sekmede
+		aç</td></tr>
+	<tr><td>Sağ tık</td><td>Menü: Open Link in New Tab, Back,
+		Forward, Reload, Copy, Copy Link Address, Copy Image Address,
+		Paste</td></tr>
+</table>
+<p>
+	Bağlam menüsü ve yerleşik sayfalar (hatalar, oturum açma,
+	indirmeler) yerel ayarınızı izler; ilk çeviri Fransızcadır. Sayfalar
+	GTK temasını, gsoie çalışırken tema değiştirildiğinde de izler. Arka
+	plandaki bir sekme, işlemci tasarrufu için betiklerini
+	yavaşlatır.
+</p>
+
+<!-- soie-render -->
+<h3 id="render">soie-render</h3>
+<pre>
+$ soie-render [options] FILE|-
+</pre>
+<p>
+	soie-render, testler, betikler ve ekran görüntüleri için yerel bir
+	sayfayı (ya da standart girdiyi) pencere olmadan işler. Yalnızca
+	<code>file://</code> kaynaklarını okur; ağı asla kullanmaz.
+</p>
+<table class="opts">
+	<tr><td>-d</td><td>DOM ağacını dök (varsayılan).</td></tr>
+	<tr><td>-c CHARSET</td><td>Taşıma katmanından gelen karakter kümesi;
+		karakter kümesi algılamayı atlar.</td></tr>
+	<tr><td>-f CONTEXT</td><td>CONTEXT öğesinin içinde bir parça olarak
+		ayrıştır.</td></tr>
+	<tr><td>-s</td><td>Betik bayrağı açık (<code>&lt;noscript&gt;</code>
+		ham metin olarak).</td></tr>
+	<tr><td>-p PROPS</td><td>Virgülle ayrılmış bu hesaplanmış
+		özellikleri dök.</td></tr>
+	<tr><td>-l</td><td>Kutu ağacını geometrisiyle dök.</td></tr>
+	<tr><td>-o FILE.png</td><td>Görüntü alanını bir PNG'ye işle. -a ile
+		tüm sayfayı işle (en fazla 65536 satır).</td></tr>
+	<tr><td>-w WIDTH, -H HEIGHT</td><td>Görüntü alanı boyutu
+		(1024x768).</td></tr>
+	<tr><td>-D</td><td>prefers-color-scheme: dark.</td></tr>
+	<tr><td>-S</td><td>Testlerin kullandığı sahte yazı tipi (her
+		karakter 0.5em genişliğinde).</td></tr>
+	<tr><td>-b URL</td><td>Temel URL (varsayılan: dosyanın file://
+		URL'si).</td></tr>
+	<tr><td>-r DIR</td><td>Belge kökü: <code>file:///P</code>,
+		<code>DIR/P</code> dosyasını okur.</td></tr>
+	<tr><td>-j</td><td>Sayfanın betiklerini (ve zamanlayıcılarını, en
+		fazla 2 s) çalıştır. script.so gerekir.</td></tr>
+	<tr><td>-T MS</td><td>Betiklere verilen süre, milisaniye
+		cinsinden.</td></tr>
+	<tr><td>-x MODULE</td><td>Bir eklenti modülü yükle; birden çok kez
+		verilebilir.</td></tr>
+	<tr><td>-X</td><td>Kurulu eklentileri yükle.</td></tr>
+	<tr><td>-V</td><td>Kütüphane sürümünü yazdır.</td></tr>
+</table>
+<pre>
+$ soie-render page.html                        # DOM
+$ soie-render -p display,color,margin-top page.html
+$ soie-render -l -w 800 page.html               # kutular
+$ soie-render -o page.png -a page.html          # tüm sayfa
+$ soie-render -X -j page.html                   # betikleriyle
+</pre>
+
+<!-- Debug -->
+<h3 id="debug">Hata bildirimi ve hata ayıklama</h3>
+<ul>
+	<li><strong>Çökme</strong>: bir çökme, sayfayı, son olayları ve
+		geri izlemeyi içeren <code>~/.cache/soie/crash-PID.txt</code>
+		dosyasını yazar. <code>/usr/bin/gdb</code> varsa rapor her iş
+		parçacığının geri izlemesini de içerir
+		(<code>SOIE_NO_GDB=1</code> bunu atlar). Bu dosyayı raporunuza
+		ekleyin.</li>
+	<li><strong>Donmalar</strong>: pencereyi bir saniye ya da daha uzun
+		süre kilitleyen her görev <code>~/.cache/soie/busy.log</code>
+		dosyasına bir satır ekler. Günlük hata ayıklama kapalıyken de
+		tutulur ve adresi sorgu kısmı olmadan saklar. 64 KB'ı aşınca
+		eski günlük <code>busy.log.old</code> olur.</li>
+	<li><strong>F12</strong>: sayfayı betikleri çalıştıktan sonraki
+		haliyle, <code>~/.cache/soie</code> içinde
+		<code>page-TIME.html</code> ve yanında bir <code>.txt</code>
+		olarak kaydeder. .txt dosyası adresi, son olayları, hesaplanmış
+		stilleriyle DOM'u, kutuları ve sayfayı yeniden üreten bir
+		soie-render komut satırını içerir. Durum satırı yolu
+		gösterir.</li>
+</ul>
+<table class="opts">
+	<tr><td>SOIE_DEBUG=1</td><td>stderr'e: yüklemeler, HTTP durumu,
+		başarısız kaynaklar, süreler, betik hataları.</td></tr>
+	<tr><td>SOIE_DEBUG=2</td><td>Ayrıca girdi, console.log, betiklerin
+		istekleri ve önbellek.</td></tr>
+	<tr><td>SOIE_DEBUG=3</td><td>Ayrıca kaydırma ve çizim.</td></tr>
+	<tr><td>SOIE_DEBUG_JS=file.js</td><td>Ctrl+Shift+J ile sayfada
+		çalıştırılan betik. Dosya her seferinde yeniden okunur.</td></tr>
+	<tr><td>SOIE_DEBUG_JS_START=file.js</td><td>Sayfanın kendi
+		betiklerinden önce çalıştırılan betik.</td></tr>
+	<tr><td>SOIE_DEBUG_PAINT=1</td><td>Her kısmi yeniden çizimi tam bir
+		çizimle karşılaştırır ve farkları bildirir.</td></tr>
+</table>
+<pre>
+$ SOIE_DEBUG=1 xsoie https://example.org/ 2&gt;soie.log
+</pre>
+<p>
+	Hatalar ve fikirler: <a href="https://maille.slitaz.org/tags/soie">maille.slitaz.org/tags/soie</a>.
+</p>
+
+<!-- Embed -->
+<h3 id="embed">Motoru gömme</h3>
+<p>
+	Motor <code>libsoie</code>'dir (<code>libsoie.so.0</code> ve
+	<code>libsoie.a</code>). <code>&lt;soie/soie.h&gt;</code> dosyasını
+	ekleyin ve pkg-config ile derleyin:
+</p>
+<pre>
+$ cc app.c $(pkg-config --cflags --libs soie)
+</pre>
+<p>
+	Motor asla soket açmaz: baytları ona ana program bir getirme geri
+	çağrısıyla (<code>soie_fetch_fn</code>) verir; bu geri çağrı baytlar
+	yoldayken <code>SOIE_FETCH_LATER</code> yanıtını verebilir. Tipik
+	bir program şu işlevleri çağırır:
+</p>
+<ul>
+	<li><code>soie_html_parse()</code>, <code>soie_html_parse_fragment()</code></li>
+	<li><code>soie_style_options</code> ile <code>soie_style_document()</code></li>
+	<li><code>soie_layout_document()</code>, <code>soie_layout_height()</code></li>
+	<li><code>soie_paint()</code>, <code>soie_paint_bgra()</code>,
+		<code>soie_layout_damage()</code>, <code>soie_layout_scroll()</code></li>
+	<li><code>soie_hit_test()</code>, <code>soie_element_rect()</code>,
+		<code>soie_find()</code>, <code>soie_select()</code></li>
+	<li>değişikliklerden sonra <code>soie_document_update()</code>,
+		sonunda <code>soie_node_free()</code></li>
+	<li>Eklentiler: <code>soie_ext_load_dir()</code>,
+		<code>soie_ext_register()</code>; betikler:
+		<code>soie_script_start()</code>; DOM erişimi
+		<code>soie_node_*</code> ve <code>soie_element_*</code>
+		işlevleriyle</li>
+</ul>
+<p>
+	GTK 3 için <code>soie-gtk</code> (<code>libsoie-gtk.so.0</code>,
+	başlık dosyası <code>soie-view.h</code>), API'si WebKitWebView
+	örnek alınarak tasarlanmış, kaydırılabilir bir web görünümü bileşeni
+	olan SoieView'ı sağlar: <code>soie_view_new()</code>,
+	<code>soie_view_load_uri()</code>, <code>soie_view_go()</code>,
+	<code>soie_view_register_uri_scheme()</code>; <code>uri</code>,
+	<code>title</code>, <code>loading</code> ve <code>zoom-level</code>
+	özellikleri; <code>create</code>, <code>context-menu</code> ve
+	<code>download-started</code> sinyalleri. Toile ve gsoie bunun
+	üzerine kuruludur. ABI 1.0'dan önce kararlı değildir (eklenti ABI'si
+	0.3).
+</p>
+
+<!-- Limits -->
+<h3 id="limits">Bilinen sınırlar</h3>
+<ul>
+	<li>Google araması ve YouTube bir süre sonra yanıt vermeyi
+		bırakabilir: bot denetimleri Soie'nin JavaScript motoruna
+		güvenmez.</li>
+	<li>Iframe'lerde JavaScript yok.</li>
+	<li>HSTS yok ve bir https sayfası http'ye yönlendirilebilir.</li>
+	<li>HTTP oturum açma yalnızca Basic.</li>
+	<li>Stil sayfalarında <code>:hover</code>, <code>:focus</code> ya da
+		diğer kullanıcı durumları yok.</li>
+	<li>xsoie ve wsoie'de sekme yok: pencere kullanın (Ctrl+N), sekme
+		için gsoie ya da Toile'u kullanın.</li>
+	<li>Formlarda dosya yükleme yok, metin alanlarında geri alma
+		(Ctrl+Z) yok.</li>
+</ul>
+
+<!-- About -->
+<h3 id="about">Hakkında</h3>
+<p>
+	Soie, BSD lisansı (2 maddeli) altında özgür bir yazılımdır.
+	Kaynaklar: <a href="https://hg.slitaz.org/soie">hg.slitaz.org/soie</a>,
+	salt okunur git aynası:
+	<a href="https://github.com/SliTazOS/soie">github.com/SliTazOS/soie</a>.
+</p>
+
+<!-- End content -->
+</div>
+
+<footer>
+	Copyright &copy; 2026
+	<a href="http://www.slitaz.org/">SliTaz GNU/Linux</a>
+</footer>
+
+</body>
+</html>

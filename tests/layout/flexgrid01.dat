@@ -1,0 +1,301 @@
+#data
+<!DOCTYPE html><body style="margin:0"><div style="display:flex;gap:10px"><div style="flex:1">a</div><div style="flex:2">bb</div><div style="width:30px">c</div></div>
+#errors
+#layout
+width=200
+#document
+| block <html> 0,0 200x20
+|   block <body> 0,0 200x20
+|     block <div> 0,0 200x20
+|       block <div> 0,0 50x20
+|         line 0,0 50x20
+|           text "a" 0,2 8x16
+|       block <div> 60,0 100x20
+|         line 60,0 100x20
+|           text "bb" 60,2 16x16
+|       block <div> 170,0 30x20
+|         line 170,0 30x20
+|           text "c" 170,2 8x16
+
+#data
+<!DOCTYPE html><body style="margin:0"><div style="display:flex;justify-content:space-between;align-items:center;height:60px"><span>ab</span><span style="height:30px;display:block">c</span><span>d</span></div>
+#errors
+#layout
+width=200
+#document
+| block <html> 0,0 200x60
+|   block <body> 0,0 200x60
+|     block <div> 0,0 200x60
+|       block <span> 0,20 16x20
+|         line 0,20 16x20
+|           text "ab" 0,22 16x16
+|       block <span> 100,15 8x30
+|         line 100,15 8x20
+|           text "c" 100,17 8x16
+|       block <span> 192,20 8x20
+|         line 192,20 8x20
+|           text "d" 192,22 8x16
+
+#data
+<!DOCTYPE html><body style="margin:0"><div style="display:flex;flex-wrap:wrap"><div style="width:60px">a</div><div style="width:60px">b</div><div style="width:30px;margin-left:auto">c</div></div>
+#errors
+#layout
+width=100
+#document
+| block <html> 0,0 100x40
+|   block <body> 0,0 100x40
+|     block <div> 0,0 100x40
+|       block <div> 0,0 60x20
+|         line 0,0 60x20
+|           text "a" 0,2 8x16
+|       block <div> 0,20 60x20
+|         line 0,20 60x20
+|           text "b" 0,22 8x16
+|       block <div> 70,20 30x20
+|         line 70,20 30x20
+|           text "c" 70,22 8x16
+
+#data
+<!DOCTYPE html><body style="margin:0"><div style="display:flex;flex-direction:column;height:100px"><div style="flex:1">a</div><div>b</div></div>
+#errors
+#layout
+width=200
+#document
+| block <html> 0,0 200x100
+|   block <body> 0,0 200x100
+|     block <div> 0,0 200x100
+|       block <div> 0,0 200x80
+|         line 0,0 200x20
+|           text "a" 0,2 8x16
+|       block <div> 0,80 200x20
+|         line 0,80 200x20
+|           text "b" 0,82 8x16
+
+#data
+<!DOCTYPE html><body style="margin:0"><div style="display:grid;grid-template-columns:50px 1fr 2fr;gap:10px"><div>a</div><div>b</div><div>c</div><div style="grid-column:1 / span 2">d</div></div>
+#errors
+#layout
+width=200
+#document
+| block <html> 0,0 200x50
+|   block <body> 0,0 200x50
+|     block <div> 0,0 200x50
+|       block <div> 0,0 50x20
+|         line 0,0 50x20
+|           text "a" 0,2 8x16
+|       block <div> 60,0 43.3333x20
+|         line 60,0 43.3333x20
+|           text "b" 60,2 8x16
+|       block <div> 113.3333,0 86.6667x20
+|         line 113.3333,0 86.6667x20
+|           text "c" 113.3333,2 8x16
+|       block <div> 0,30 103.3333x20
+|         line 0,30 103.3333x20
+|           text "d" 0,32 8x16
+
+#data
+<!DOCTYPE html><body style="margin:0"><div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(100px,1fr));grid-template-areas:'h h' 'n m'"><div style="grid-area:h">head</div><div style="grid-area:m">main</div><div style="grid-area:n">nav</div></div>
+#errors
+#layout
+width=300
+#document
+| block <html> 0,0 300x40
+|   block <body> 0,0 300x40
+|     block <div> 0,0 300x40
+|       block <div> 0,0 200x20
+|         line 0,0 200x20
+|           text "head" 0,2 32x16
+|       block <div> 100,20 100x20
+|         line 100,20 100x20
+|           text "main" 100,22 32x16
+|       block <div> 0,20 100x20
+|         line 0,20 100x20
+|           text "nav" 0,22 24x16
+
+#data
+<!DOCTYPE html><body style="margin:0"><form style="display:flex;flex-direction:column;width:200px"><input style="width:100%;padding:0;border:0"><input style="padding:0;border:0"><img style="width:20px;height:10px"></form>
+#errors
+#layout
+width=200
+#document
+| block <html> 0,0 200x43.3333
+|   block <body> 0,0 200x43.3333
+|     block <form> 0,0 200x43.3333
+|       replaced <input> 0,0 200x16.6667
+|       replaced <input> 0,16.6667 200x16.6667
+|       replaced <img> 0,33.3333 20x10
+
+#data
+<!DOCTYPE html><body style="margin:0"><div style="display:flex;height:40px;width:200px"><input style="padding:0;border:0"><img style="width:20px;height:10px"></div>
+#errors
+#layout
+width=200
+#document
+| block <html> 0,0 200x40
+|   block <body> 0,0 200x40
+|     block <div> 0,0 200x40
+|       replaced <input> 0,0 146.6667x40
+|       replaced <img> 146.6667,0 20x10
+
+#data
+<!DOCTYPE html><body style="margin:0"><div style="display:flex;height:80px"><div style="width:50px"><div id=a style="height:50%;background:red"></div></div><div style="width:50px;height:20px"></div></div><div style="display:flex;flex-direction:column;height:80px"><div style="flex:1"><div id=b style="height:50%;background:blue"></div></div></div>
+#errors
+#layout
+width=100
+#document
+| block <html> 0,0 100x160
+|   block <body> 0,0 100x160
+|     block <div> 0,0 100x80
+|       block <div> 0,0 50x80
+|         block <div> 0,0 50x40
+|       block <div> 50,0 50x20
+|     block <div> 0,80 100x80
+|       block <div> 0,80 100x80
+|         block <div> 0,80 100x40
+
+#data
+<!DOCTYPE html><body style="margin:0;display:flex;flex-direction:column;min-height:300px"><header style="height:50px"></header><main style="flex:1"><div style="height:100px"></div></main><footer style="height:20px"></footer>
+#errors
+#layout
+width=200
+#document
+| block <html> 0,0 200x300
+|   block <body> 0,0 200x300
+|     block <header> 0,0 200x50
+|     block <main> 0,50 200x230
+|       block <div> 0,50 200x100
+|     block <footer> 0,280 200x20
+
+#data
+<!DOCTYPE html><body style="margin:0;display:flex;flex-direction:column"><header style="height:50px"></header><main style="flex:1"><div style="height:500px"></div></main><footer style="height:20px"></footer>
+#errors
+#layout
+width=200
+#document
+| block <html> 0,0 200x570
+|   block <body> 0,0 200x570
+|     block <header> 0,0 200x50
+|     block <main> 0,50 200x500
+|       block <div> 0,50 200x500
+|     block <footer> 0,550 200x20
+
+#data
+<!DOCTYPE html><body style="margin:0"><div style="display:flex;flex-direction:column;height:100px"><div style="flex:1;overflow:hidden"><div style="height:500px"></div></div><div style="height:20px"></div></div>
+#errors
+#layout
+width=200
+#document
+| block <html> 0,0 200x100
+|   block <body> 0,0 200x100
+|     block <div> 0,0 200x100
+|       block <div> 0,0 200x80
+|         block <div> 0,0 200x500
+|       block <div> 0,80 200x20
+
+#data
+<!DOCTYPE html><body style="margin:0"><div style="display:grid;grid-template-columns:minmax(50px,1fr) 20px minmax(0,200px) minmax(0,1fr)"><div>a</div><div></div><div>b</div></div>
+#errors
+#layout
+width=400
+#document
+| block <html> 0,0 400x20
+|   block <body> 0,0 400x20
+|     block <div> 0,0 400x20
+|       block <div> 0,0 90x20
+|         line 0,0 90x20
+|           text "a" 0,2 8x16
+|       block <div> 90,0 20x20
+|       block <div> 110,0 200x20
+|         line 110,0 200x20
+|           text "b" 110,2 8x16
+
+#data
+<!DOCTYPE html><body style="margin:0"><div style="display:flex;flex-wrap:wrap"><div style="flex:1;width:50%"><img style="max-width:96%;height:20px" width="512"></div><div style="flex:1;width:50%">b</div></div>
+#errors
+#layout
+width=400
+#document
+| block <html> 0,0 400x26
+|   block <body> 0,0 400x26
+|     block <div> 0,0 400x26
+|       block <div> 0,0 200x26
+|         line 0,0 200x26
+|           replaced <img> 0,0 192x20
+|       block <div> 200,0 200x26
+|         line 200,0 200x20
+|           text "b" 200,2 8x16
+
+#data
+<!DOCTYPE html><body style="margin:0"><div style="display:grid;grid-template-columns:[full-start] 50px [title-start] 100px [title-end] 50px [full-end];grid-template-rows:[top-start] 20px [top-end] 20px"><div id=a style="grid-column:title;background:red">a</div><div id=b style="grid-column:full;grid-row:2">b</div><div id=c style="grid-column:title-start / full-end;grid-row:top">c</div></div><div style="display:grid;grid-template-areas:'x y';grid-template-columns:30px 40px"><div style="grid-column:y-start / y-end">y</div><div style="grid-column:x;grid-row:2">x</div></div>
+#errors
+#layout
+width=300
+#document
+| block <html> 0,0 300x100
+|   block <body> 0,0 300x100
+|     block <div> 0,0 300x60
+|       block <div> 50,40 100x20
+|         line 50,40 100x20
+|           text "a" 50,42 8x16
+|       block <div> 0,20 200x20
+|         line 0,20 200x20
+|           text "b" 0,22 8x16
+|       block <div> 50,0 150x20
+|         line 50,0 150x20
+|           text "c" 50,2 8x16
+|     block <div> 0,60 300x40
+|       block <div> 30,60 40x20
+|         line 30,60 40x20
+|           text "y" 30,62 8x16
+|       block <div> 0,80 30x20
+|         line 0,80 30x20
+|           text "x" 0,82 8x16
+
+#data
+<!DOCTYPE html><body style="margin:0"><div style="display:flex;align-items:center;min-height:68px;background:#ddd;width:300px"><span style="background:#f88">A</span></div><div style="position:relative;height:150px;width:300px;background:#eee"> <div style="position:absolute;top:20px;bottom:0;width:100%;display:flex"><div style="flex-grow:1;background:#8f8"></div></div></div><div style="display:flex;height:56px;align-items:stretch;background:#ccf;width:300px"> <div style="display:inline-flex;align-items:stretch"><a style="display:inline-flex;align-items:center;background:#ff8">Learn</a></div></div><div style="display:flex;flex-direction:column;justify-content:space-between;min-height:120px;width:300px;background:#fcf"> <div>top</div><div style="background:#f88">bottom</div></div><div style="display:flex;height:50px;background:#cff;width:300px"><div style="display:flex"><a style="display:flex;align-items:center;height:100%;background:#8cf">pct</a></div></div>
+#errors
+#layout
+width=320
+#document
+| block <html> 0,0 320x444
+|   block <body> 0,0 320x444
+|     block <div> 0,0 300x68
+|       block <span> 0,24 8x20
+|         line 0,24 8x20
+|           text "A" 0,26 8x16
+|     block <div> 0,68 300x150
+|       block abs <div> 0,88 300x130
+|         block <div> 0,88 300x130
+|     block <div> 0,218 300x56
+|       block <div> 0,218 40x56
+|         block <a> 0,218 40x56
+|           block anonymous 0,236 40x20
+|             line 0,236 40x20
+|               text "Learn" 0,238 40x16
+|     block <div> 0,274 300x120
+|       block <div> 0,274 300x20
+|         line 0,274 300x20
+|           text "top" 0,276 24x16
+|       block <div> 0,374 300x20
+|         line 0,374 300x20
+|           text "bottom" 0,376 48x16
+|     block <div> 0,394 300x50
+|       block <div> 0,394 24x50
+|         block <a> 0,394 24x50
+|           block anonymous 0,409 24x20
+|             line 0,409 24x20
+|               text "pct" 0,411 24x16
+
+#data
+<!DOCTYPE html><body style="margin:0"><div style="display:flex;flex-wrap:wrap;align-items:center;min-height:54px"><div style="height:10px;width:10px"></div></div><div style="display:flex;flex-wrap:wrap;align-content:center;min-height:100px;width:100px"><div style="height:10px;width:60px"></div><div style="height:10px;width:60px"></div></div>
+#errors
+#layout
+width=200
+#document
+| block <html> 0,0 200x154
+|   block <body> 0,0 200x154
+|     block <div> 0,0 200x54
+|       block <div> 0,22 10x10
+|     block <div> 0,54 100x100
+|       block <div> 0,94 60x10
+|       block <div> 0,104 60x10

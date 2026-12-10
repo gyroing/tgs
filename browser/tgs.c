@@ -1,0 +1,2560 @@
+/*
+ * tgs.c — TGS (Text Graphic Soie): Pure Terminal Web Browser on Soie 0.2.1 + liboctant.
+ * Zero GTK, X11, or Wayland dependencies.
+ *
+ * Features:
+ *   - Multi-tab browsing (minimal [1/N] clickable pill + Tab Switcher overlay)
+ *   - Private tabs (shell_private), Downloads manager (Ctrl+D), Settings (F12)
+ *   - Persistent Bookmarks (Ctrl+K / Ctrl+S) & History (Ctrl+H) via tgs: scheme
+ *   - Full mouse support: hover URL & pointer cursor, drag/double/triple-click
+ *     text selection, middle-click open in new tab, right-click context menu
+ *   - Full clipboard: Ctrl+C/X/V/A, OSC 52 system copy, Bracketed Paste
+ *   - Tab / Shift+Tab focus cycling across page links and form controls
+ *   - Mode-aware selection highlight for both NATIVE and OCT-TTF modes
+ *   - Dirty-rect video fast path + differential ANSI rendering (Cell-Diff)
+ *   - Safe Alt+Shift+<Key> render toggles & universal standard browser shortcuts
+ *
+ * SPDX-License-Identifier: CC-BY-4.0
+ */
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700
+#endif
+
+#include <ctype.h>
+#include <errno.h>
+#include <limits.h>
+#include <poll.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <soie/soie.h>
+#include "shell.h"
+#include "term_render.h"
+#include "octant_edit.h"
+
+#define MAX_TABS      16
+#define MAX_DOWNLOADS 32
+#define MAX_CTX_ITEMS 12
+
+typedef enum {
+	FOCUS_PAGE = 0,
+	FOCUS_URL  = 1,
+	FOCUS_FIND = 2
+} TermFocus;
+
+typedef enum {
+	OVERLAY_NONE      = 0,
+	OVERLAY_TABS      = 1,
+	OVERLAY_DOWNLOADS = 2,
+	OVERLAY_CONTEXT   = 3
+} TermOverlay;
+
+typedef enum {
+	CTX_OPEN_LINK_TAB = 1,
+	CTX_COPY_LINK,
+	CTX_OPEN_IMG_TAB,
+	CTX_COPY_IMG,
+	CTX_COPY_SEL,
+	CTX_PASTE,
+	CTX_CUT,
+	CTX_BACK,
+	CTX_FORWARD,
+	CTX_RELOAD,
+	CTX_BOOKMARK,
+	CTX_DUMP_PAGE
+} CtxAction;
+
+typedef struct {
+	const char *label;
+	CtxAction   action;
+} CtxItem;
+
+typedef struct {
+	shell *sh;
+	char   title[256];
+	char   url[4096];
+	bool   is_private;
+	int    find_total;
+	int    find_cur;
+} TSoieTab;
+
+typedef struct {
+	unsigned  id;
+	char      url[1024];
+	char      dest[1024];
+	long long got;
+	long long total;
+	bool      done;
+	bool      cancelled;
+	char      error[128];
+} TSoieDownload;
+
+static const char *IMG_PRESETS[] = {
+	"rgb2-fast-24c",
+	"rgb2-fast-256c",
+	"fs-err-16c",
+	"bayer-lin-16c",
+	"clahe-stroke-1bit",
+	"luma-1bit",
+	"lab-km-24c",
+	"rgb2-exact-24c"
+};
+#define IMG_PRESET_COUNT (sizeof(IMG_PRESETS) / sizeof(IMG_PRESETS[0]))
+
+typedef struct {
+	TSoieTab      tabs[MAX_TABS];
+	int           ntabs;
+	int           active_tab;
+	int           sh_fd;
+	int           scripts_enabled;
+
+	TermRenderer  tr;
+	OctCellGrid   grid;
+	OctCellGrid   prev_grid;
+	OctColorMode  color_mode;
+	OctEditWidget url_bar;
+	OctEditWidget find_bar;
+	TermFocus     focus;
+	TermOverlay   overlay;
+	int           overlay_sel;
+
+	/* Context menu state */
+	CtxItem       ctx_items[MAX_CTX_ITEMS];
+	int           ctx_count;
+	int           ctx_col;
+	int           ctx_row;
+	char          ctx_link[2048];
+	char          ctx_img[2048];
+
+	/* Downloads state */
+	TSoieDownload dls[MAX_DOWNLOADS];
+	int           ndls;
+
+	/* Terminal & zoom state */
+	size_t        term_cols;
+	size_t        term_rows;
+	size_t        base_cols;
+	float         user_zoom;
+	bool          pinch_zoom_mode;
+	size_t        img_preset_idx;
+	bool          dark_mode;
+	bool          running;
+	bool          need_paint;
+	bool          dirty_rect_only;
+	int           dirty_rect[4];
+	bool          need_present;
+	bool          need_clear_tty;
+	char          ua_mode[32];
+
+	/* Top bar tab pill coordinates for mouse click */
+	int           tab_pill_x;
+	int           tab_pill_w;
+
+	/* Mouse pointer, hover & drag-selection state */
+	bool          mouse_dragging;
+	bool          mouse_visible;
+	int           mouse_col;
+	int           mouse_row;
+	int           hover_cursor; /* SHELL_ARROW / SHELL_HAND / SHELL_TEXT */
+	long long     last_click_ms;
+	int           last_click_col;
+	int           last_click_row;
+	int           click_streak;
+
+	/* App-wide clipboard + Bracketed Paste accumulator */
+	char         *clipboard;
+	size_t        clip_len;
+	bool          in_paste;
+	OctByteBuf    paste_buf;
+
+	char          hover_url[512];
+	char          status_msg[256];
+} TSoieApp;
+
+static TSoieApp *g_app = NULL;
+
+static long long now_ms(void) {
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (long long)ts.tv_sec * 1000LL + (long long)(ts.tv_nsec / 1000000L);
+}
+
+static TSoieTab *app_cur_tab(TSoieApp *app) {
+	if (!app || app->ntabs <= 0) return NULL;
+	if (app->active_tab < 0) app->active_tab = 0;
+	if (app->active_tab >= app->ntabs) app->active_tab = app->ntabs - 1;
+	return &app->tabs[app->active_tab];
+}
+
+static shell *app_cur_sh(TSoieApp *app) {
+	TSoieTab *t = app_cur_tab(app);
+	return t ? t->sh : NULL;
+}
+
+static void app_status(TSoieApp *app, const char *msg) {
+	if (!msg) msg = "";
+	snprintf(app->status_msg, sizeof(app->status_msg), "%.255s", msg);
+	app->need_present = true;
+}
+
+static size_t app_page_rows(const TSoieApp *app) {
+	return (app->term_rows > 2) ? (app->term_rows - 2) : 1;
+}
+
+static float app_effective_zoom(const TSoieApp *app) {
+	float z = app->user_zoom;
+	if (app->pinch_zoom_mode && app->base_cols > 0 && app->term_cols > 0) {
+		float pinch = (float)app->term_cols / (float)app->base_cols;
+		if (pinch < 0.25f) pinch = 0.25f;
+		if (pinch > 5.0f)  pinch = 5.0f;
+		z *= pinch;
+	}
+	if (z < 0.2f) z = 0.2f;
+	if (z > 6.0f) z = 6.0f;
+	return z;
+}
+
+static int app_effective_css_w(const TSoieApp *app) {
+	float ez = app_effective_zoom(app);
+	if (ez < 0.1f) ez = 1.0f;
+	int pw = (int)app->term_cols * app->tr.cell_px_w;
+	int cw = (int)((float)pw / ez + 0.5f);
+	return cw > 0 ? cw : 320;
+}
+
+static void app_sync_ua_viewport(const TSoieApp *app) {
+	char buf[32];
+	snprintf(buf, sizeof(buf), "%d", app_effective_css_w(app));
+	setenv("SOIE_VIEW_CSS_W", buf, 1);
+}
+
+
+/* ---------------------------------------------------------------------------
+ * Clipboard (Internal + System OSC 52)
+ * --------------------------------------------------------------------------- */
+
+static void app_clip_set(TSoieApp *app, const char *utf8, size_t len) {
+	if (!app || !utf8 || len == 0)
+		return;
+	char *cp = (char *)malloc(len + 1);
+	if (!cp) return;
+	memcpy(cp, utf8, len);
+	cp[len] = '\0';
+	free(app->clipboard);
+	app->clipboard = cp;
+	app->clip_len = len;
+	oct_ed_osc52_copy(utf8, len);
+}
+
+/* ---------------------------------------------------------------------------
+ * Local Relative File Resolution (HTML, Media, Images)
+ * --------------------------------------------------------------------------- */
+
+static void resolve_local_or_url(const char *input, char *out, size_t out_sz) {
+	if (!input || !out || out_sz == 0) return;
+	while (*input == ' ' || *input == '\t') input++;
+	if (strstr(input, "://") ||
+	    !strncasecmp(input, "about:", 6) ||
+	    !strncasecmp(input, "tgs:", 4) ||
+	    !strncasecmp(input, "data:", 5)) {
+		snprintf(out, out_sz, "%s", input);
+		return;
+	}
+	struct stat st;
+	if (stat(input, &st) == 0 && S_ISREG(st.st_mode)) {
+		char abs_p[PATH_MAX];
+		if (realpath(input, abs_p)) {
+			snprintf(out, out_sz, "file://%.*s", (int)(out_sz > 8 ? out_sz - 8 : 0), abs_p);
+			return;
+		}
+	}
+	snprintf(out, out_sz, "%s", input);
+}
+
+/* ---------------------------------------------------------------------------
+ * Persistent Bookmarks & History (~/.config/soie/bookmarks.tsv & history.tsv) + `tsoie:` Scheme
+ * --------------------------------------------------------------------------- */
+
+static int config_file_path(const char *name, char *out, size_t sz) {
+	const char *xdg = getenv("XDG_CONFIG_HOME");
+	const char *home = getenv("HOME");
+	char dir[1024];
+	if (xdg && *xdg) {
+		snprintf(dir, sizeof(dir), "%s/soie", xdg);
+	} else if (home && *home) {
+		snprintf(dir, sizeof(dir), "%s/.config", home);
+		mkdir(dir, 0700);
+		snprintf(dir, sizeof(dir), "%s/.config/soie", home);
+	} else {
+		return -1;
+	}
+	mkdir(dir, 0700);
+	snprintf(out, sz, "%s/%s", dir, name);
+	return 0;
+}
+
+static void html_escape_append(OctByteBuf *b, const char *s) {
+	if (!s) return;
+	for (; *s; s++) {
+		if (*s == '&')      oct_buf_append(b, "&amp;", 5);
+		else if (*s == '<') oct_buf_append(b, "&lt;", 4);
+		else if (*s == '>') oct_buf_append(b, "&gt;", 4);
+		else if (*s == '"') oct_buf_append(b, "&quot;", 6);
+		else                oct_buf_push_u8(b, (uint8_t)*s);
+	}
+}
+
+static void sanitize_tsv(const char *in, char *out, size_t sz) {
+	size_t j = 0;
+	for (; in && *in && j + 1 < sz; in++) {
+		char c = *in;
+		out[j++] = (c == '\t' || c == '\n' || c == '\r') ? ' ' : c;
+	}
+	out[j] = '\0';
+}
+
+static void history_record(const char *url, const char *title) {
+	if (!url || !*url) return;
+	if (strncasecmp(url, "http://", 7) != 0 &&
+	    strncasecmp(url, "https://", 8) != 0 &&
+	    strncasecmp(url, "file://", 7) != 0)
+		return;
+	char path[1200];
+	if (config_file_path("history.tsv", path, sizeof(path)) != 0) return;
+
+	char su[1024], st[256];
+	sanitize_tsv(url, su, sizeof(su));
+	sanitize_tsv(title && *title ? title : url, st, sizeof(st));
+
+	FILE *fp = fopen(path, "a");
+	if (!fp) return;
+	fprintf(fp, "%lld\t%s\t%s\n", (long long)time(NULL), su, st);
+	fclose(fp);
+}
+
+static bool bookmark_toggle(const char *url, const char *title) {
+	if (!url || !*url) return false;
+	char path[1200];
+	if (config_file_path("bookmarks.tsv", path, sizeof(path)) != 0) return false;
+
+	char su[1024], st[256];
+	sanitize_tsv(url, su, sizeof(su));
+	sanitize_tsv(title && *title ? title : url, st, sizeof(st));
+
+	OctByteBuf kept;
+	oct_buf_init(&kept);
+	bool removed = false;
+
+	FILE *fp = fopen(path, "r");
+	if (fp) {
+		char line[2048];
+		while (fgets(line, sizeof(line), fp)) {
+			char *tab = strchr(line, '\t');
+			size_t ulen = tab ? (size_t)(tab - line) : strcspn(line, "\r\n");
+			if (ulen == strlen(su) && strncmp(line, su, ulen) == 0) {
+				removed = true;
+				continue;
+			}
+			oct_buf_append(&kept, line, strlen(line));
+		}
+		fclose(fp);
+	}
+
+	if (!removed) {
+		oct_buf_printf(&kept, "%s\t%s\n", su, st);
+	}
+
+	fp = fopen(path, "w");
+	if (fp) {
+		if (kept.len > 0) fwrite(kept.data, 1, kept.len, fp);
+		fclose(fp);
+	}
+	oct_buf_free(&kept);
+	return !removed;
+}
+
+static void bookmark_delete_index(int del_idx) {
+	char path[1200];
+	if (del_idx < 0 || config_file_path("bookmarks.tsv", path, sizeof(path)) != 0) return;
+	OctByteBuf kept;
+	oct_buf_init(&kept);
+	FILE *fp = fopen(path, "r");
+	if (fp) {
+		char line[2048];
+		int idx = 0;
+		while (fgets(line, sizeof(line), fp)) {
+			if (idx != del_idx)
+				oct_buf_append(&kept, line, strlen(line));
+			idx++;
+		}
+		fclose(fp);
+	}
+	fp = fopen(path, "w");
+	if (fp) {
+		if (kept.len > 0) fwrite(kept.data, 1, kept.len, fp);
+		fclose(fp);
+	}
+	oct_buf_free(&kept);
+}
+
+static int tgs_scheme_handler(void *data, const char *url, char **body,
+                                size_t *len, char *type, size_t type_sz) {
+	(void)data;
+	if (!url || strncasecmp(url, "tgs:", 4) != 0) return -1;
+	const char *page = url + 4;
+	OctByteBuf b;
+	oct_buf_init(&b);
+
+	oct_buf_append(&b,
+		"<!DOCTYPE html><html><head><meta charset='utf-8'>"
+		"<style>body{font-family:sans-serif;margin:10px;background:#161920;color:#e6ebf2}"
+		"h2{margin:0 0 8px 0;color:#ffe082;border-bottom:1px solid #384252;padding-bottom:4px}"
+		"a{color:#7cc4ff;text-decoration:none}a:hover{text-decoration:underline}"
+		".row{padding:3px 0;border-bottom:1px solid #242b36}"
+		".url{color:#8c98a8;font-size:12px}.del{color:#ff7b7b;margin-left:8px}"
+		".nav{margin-bottom:10px}.nav a{margin-right:10px;color:#ffd180}</style></head><body>"
+		"<div class='nav'><a href='tgs:bookmarks'>Bookmarks</a>"
+		"<a href='tgs:history'>History</a><a href='about:settings'>Settings</a>"
+		"<a href='about:soie'>Home</a></div>",
+		strlen("<!DOCTYPE html><html><head><meta charset='utf-8'>"
+		"<style>body{font-family:sans-serif;margin:10px;background:#161920;color:#e6ebf2}"
+		"h2{margin:0 0 8px 0;color:#ffe082;border-bottom:1px solid #384252;padding-bottom:4px}"
+		"a{color:#7cc4ff;text-decoration:none}a:hover{text-decoration:underline}"
+		".row{padding:3px 0;border-bottom:1px solid #242b36}"
+		".url{color:#8c98a8;font-size:12px}.del{color:#ff7b7b;margin-left:8px}"
+		".nav{margin-bottom:10px}.nav a{margin-right:10px;color:#ffd180}</style></head><body>"
+		"<div class='nav'><a href='tgs:bookmarks'>Bookmarks</a>"
+		"<a href='tgs:history'>History</a><a href='about:settings'>Settings</a>"
+		"<a href='about:soie'>Home</a></div>"));
+
+	if (!strncasecmp(page, "bookmarks", 9)) {
+		const char *q = strstr(page, "del=");
+		if (q) bookmark_delete_index(atoi(q + 4));
+		oct_buf_append(&b, "<h2>Bookmarks (Ctrl+S to save current page)</h2>", 48);
+		char path[1200];
+		int count = 0;
+		if (config_file_path("bookmarks.tsv", path, sizeof(path)) == 0) {
+			FILE *fp = fopen(path, "r");
+			if (fp) {
+				char line[2048];
+				while (fgets(line, sizeof(line), fp)) {
+					line[strcspn(line, "\r\n")] = '\0';
+					if (!line[0]) continue;
+					char *tab = strchr(line, '\t');
+					const char *u = line;
+					const char *t = tab ? (tab + 1) : line;
+					if (tab) *tab = '\0';
+					oct_buf_append(&b, "<div class='row'><a href=\"", 26);
+					html_escape_append(&b, u);
+					oct_buf_append(&b, "\">", 2);
+					html_escape_append(&b, *t ? t : u);
+					oct_buf_printf(&b, "</a> <a class='del' href='tgs:bookmarks?del=%d'>[x]</a>"
+					                   "<div class='url'>", count);
+					html_escape_append(&b, u);
+					oct_buf_append(&b, "</div></div>", 12);
+					count++;
+				}
+				fclose(fp);
+			}
+		}
+		if (count == 0)
+			oct_buf_append(&b, "<p>No bookmarks yet. Press Ctrl+S on any page to bookmark it.</p>", 65);
+	} else if (!strncasecmp(page, "history", 7)) {
+		char path[1200];
+		bool have_path = (config_file_path("history.tsv", path, sizeof(path)) == 0);
+		if (strstr(page, "clear=1") && have_path) {
+			FILE *fp = fopen(path, "w");
+			if (fp) fclose(fp);
+		}
+		oct_buf_append(&b, "<h2>Browsing History <a class='del' href='tgs:history?clear=1'>[Clear]</a></h2>", 81);
+		char *lines[200];
+		int nlines = 0;
+		if (have_path) {
+			FILE *fp = fopen(path, "r");
+			if (fp) {
+				char line[2048];
+				while (fgets(line, sizeof(line), fp)) {
+					line[strcspn(line, "\r\n")] = '\0';
+					if (!line[0]) continue;
+					if (nlines == 200) {
+						free(lines[0]);
+						memmove(lines, lines + 1, 199 * sizeof(lines[0]));
+						nlines--;
+					}
+					lines[nlines++] = strdup(line);
+				}
+				fclose(fp);
+			}
+		}
+		for (int i = nlines - 1; i >= 0; i--) {
+			char *t1 = strchr(lines[i], '\t');
+			char *t2 = t1 ? strchr(t1 + 1, '\t') : NULL;
+			const char *u = t1 ? (t1 + 1) : lines[i];
+			const char *t = t2 ? (t2 + 1) : u;
+			if (t2) *t2 = '\0';
+			oct_buf_append(&b, "<div class='row'><a href=\"", 26);
+			html_escape_append(&b, u);
+			oct_buf_append(&b, "\">", 2);
+			html_escape_append(&b, *t ? t : u);
+			oct_buf_append(&b, "</a><div class='url'>", 21);
+			html_escape_append(&b, u);
+			oct_buf_append(&b, "</div></div>", 12);
+			free(lines[i]);
+		}
+		if (nlines == 0)
+			oct_buf_append(&b, "<p>History is empty.</p>", 24);
+	} else {
+		oct_buf_free(&b);
+		return -1;
+	}
+
+	oct_buf_append(&b, "</body></html>", 14);
+	*body = (char *)b.data;
+	*len = b.len;
+	snprintf(type, type_sz, "text/html");
+	return 0;
+}
+
+/* ---------------------------------------------------------------------------
+ * Downloads Callbacks (shell_downloads + ui.download)
+ * --------------------------------------------------------------------------- */
+
+static TSoieDownload *dl_find(TSoieApp *app, unsigned id) {
+	for (int i = 0; i < app->ndls; i++) {
+		if (app->dls[i].id == id) return &app->dls[i];
+	}
+	return NULL;
+}
+
+static void ui_on_download(void *data, unsigned id, const char *url,
+                           const char *type, long long total,
+                           char *dest, size_t size) {
+	TSoieApp *app = (TSoieApp *)data;
+	(void)type; (void)size;
+	if (!app) return;
+	if (app->ndls >= MAX_DOWNLOADS) {
+		memmove(&app->dls[0], &app->dls[1], (MAX_DOWNLOADS - 1) * sizeof(app->dls[0]));
+		app->ndls = MAX_DOWNLOADS - 1;
+	}
+	TSoieDownload *d = &app->dls[app->ndls++];
+	memset(d, 0, sizeof(*d));
+	d->id = id;
+	d->total = total;
+	snprintf(d->url, sizeof(d->url), "%s", url ? url : "");
+	snprintf(d->dest, sizeof(d->dest), "%s", dest ? dest : "");
+	char msg[192];
+	snprintf(msg, sizeof(msg), "Downloading -> %s (Ctrl+D to view)", dest && *dest ? dest : url);
+	app_status(app, msg);
+}
+
+static void dl_on_progress(void *data, unsigned id, long long got, long long total) {
+	TSoieApp *app = (TSoieApp *)data;
+	if (!app) return;
+	TSoieDownload *d = dl_find(app, id);
+	if (!d) return;
+	d->got = got;
+	if (total > 0) d->total = total;
+	if (app->overlay == OVERLAY_DOWNLOADS)
+		app->need_present = true;
+}
+
+static void dl_on_done(void *data, unsigned id, const char *error) {
+	TSoieApp *app = (TSoieApp *)data;
+	if (!app) return;
+	TSoieDownload *d = dl_find(app, id);
+	if (d) {
+		d->done = true;
+		if (error) snprintf(d->error, sizeof(d->error), "%s", error);
+	}
+	char msg[192];
+	if (error)
+		snprintf(msg, sizeof(msg), "Download failed: %s", error);
+	else
+		snprintf(msg, sizeof(msg), "Download complete: %s", d ? d->dest : "");
+	app_status(app, msg);
+}
+
+/* ---------------------------------------------------------------------------
+ * Tab Management & Shell UI Callbacks
+ * --------------------------------------------------------------------------- */
+
+static int app_tab_new(TSoieApp *app, const char *url, bool is_private, bool switch_to);
+static void app_tab_switch(TSoieApp *app, int idx);
+static void app_tab_close(TSoieApp *app, int idx);
+
+/* Each tab passes its own slot pointer? No, tabs[] can shift on close!
+ * Pass `app` and identify active tab or check URL/title cleanly. */
+static void ui_on_title(void *data, const char *title) {
+	TSoieApp *app = (TSoieApp *)data;
+	TSoieTab *t = app_cur_tab(app);
+	if (t) snprintf(t->title, sizeof(t->title), "%s", title ? title : "");
+	app->need_present = true;
+}
+
+static void ui_on_address(void *data, const char *url) {
+	TSoieApp *app = (TSoieApp *)data;
+	if (!url) url = "";
+	TSoieTab *t = app_cur_tab(app);
+	if (t) {
+		bool changed = (strcmp(t->url, url) != 0);
+		snprintf(t->url, sizeof(t->url), "%s", url);
+		if (changed && !t->is_private)
+			history_record(url, t->title);
+	}
+	if (app->focus != FOCUS_URL) {
+		oct_ed_doc_set_text(&app->url_bar.doc, url, strlen(url));
+		app->url_bar.doc.cur.para = 0;
+		app->url_bar.doc.cur.off = 0;
+		app->url_bar.doc.has_sel = false;
+		app->url_bar.scroll_col = 0;
+	}
+	app->need_present = true;
+}
+
+static void ui_on_alert(void *data, const char *text) {
+	TSoieApp *app = (TSoieApp *)data;
+	app_status(app, text ? text : "");
+}
+
+static void ui_on_open(void *data, const char *url) {
+	TSoieApp *app = (TSoieApp *)data;
+	if (!app || !url || !url[0]) return;
+	TSoieTab *cur = app_cur_tab(app);
+	bool priv = cur ? cur->is_private : false;
+	if (app_tab_new(app, url, priv, true) < 0 && cur && cur->sh) {
+		shell_load(cur->sh, url);
+	}
+}
+
+static void ui_on_settings(void *data) {
+	TSoieApp *app = (TSoieApp *)data;
+	const struct shell_settings *st = shell_settings();
+	if (st) {
+		app->dark_mode = shell_settings_dark() != 0;
+		if (st->zoom >= 10 && st->zoom <= 500)
+			app->user_zoom = (float)st->zoom / 100.0f;
+		float ez = app_effective_zoom(app);
+		for (int i = 0; i < app->ntabs; i++) {
+			if (app->tabs[i].sh) {
+				shell_dark(app->tabs[i].sh, app->dark_mode ? 1 : 0);
+				shell_zoom(app->tabs[i].sh, ez);
+			}
+		}
+		app->need_paint = true;
+	}
+}
+
+static int app_tab_new(TSoieApp *app, const char *url, bool is_private, bool switch_to) {
+	if (!app || app->ntabs >= MAX_TABS) {
+		app_status(app, "Max tabs reached (16)");
+		return -1;
+	}
+	struct shell_ui ui;
+	memset(&ui, 0, sizeof(ui));
+	ui.title    = ui_on_title;
+	ui.address  = ui_on_address;
+	ui.alert    = ui_on_alert;
+	ui.open     = ui_on_open;
+	ui.download = ui_on_download;
+	ui.settings = ui_on_settings;
+
+	shell *sh = shell_new(&ui, app, app->scripts_enabled);
+	if (!sh) return -1;
+	if (is_private) shell_private(sh);
+	shell_bgra(sh, 0);
+	shell_dark(sh, app->dark_mode ? 1 : 0);
+
+	size_t prows = app_page_rows(app);
+	int pw = (int)app->term_cols * app->tr.cell_px_w;
+	int ph = (int)prows * app->tr.cell_px_h;
+	if (pw < 8) pw = 320;
+	if (ph < 8) ph = 180;
+	shell_zoom(sh, app_effective_zoom(app));
+	shell_resize(sh, pw, ph);
+
+	int idx = app->ntabs++;
+	TSoieTab *t = &app->tabs[idx];
+	memset(t, 0, sizeof(*t));
+	t->sh = sh;
+	t->is_private = is_private;
+	snprintf(t->title, sizeof(t->title), "%s", is_private ? "Private Tab" : "New Tab");
+
+	if (switch_to) {
+		if (app->ntabs > 1 && app->active_tab >= 0 && app->active_tab < idx) {
+			shell *old = app->tabs[app->active_tab].sh;
+			if (old) {
+				shell_focus_out(old);
+				shell_visible(old, 0);
+			}
+		}
+		app->active_tab = idx;
+		shell_visible(sh, 1);
+	} else {
+		shell_visible(sh, 0);
+	}
+
+	if (url && url[0]) {
+		char resolved[4096];
+		resolve_local_or_url(url, resolved, sizeof(resolved));
+		snprintf(t->url, sizeof(t->url), "%s", resolved);
+		shell_go(sh, resolved);
+		if (switch_to)
+			oct_ed_doc_set_text(&app->url_bar.doc, resolved, strlen(resolved));
+	}
+	app->dirty_rect_only = false;
+	app->need_paint = true;
+	app->need_present = true;
+	return idx;
+}
+
+static void app_tab_switch(TSoieApp *app, int idx) {
+	if (!app || idx < 0 || idx >= app->ntabs || idx == app->active_tab)
+		return;
+	shell *old = app_cur_sh(app);
+	if (old) {
+		shell_focus_out(old);
+		shell_visible(old, 0);
+	}
+	app->active_tab = idx;
+	TSoieTab *t = app_cur_tab(app);
+	if (t && t->sh) {
+		size_t prows = app_page_rows(app);
+		int pw = (int)app->term_cols * app->tr.cell_px_w;
+		int ph = (int)prows * app->tr.cell_px_h;
+		shell_visible(t->sh, 1);
+		shell_zoom(t->sh, app_effective_zoom(app));
+		shell_resize(t->sh, pw, ph);
+		const char *u = shell_url(t->sh);
+		if (u && u[0]) snprintf(t->url, sizeof(t->url), "%s", u);
+		oct_ed_doc_set_text(&app->url_bar.doc, t->url, strlen(t->url));
+	}
+	app->hover_url[0] = '\0';
+	app->overlay = OVERLAY_NONE;
+	app->focus = FOCUS_PAGE;
+	app->dirty_rect_only = false;
+	app->need_paint = true;
+	app->need_present = true;
+}
+
+static void app_tab_close(TSoieApp *app, int idx) {
+	if (!app || idx < 0 || idx >= app->ntabs)
+		return;
+	if (app->tabs[idx].sh) {
+		shell_free(app->tabs[idx].sh);
+		app->tabs[idx].sh = NULL;
+	}
+	for (int i = idx; i + 1 < app->ntabs; i++)
+		app->tabs[i] = app->tabs[i + 1];
+	app->ntabs--;
+	if (app->ntabs <= 0) {
+		app->running = false;
+		return;
+	}
+	if (app->active_tab >= app->ntabs)
+		app->active_tab = app->ntabs - 1;
+	TSoieTab *t = app_cur_tab(app);
+	if (t && t->sh) {
+		shell_visible(t->sh, 1);
+		oct_ed_doc_set_text(&app->url_bar.doc, t->url, strlen(t->url));
+	}
+	if (app->overlay_sel >= app->ntabs)
+		app->overlay_sel = app->ntabs - 1;
+	app->dirty_rect_only = false;
+	app->need_paint = true;
+	app->need_present = true;
+}
+
+/* ---------------------------------------------------------------------------
+ * Resize & Floating Overlays (Tabs, Downloads, Context Menu)
+ * --------------------------------------------------------------------------- */
+
+static int app_resize(TSoieApp *app, bool is_pinch) {
+	size_t c = 80, r = 24;
+	oct_ed_term_get_size(&c, &r);
+	if (c < 20) c = 20;
+	if (r < 5) r = 5;
+
+	if (app->base_cols == 0)
+		app->base_cols = c;
+
+	app->term_cols = c;
+	app->term_rows = r;
+
+	oct_grid_free(&app->grid);
+	oct_grid_free(&app->prev_grid);
+	if (oct_grid_init(&app->grid, c, r) != 0)
+		return -1;
+
+	size_t prows = app_page_rows(app);
+	int pw = 0, ph = 0;
+	if (term_renderer_prepare(&app->tr, c, prows, &pw, &ph) != 0)
+		return -1;
+
+	term_renderer_sync_soie_metrics(&app->tr);
+	app_sync_ua_viewport(app);
+	float ez = app_effective_zoom(app);
+	shell *sh = app_cur_sh(app);
+	if (sh) {
+		shell_zoom(sh, ez);
+		shell_resize(sh, pw, ph);
+	}
+
+	if (is_pinch) {
+		char msg[128];
+		snprintf(msg, sizeof(msg), "%s: %zux%zu (zoom %.0f%%, %dx%d px)",
+			app->pinch_zoom_mode ? "Pinch-LockW" : "Pinch-Zoom",
+			c, r, (double)(ez * 100.0f), pw, ph);
+		app_status(app, msg);
+	}
+
+	app->need_clear_tty = true;
+	app->dirty_rect_only = false;
+	app->need_paint = true;
+	app->need_present = true;
+	return 0;
+}
+
+static void draw_box_border(OctCellGrid *g, int x, int y, int w, int h,
+                            const uint8_t fg[3], const uint8_t bg[3]) {
+	if (w < 3 || h < 3) return;
+	oct_grid_fill_rect(g, x, y, w, h, ' ', fg, bg, 0);
+	for (int c = x + 1; c < x + w - 1; c++) {
+		oct_grid_draw_native_text(g, c, y, 1, "-", fg, bg, 0);
+		oct_grid_draw_native_text(g, c, y + h - 1, 1, "-", fg, bg, 0);
+	}
+	for (int r = y + 1; r < y + h - 1; r++) {
+		oct_grid_draw_native_text(g, x, r, 1, "|", fg, bg, 0);
+		oct_grid_draw_native_text(g, x + w - 1, r, 1, "|", fg, bg, 0);
+	}
+	oct_grid_draw_native_text(g, x, y, 1, "+", fg, bg, 0);
+	oct_grid_draw_native_text(g, x + w - 1, y, 1, "+", fg, bg, 0);
+	oct_grid_draw_native_text(g, x, y + h - 1, 1, "+", fg, bg, 0);
+	oct_grid_draw_native_text(g, x + w - 1, y + h - 1, 1, "+", fg, bg, 0);
+}
+
+static void app_draw_overlays(TSoieApp *app) {
+	if (app->overlay == OVERLAY_NONE)
+		return;
+	static const uint8_t P_BG[3]   = {24, 29, 38};
+	static const uint8_t P_FG[3]   = {230, 236, 245};
+	static const uint8_t P_HDR[3]  = {38, 76, 122};
+	static const uint8_t P_SEL[3]  = {44, 108, 184};
+	static const uint8_t P_DIM[3]  = {148, 160, 178};
+	static const uint8_t P_ACT[3]  = {255, 224, 130};
+	static const uint8_t P_DEL[3]  = {255, 130, 130};
+
+	int cols = (int)app->term_cols;
+	int rows = (int)app->term_rows;
+
+	if (app->overlay == OVERLAY_TABS) {
+		int w = cols - 6;
+		if (w > 72) w = 72;
+		if (w < 28) w = cols - 2;
+		int h = app->ntabs + 5;
+		if (h > rows - 3) h = rows - 3;
+		if (h < 6) h = 6;
+		int x = (cols - w) / 2;
+		int y = 1;
+		draw_box_border(&app->grid, x, y, w, h, P_FG, P_BG);
+
+		char hdr[96];
+		snprintf(hdr, sizeof(hdr), " Tabs (%d/%d)  [Enter:Switch  x:Close  +:New  Esc:Close] ",
+			app->active_tab + 1, app->ntabs);
+		oct_grid_fill_rect(&app->grid, x + 1, y + 1, w - 2, 1, ' ', P_ACT, P_HDR, OCT_CELL_BOLD);
+		oct_grid_draw_native_text(&app->grid, x + 1, y + 1, w - 2, hdr, P_ACT, P_HDR, OCT_CELL_BOLD);
+
+		int list_h = h - 4;
+		for (int i = 0; i < app->ntabs && i < list_h; i++) {
+			const TSoieTab *t = &app->tabs[i];
+			bool is_sel = (i == app->overlay_sel);
+			bool is_cur = (i == app->active_tab);
+			const uint8_t *rbg = is_sel ? P_SEL : P_BG;
+			const uint8_t *rfg = is_sel ? P_ACT : (is_cur ? P_FG : P_DIM);
+			int ry = y + 2 + i;
+			oct_grid_fill_rect(&app->grid, x + 1, ry, w - 2, 1, ' ', rfg, rbg, 0);
+
+			char line[256];
+			snprintf(line, sizeof(line), " %c%d. %s%s - %s",
+				is_cur ? '*' : ' ', i + 1,
+				t->is_private ? "[P] " : "",
+				t->title[0] ? t->title : "Untitled",
+				t->url[0] ? t->url : "about:blank");
+			oct_grid_draw_native_text(&app->grid, x + 1, ry, w - 6, line, rfg, rbg,
+				is_cur ? OCT_CELL_BOLD : 0);
+			oct_grid_draw_native_text(&app->grid, x + w - 5, ry, 4, "[x] ", P_DEL, rbg, OCT_CELL_BOLD);
+		}
+
+		int fy = y + h - 2;
+		oct_grid_fill_rect(&app->grid, x + 1, fy, w - 2, 1, ' ', P_FG, P_HDR, 0);
+		oct_grid_draw_native_text(&app->grid, x + 1, fy, w - 2,
+			" [+New:Ctrl+T] [Priv:Alt+Shift+N] [DL:Ctrl+D] [Bmk:Ctrl+K] [Hist:Ctrl+H] [Set:F12]",
+			P_FG, P_HDR, 0);
+	} else if (app->overlay == OVERLAY_DOWNLOADS) {
+		int w = cols - 6;
+		if (w > 74) w = 74;
+		if (w < 28) w = cols - 2;
+		int n = app->ndls > 0 ? app->ndls : 1;
+		int h = n + 4;
+		if (h > rows - 3) h = rows - 3;
+		if (h < 5) h = 5;
+		int x = (cols - w) / 2;
+		int y = 1;
+		draw_box_border(&app->grid, x, y, w, h, P_FG, P_BG);
+
+		oct_grid_fill_rect(&app->grid, x + 1, y + 1, w - 2, 1, ' ', P_ACT, P_HDR, OCT_CELL_BOLD);
+		oct_grid_draw_native_text(&app->grid, x + 1, y + 1, w - 2,
+			" Downloads (Ctrl+D)   [x:Cancel active   Esc:Close]", P_ACT, P_HDR, OCT_CELL_BOLD);
+
+		if (app->ndls == 0) {
+			oct_grid_draw_native_text(&app->grid, x + 2, y + 2, w - 4,
+				"No downloads in this session.", P_DIM, P_BG, 0);
+		} else {
+			int list_h = h - 3;
+			for (int i = 0; i < app->ndls && i < list_h; i++) {
+				const TSoieDownload *d = &app->dls[app->ndls - 1 - i];
+				bool is_sel = (i == app->overlay_sel);
+				const uint8_t *rbg = is_sel ? P_SEL : P_BG;
+				int ry = y + 2 + i;
+				oct_grid_fill_rect(&app->grid, x + 1, ry, w - 2, 1, ' ', P_FG, rbg, 0);
+				const char *base = strrchr(d->dest, '/');
+				base = base ? (base + 1) : (d->dest[0] ? d->dest : d->url);
+
+				char st[64];
+				if (d->cancelled) snprintf(st, sizeof(st), "CANCELLED");
+				else if (d->error[0]) snprintf(st, sizeof(st), "ERR: %.24s", d->error);
+				else if (d->done) snprintf(st, sizeof(st), "DONE (%.1f KB)", (double)d->got / 1024.0);
+				else if (d->total > 0) snprintf(st, sizeof(st), "%d%% (%.0f/%.0f KB)",
+					(int)(d->got * 100 / d->total), (double)d->got / 1024.0, (double)d->total / 1024.0);
+				else snprintf(st, sizeof(st), "%.1f KB...", (double)d->got / 1024.0);
+
+				char line[256];
+				snprintf(line, sizeof(line), " %s  [%s]", base, st);
+				oct_grid_draw_native_text(&app->grid, x + 1, ry, w - 6, line, P_FG, rbg, 0);
+				if (!d->done && !d->cancelled)
+					oct_grid_draw_native_text(&app->grid, x + w - 5, ry, 4, "[x] ", P_DEL, rbg, OCT_CELL_BOLD);
+			}
+		}
+	} else if (app->overlay == OVERLAY_CONTEXT && app->ctx_count > 0) {
+		int w = 28;
+		int h = app->ctx_count + 2;
+		int x = app->ctx_col;
+		int y = app->ctx_row;
+		if (x + w > cols) x = cols - w;
+		if (y + h > rows - 1) y = rows - 1 - h;
+		if (x < 0) x = 0;
+		if (y < 1) y = 1;
+		draw_box_border(&app->grid, x, y, w, h, P_FG, P_BG);
+		for (int i = 0; i < app->ctx_count; i++) {
+			bool is_sel = (i == app->overlay_sel);
+			const uint8_t *rbg = is_sel ? P_SEL : P_BG;
+			const uint8_t *rfg = is_sel ? P_ACT : P_FG;
+			oct_grid_fill_rect(&app->grid, x + 1, y + 1 + i, w - 2, 1, ' ', rfg, rbg, 0);
+			oct_grid_draw_native_text(&app->grid, x + 2, y + 1 + i, w - 4,
+				app->ctx_items[i].label, rfg, rbg, is_sel ? OCT_CELL_BOLD : 0);
+		}
+	}
+}
+
+static void app_draw_chrome(TSoieApp *app) {
+	size_t cols = app->term_cols;
+	size_t rows = app->term_rows;
+	shell *sh = app_cur_sh(app);
+	TSoieTab *tab = app_cur_tab(app);
+
+	uint8_t bar_bg[3]     = {32, 36, 44};
+	uint8_t bar_fg[3]     = {230, 235, 242};
+	uint8_t btn_bg[3]     = {54, 62, 76};
+	uint8_t btn_dim[3]    = {120, 128, 140};
+	uint8_t tab_bg[3]     = {66, 84, 118};
+	uint8_t tab_fg[3]     = {255, 236, 158};
+	uint8_t priv_bg[3]    = {92, 46, 114};
+	uint8_t badge_bg[3]   = {28, 92, 138};
+	uint8_t badge_fg[3]   = {255, 241, 204};
+	uint8_t url_bg[3]     = {18, 22, 28};
+	uint8_t url_bg_foc[3] = {12, 42, 72};
+	uint8_t url_fg[3]     = {245, 248, 252};
+	uint8_t status_bg[3]  = {26, 30, 36};
+	uint8_t status_fg[3]  = {190, 200, 212};
+
+	oct_grid_fill_rect(&app->grid, 0, 0, (int)cols, 1, ' ', bar_fg, bar_bg, 0);
+
+	oct_grid_draw_native_text(&app->grid, 0, 0, 3, "[<]",
+		(sh && shell_can_go(sh, -1)) ? bar_fg : btn_dim, btn_bg, OCT_CELL_BOLD);
+	oct_grid_draw_native_text(&app->grid, 4, 0, 3, "[>]",
+		(sh && shell_can_go(sh, 1)) ? bar_fg : btn_dim, btn_bg, OCT_CELL_BOLD);
+	oct_grid_draw_native_text(&app->grid, 8, 0, 3, "[R]",
+		bar_fg, btn_bg, OCT_CELL_BOLD);
+
+	/* Compact clickable tab pill [1/3] or [P1/3] */
+	char pill[48];
+	snprintf(pill, sizeof(pill), "[%s%d/%d]",
+		(tab && tab->is_private) ? "P" : "",
+		app->active_tab + 1, app->ntabs > 0 ? app->ntabs : 1);
+	app->tab_pill_x = 12;
+	app->tab_pill_w = (int)strlen(pill);
+	oct_grid_draw_native_text(&app->grid, app->tab_pill_x, 0, app->tab_pill_w, pill,
+		tab_fg, (tab && tab->is_private) ? priv_bg : tab_bg, OCT_CELL_BOLD);
+
+	char badge[120];
+	int zoom_pct = (int)(app_effective_zoom(app) * 100.0f + 0.5f);
+	int has_js  = soie_ext_present(SOIE_EXT_SCRIPT);
+	int has_med = soie_ext_present(SOIE_EXT_MEDIA);
+	const char *ua_tag;
+	if (oct_str_eq_ci(app->ua_mode, "auto")) {
+		const char *cur_u = (sh && shell_url(sh) && shell_url(sh)[0]) ? shell_url(sh) : (tab ? tab->url : "");
+		bool yt = oct_str_contains_ci(cur_u, "youtube.com") ||
+		          oct_str_contains_ci(cur_u, "youtu.be") ||
+		          oct_str_contains_ci(cur_u, "youtube-nocookie.com");
+		ua_tag = yt ? "AS" : (app_effective_css_w(app) < 300 ? "AM" : "AD");
+	} else if (app->ua_mode[0] == 'd' || app->ua_mode[0] == 'D') {
+		ua_tag = "D";
+	} else if (app->ua_mode[0] == 's' || app->ua_mode[0] == 'S') {
+		ua_tag = "S";
+	} else if (app->ua_mode[0] == 'c' || app->ua_mode[0] == 'C') {
+		ua_tag = "C";
+	} else {
+		ua_tag = "M";
+	}
+	snprintf(badge, sizeof(badge), " %s|%s%s|%s %d%%|%s ",
+		ua_tag,
+		has_js ? "JS" : "!JS",
+		has_med ? "+AV" : "!AV",
+		term_text_mode_name(&app->tr),
+		zoom_pct,
+		app->tr.img_spec.name ? app->tr.img_spec.name : "auto");
+	int badge_w = (int)strlen(badge);
+	if (badge_w > (int)cols / 2) badge_w = (int)cols / 2;
+	int badge_x = (int)cols - badge_w;
+	int url_x = app->tab_pill_x + app->tab_pill_w + 1;
+	if (badge_x > url_x + 4) {
+		oct_grid_draw_native_text(&app->grid, badge_x, 0, badge_w, badge,
+			badge_fg, badge_bg, OCT_CELL_BOLD);
+	} else {
+		badge_x = (int)cols;
+	}
+
+	int url_w = badge_x - url_x - 1;
+	if (url_w > 4) {
+		app->url_bar.focused = (app->focus == FOCUS_URL);
+		if (!app->url_bar.focused) {
+			app->url_bar.doc.cur.para = 0;
+			app->url_bar.doc.cur.off = 0;
+			app->url_bar.scroll_col = 0;
+		}
+		memcpy(app->url_bar.fg, url_fg, 3);
+		memcpy(app->url_bar.bg, app->url_bar.focused ? url_bg_foc : url_bg, 3);
+		oct_ed_widget_render_native_grid(&app->url_bar, &app->grid, url_x, 0, url_w, 1);
+	}
+
+	/* Subtle hover pointer highlight on page (only when mouse is active and no overlay) */
+	if (app->mouse_visible && app->overlay == OVERLAY_NONE &&
+	    app->mouse_row >= 1 && (size_t)app->mouse_row < rows - 1 &&
+	    app->mouse_col >= 0 && (size_t)app->mouse_col < cols) {
+		OctCell *mc = &app->grid.cells[(size_t)app->mouse_row * app->grid.cols + (size_t)app->mouse_col];
+		mc->flags |= OCT_CELL_INVERSE;
+	}
+
+	app_draw_overlays(app);
+
+	int bot_y = (int)rows - 1;
+	oct_grid_fill_rect(&app->grid, 0, bot_y, (int)cols, 1, ' ', status_fg, status_bg, 0);
+
+	if (app->focus == FOCUS_FIND) {
+		uint8_t flbl_bg[3] = {150, 90, 20};
+		uint8_t flbl_fg[3] = {255, 255, 255};
+		oct_grid_draw_native_text(&app->grid, 0, bot_y, 6, " Find:", flbl_fg, flbl_bg, OCT_CELL_BOLD);
+
+		char match_info[72];
+		snprintf(match_info, sizeof(match_info), " [%d/%d] [%s] Enter:Next F3:Prev Esc:Close ",
+			tab ? tab->find_cur : 0, tab ? tab->find_total : 0,
+			oct_ed_layout_name(app->find_bar.layout));
+		int mw = (int)strlen(match_info);
+		int fw = (int)cols - 7 - mw;
+		if (fw < 8) fw = (int)cols - 7;
+
+		app->find_bar.focused = true;
+		memcpy(app->find_bar.fg, url_fg, 3);
+		memcpy(app->find_bar.bg, url_bg_foc, 3);
+		oct_ed_widget_render_native_grid(&app->find_bar, &app->grid, 7, bot_y, fw, 1);
+		if (7 + fw < (int)cols) {
+			oct_grid_draw_native_text(&app->grid, 7 + fw, bot_y, (int)cols - (7 + fw),
+				match_info, status_fg, status_bg, 0);
+		}
+	} else {
+		const char *load_txt = NULL;
+		int loading = sh ? shell_loading(sh, &load_txt) : 0;
+		int scroll = 0, ph = 0, vh = 0;
+		if (sh) shell_view(sh, &scroll, &ph, &vh);
+		int pct = (ph > vh && ph > 0) ? (scroll * 100 / (ph - vh)) : 100;
+		if (pct < 0) pct = 0;
+		if (pct > 100) pct = 100;
+
+		const char *cur_tag = (app->hover_cursor == SHELL_HAND) ? "LINK"
+		                    : (app->hover_cursor == SHELL_TEXT) ? "TEXT" : "";
+		const char *left = app->hover_url[0] ? app->hover_url
+		                 : (loading && load_txt && load_txt[0]) ? load_txt
+		                 : app->status_msg[0] ? app->status_msg
+		                 : (tab && tab->title[0]) ? tab->title
+		                 : "Ctrl+L:URL Ctrl+T:Tab Ctrl+E:Tabs Ctrl+D:DL Ctrl+C/V:Clip F12:Set Ctrl+Q:Quit";
+
+		char line[640];
+		if (cur_tag[0]) {
+			snprintf(line, sizeof(line), " %3d%% | [%s][%s] %s",
+				pct, oct_ed_layout_name(app->url_bar.layout), cur_tag, left);
+		} else {
+			snprintf(line, sizeof(line), " %3d%% | [%s] %s",
+				pct, oct_ed_layout_name(app->url_bar.layout), left);
+		}
+		oct_grid_draw_native_text(&app->grid, 0, bot_y, (int)cols, line,
+			status_fg, status_bg, 0);
+	}
+}
+
+static void app_render(TSoieApp *app) {
+	shell *sh = app_cur_sh(app);
+	if (app->need_paint && sh) {
+		size_t prows = app_page_rows(app);
+		int pw = 0, ph = 0;
+		if (term_renderer_prepare(&app->tr, app->term_cols, prows, &pw, &ph) == 0) {
+			/* Sync active text selection & Tab-focus rect for both NATIVE and OCT-TTF */
+			float srects[128][4];
+			int nsel = shell_selection_rects(sh, srects, 128);
+			term_renderer_set_selection(&app->tr, srects, nsel);
+
+			float frect[4];
+			bool has_foc = (shell_focus_rect(sh, frect) != 0);
+			term_renderer_set_focus_rect(&app->tr, has_foc, frect);
+
+			if (app->dirty_rect_only && app->prev_grid.cells &&
+			    app->overlay == OVERLAY_NONE &&
+			    app->dirty_rect[2] > 0 && app->dirty_rect[3] > 0) {
+				int dx = app->dirty_rect[0], dy = app->dirty_rect[1];
+				int dw = app->dirty_rect[2], dh = app->dirty_rect[3];
+				term_renderer_begin_paint(&app->tr);
+				shell_paint_rect(sh, app->tr.rgba_buf, pw * 4, dx, dy, dw, dh);
+				term_renderer_composite_rect(&app->tr, &app->grid, 0, 1,
+				                             app->term_cols, prows, dx, dy, dw, dh);
+			} else {
+				shell_set_skip_iframe_text(sh, 1);
+				term_renderer_begin_paint(&app->tr);
+				shell_paint(sh, app->tr.rgba_buf, pw * 4);
+				shell_collect_iframe_texts(sh);
+				term_renderer_composite(&app->tr, &app->grid, 0, 1, app->term_cols, prows);
+			}
+		}
+		app->need_paint = false;
+		app->dirty_rect_only = false;
+		app->need_present = true;
+	}
+
+	if (!app->need_present)
+		return;
+
+	app_draw_chrome(app);
+
+	OctByteBuf frame;
+	oct_buf_init(&frame);
+	if (app->need_clear_tty) {
+		oct_grid_free(&app->prev_grid);
+		oct_buf_append(&frame, "\x1b[2J", 4);
+		app->need_clear_tty = false;
+	}
+	if (oct_grid_render_ansi_diff(&app->grid, &app->prev_grid, app->color_mode, true, &frame) == 0 && frame.len > 0) {
+		size_t sent = 0;
+		while (sent < frame.len) {
+			ssize_t n = write(STDOUT_FILENO, frame.data + sent, frame.len - sent);
+			if (n <= 0) {
+				if (n < 0 && errno == EINTR) continue;
+				break;
+			}
+			sent += (size_t)n;
+		}
+	}
+	oct_buf_free(&frame);
+	app->need_present = false;
+}
+
+/* ---------------------------------------------------------------------------
+ * Context Menu Execution
+ * --------------------------------------------------------------------------- */
+
+static void app_open_context_menu(TSoieApp *app, int col, int row, int px, int py) {
+	shell *sh = app_cur_sh(app);
+	if (!sh) return;
+	app->ctx_link[0] = '\0';
+	app->ctx_img[0] = '\0';
+	int is_field = shell_hit(sh, px, py, app->ctx_link, app->ctx_img, sizeof(app->ctx_link));
+	char *sel = shell_selection(sh);
+	bool has_sel = (sel && sel[0] != '\0');
+	free(sel);
+
+	int n = 0;
+	if (app->ctx_link[0]) {
+		app->ctx_items[n++] = (CtxItem){ "Open Link in New Tab", CTX_OPEN_LINK_TAB };
+		app->ctx_items[n++] = (CtxItem){ "Copy Link URL",        CTX_COPY_LINK };
+	}
+	if (app->ctx_img[0]) {
+		app->ctx_items[n++] = (CtxItem){ "Open Image in New Tab", CTX_OPEN_IMG_TAB };
+		app->ctx_items[n++] = (CtxItem){ "Copy Image URL",        CTX_COPY_IMG };
+	}
+	if (has_sel)
+		app->ctx_items[n++] = (CtxItem){ "Copy Selection (Ctrl+C)", CTX_COPY_SEL };
+	if (is_field && app->clipboard && app->clip_len > 0)
+		app->ctx_items[n++] = (CtxItem){ "Paste (Ctrl+V)",          CTX_PASTE };
+	if (is_field && has_sel)
+		app->ctx_items[n++] = (CtxItem){ "Cut (Ctrl+X)",            CTX_CUT };
+	if (n < MAX_CTX_ITEMS) app->ctx_items[n++] = (CtxItem){ "Back",              CTX_BACK };
+	if (n < MAX_CTX_ITEMS) app->ctx_items[n++] = (CtxItem){ "Forward",           CTX_FORWARD };
+	if (n < MAX_CTX_ITEMS) app->ctx_items[n++] = (CtxItem){ "Reload",            CTX_RELOAD };
+	if (n < MAX_CTX_ITEMS) app->ctx_items[n++] = (CtxItem){ "Bookmark Page",     CTX_BOOKMARK };
+	if (n < MAX_CTX_ITEMS) app->ctx_items[n++] = (CtxItem){ "Save Debug Dump",   CTX_DUMP_PAGE };
+
+	app->ctx_count = n;
+	app->ctx_col = col;
+	app->ctx_row = row;
+	app->overlay = OVERLAY_CONTEXT;
+	app->overlay_sel = 0;
+	app->need_present = true;
+}
+
+static void app_exec_context_action(TSoieApp *app, CtxAction act) {
+	shell *sh = app_cur_sh(app);
+	TSoieTab *tab = app_cur_tab(app);
+	app->overlay = OVERLAY_NONE;
+	if (!sh) return;
+
+	switch (act) {
+		case CTX_OPEN_LINK_TAB:
+			if (app->ctx_link[0] && shell_may_open(sh, app->ctx_link))
+				app_tab_new(app, app->ctx_link, tab && tab->is_private, true);
+			break;
+		case CTX_COPY_LINK:
+			if (app->ctx_link[0]) {
+				app_clip_set(app, app->ctx_link, strlen(app->ctx_link));
+				app_status(app, "Link URL copied");
+			}
+			break;
+		case CTX_OPEN_IMG_TAB:
+			if (app->ctx_img[0] && shell_may_open(sh, app->ctx_img))
+				app_tab_new(app, app->ctx_img, tab && tab->is_private, true);
+			break;
+		case CTX_COPY_IMG:
+			if (app->ctx_img[0]) {
+				app_clip_set(app, app->ctx_img, strlen(app->ctx_img));
+				app_status(app, "Image URL copied");
+			}
+			break;
+		case CTX_COPY_SEL: {
+			char *s = shell_selection(sh);
+			if (s && s[0]) {
+				size_t n = strlen(s);
+				app_clip_set(app, s, n);
+				char msg[64];
+				snprintf(msg, sizeof(msg), "Copied %zu chars", n);
+				app_status(app, msg);
+			}
+			free(s);
+			break;
+		}
+		case CTX_PASTE:
+			if (app->clipboard && app->clip_len > 0) {
+				shell_paste(sh, app->clipboard);
+				app->need_paint = true;
+			}
+			break;
+		case CTX_CUT: {
+			char *s = shell_cut(sh);
+			if (s && s[0]) {
+				app_clip_set(app, s, strlen(s));
+				app_status(app, "Cut to clipboard");
+				app->need_paint = true;
+			}
+			free(s);
+			break;
+		}
+		case CTX_BACK:
+			shell_history(sh, -1);
+			app->need_paint = true;
+			break;
+		case CTX_FORWARD:
+			shell_history(sh, 1);
+			app->need_paint = true;
+			break;
+		case CTX_RELOAD:
+			shell_reload(sh);
+			app->need_paint = true;
+			break;
+		case CTX_BOOKMARK:
+			if (tab) {
+				bool added = bookmark_toggle(tab->url, tab->title);
+				app_status(app, added ? "Bookmarked page (Ctrl+K to view)" : "Removed bookmark");
+			}
+			break;
+		case CTX_DUMP_PAGE: {
+			char path[512];
+			if (shell_dump(sh, path, sizeof(path)) == 0) {
+				char msg[600];
+				snprintf(msg, sizeof(msg), "Saved dump: %.230s", path);
+				app_status(app, msg);
+			}
+			break;
+		}
+	}
+	app->need_paint = true;
+}
+
+/* ---------------------------------------------------------------------------
+ * Input Handling (Mouse + Standardized Keyboard + Bracketed Paste)
+ * --------------------------------------------------------------------------- */
+
+static int key_to_soie_mods(const OctEdKey *k) {
+	int m = 0;
+	if (k->shift) m |= SOIE_MOD_SHIFT;
+	if (k->ctrl)  m |= SOIE_MOD_CTRL;
+	if (k->alt)   m |= SOIE_MOD_ALT;
+	return m;
+}
+
+static void app_cycle_img_preset(TSoieApp *app) {
+	app->img_preset_idx = (app->img_preset_idx + 1) % IMG_PRESET_COUNT;
+	const OctImgSpec *sp = oct_img_find_spec(IMG_PRESETS[app->img_preset_idx]);
+	if (sp) {
+		app->tr.img_spec = *sp;
+		char msg[96];
+		snprintf(msg, sizeof(msg), "Image mode: %s", sp->name);
+		app_status(app, msg);
+		app->need_paint = true;
+	}
+}
+
+static void app_toggle_text_mode(TSoieApp *app) {
+	shell *sh = app_cur_sh(app);
+	term_renderer_toggle_text_mode(&app->tr);
+	if (sh)
+		shell_relayout(sh);
+	char msg[128];
+	snprintf(msg, sizeof(msg), "Text mode: %s (cell %dx%d)",
+		term_text_mode_name(&app->tr), app->tr.cell_px_w, app->tr.cell_px_h);
+	app_status(app, msg);
+	app->dirty_rect_only = false;
+	app->need_paint = true;
+}
+
+static void app_cycle_ua_mode(TSoieApp *app) {
+	shell *sh = app_cur_sh(app);
+	if (oct_str_eq_ci(app->ua_mode, "auto"))
+		snprintf(app->ua_mode, sizeof(app->ua_mode), "desktop");
+	else if (oct_str_eq_ci(app->ua_mode, "desktop"))
+		snprintf(app->ua_mode, sizeof(app->ua_mode), "mobile");
+	else if (oct_str_eq_ci(app->ua_mode, "mobile"))
+		snprintf(app->ua_mode, sizeof(app->ua_mode), "soie");
+	else
+		snprintf(app->ua_mode, sizeof(app->ua_mode), "auto");
+	setenv("SOIE_UA_MODE", app->ua_mode, 1);
+	unsetenv("SOIE_USER_AGENT");
+	app_sync_ua_viewport(app);
+	char msg[96];
+	snprintf(msg, sizeof(msg), "User-Agent: %s (reloading...)", app->ua_mode);
+	app_status(app, msg);
+	if (sh) shell_reload(sh);
+	app->dirty_rect_only = false;
+	app->need_paint = true;
+}
+
+static void app_handle_overlay_mouse(TSoieApp *app, int col, int row, int btn, bool release) {
+	if (release || btn != 0) return;
+	int cols = (int)app->term_cols;
+	int rows = (int)app->term_rows;
+
+	if (app->overlay == OVERLAY_TABS) {
+		int w = cols - 6; if (w > 72) w = 72; if (w < 28) w = cols - 2;
+		int h = app->ntabs + 5; if (h > rows - 3) h = rows - 3; if (h < 6) h = 6;
+		int x = (cols - w) / 2, y = 1;
+		if (col < x || col >= x + w || row < y || row >= y + h) {
+			app->overlay = OVERLAY_NONE;
+			app->need_paint = true;
+			return;
+		}
+		int idx = row - (y + 2);
+		if (idx >= 0 && idx < app->ntabs && row < y + h - 2) {
+			if (col >= x + w - 5) app_tab_close(app, idx);
+			else app_tab_switch(app, idx);
+			return;
+		}
+		if (row == y + h - 2) {
+			app->overlay = OVERLAY_NONE;
+			int rel = col - (x + 1);
+			if (rel < 14)      { app_tab_new(app, SHELL_HOME, false, true); app->focus = FOCUS_URL; }
+			else if (rel < 32) { app_tab_new(app, SHELL_HOME, true, true);  app->focus = FOCUS_URL; }
+			else if (rel < 44) { app->overlay = OVERLAY_DOWNLOADS; app->overlay_sel = 0; }
+			else if (rel < 57) { if (app_cur_sh(app)) shell_go(app_cur_sh(app), "tgs:bookmarks"); }
+			else if (rel < 71) { if (app_cur_sh(app)) shell_go(app_cur_sh(app), "tgs:history"); }
+			else               { if (app_cur_sh(app)) shell_go(app_cur_sh(app), "about:settings"); }
+			app->need_paint = true;
+			return;
+		}
+	} else if (app->overlay == OVERLAY_DOWNLOADS) {
+		int w = cols - 6; if (w > 74) w = 74; if (w < 28) w = cols - 2;
+		int n = app->ndls > 0 ? app->ndls : 1;
+		int h = n + 4; if (h > rows - 3) h = rows - 3; if (h < 5) h = 5;
+		int x = (cols - w) / 2, y = 1;
+		if (col < x || col >= x + w || row < y || row >= y + h) {
+			app->overlay = OVERLAY_NONE;
+			app->need_paint = true;
+			return;
+		}
+		int idx = row - (y + 2);
+		if (idx >= 0 && idx < app->ndls && col >= x + w - 5) {
+			TSoieDownload *d = &app->dls[app->ndls - 1 - idx];
+			if (!d->done && !d->cancelled) {
+				shell_download_cancel(d->id);
+				d->cancelled = true;
+				app->need_present = true;
+			}
+		}
+	} else if (app->overlay == OVERLAY_CONTEXT) {
+		int w = 28, h = app->ctx_count + 2;
+		int x = app->ctx_col, y = app->ctx_row;
+		if (x + w > cols) x = cols - w;
+		if (y + h > rows - 1) y = rows - 1 - h;
+		if (x < 0) x = 0;
+		if (y < 1) y = 1;
+		if (col < x || col >= x + w || row < y || row >= y + h) {
+			app->overlay = OVERLAY_NONE;
+			app->need_paint = true;
+			return;
+		}
+		int idx = row - (y + 1);
+		if (idx >= 0 && idx < app->ctx_count)
+			app_exec_context_action(app, app->ctx_items[idx].action);
+	}
+}
+
+static void app_handle_mouse(TSoieApp *app, const OctEdKey *k) {
+	shell *sh = app_cur_sh(app);
+	TSoieTab *tab = app_cur_tab(app);
+	if (!sh) return;
+
+	int col = k->mouse_col - 1;
+	int row = k->mouse_row - 1;
+	int mods = key_to_soie_mods(k);
+	int base_btn = k->mouse_btn & 3;
+	size_t prows = app_page_rows(app);
+
+	app->mouse_col = col;
+	app->mouse_row = row;
+	app->mouse_visible = true;
+
+	/* Mouse wheel */
+	if (k->mouse_btn == 64 && !k->mouse_release) {
+		shell_scroll(sh, -(app->tr.cell_px_h * 3));
+		app->need_paint = true;
+		return;
+	}
+	if (k->mouse_btn == 65 && !k->mouse_release) {
+		shell_scroll(sh, +(app->tr.cell_px_h * 3));
+		app->need_paint = true;
+		return;
+	}
+
+	/* Motion events: drag-selection or real-time hover pointer */
+	if (k->mouse_motion) {
+		if (app->overlay != OVERLAY_NONE)
+			return;
+		if (row >= 1 && (size_t)row < 1 + prows) {
+			int px = col * app->tr.cell_px_w + app->tr.cell_px_w / 2;
+			int py = (row - 1) * app->tr.cell_px_h + app->tr.cell_px_h / 2;
+			if (app->mouse_dragging) {
+				if (shell_select_to(sh, px, py))
+					app->need_paint = true;
+			} else {
+				char prev_u[512];
+				snprintf(prev_u, sizeof(prev_u), "%s", app->hover_url);
+				int cur = shell_hover(sh, px, py, app->hover_url, sizeof(app->hover_url));
+				if (cur != app->hover_cursor || strcmp(prev_u, app->hover_url) != 0) {
+					app->hover_cursor = cur;
+				}
+				app->need_present = true;
+			}
+		} else {
+			if (app->hover_url[0]) {
+				app->hover_url[0] = '\0';
+				app->hover_cursor = SHELL_ARROW;
+				app->need_present = true;
+			}
+		}
+		return;
+	}
+
+	/* Click on top chrome bar */
+	if (row == 0 && !k->mouse_release && base_btn == 0) {
+		app->mouse_dragging = false;
+		if (col >= 0 && col <= 2) {
+			app->overlay = OVERLAY_NONE;
+			shell_history(sh, -1);
+			app->focus = FOCUS_PAGE;
+			app->need_paint = true;
+			return;
+		}
+		if (col >= 4 && col <= 6) {
+			app->overlay = OVERLAY_NONE;
+			shell_history(sh, 1);
+			app->focus = FOCUS_PAGE;
+			app->need_paint = true;
+			return;
+		}
+		if (col >= 8 && col <= 10) {
+			app->overlay = OVERLAY_NONE;
+			shell_reload(sh);
+			app->focus = FOCUS_PAGE;
+			app->need_paint = true;
+			return;
+		}
+		if (col >= app->tab_pill_x && col < app->tab_pill_x + app->tab_pill_w) {
+			app->overlay = (app->overlay == OVERLAY_TABS) ? OVERLAY_NONE : OVERLAY_TABS;
+			app->overlay_sel = app->active_tab;
+			app->need_paint = true;
+			return;
+		}
+		if (col >= app->tab_pill_x + app->tab_pill_w + 1) {
+			app->overlay = OVERLAY_NONE;
+			app->focus = FOCUS_URL;
+			app->need_present = true;
+			return;
+		}
+	}
+
+	if (app->overlay != OVERLAY_NONE) {
+		app_handle_overlay_mouse(app, col, row, base_btn, k->mouse_release);
+		return;
+	}
+
+	/* Page area mouse clicks */
+	if (row >= 1 && (size_t)row < 1 + prows) {
+		int px = col * app->tr.cell_px_w + app->tr.cell_px_w / 2;
+		int py = (row - 1) * app->tr.cell_px_h + app->tr.cell_px_h / 2;
+
+		if (k->mouse_release) {
+			app->mouse_dragging = false;
+			shell_release(sh, px, py, mods);
+			app->need_paint = true;
+			return;
+		}
+
+		if (base_btn == 1) {
+			/* Middle-click: open link in new tab */
+			char link[2048] = {0}, img[2048] = {0};
+			shell_hit(sh, px, py, link, img, sizeof(link));
+			if (link[0] && shell_may_open(sh, link)) {
+				app_tab_new(app, link, tab && tab->is_private, false);
+				app_status(app, "Opened link in background tab");
+			}
+			return;
+		}
+
+		if (base_btn == 2) {
+			/* Right-click: context menu */
+			app->mouse_dragging = false;
+			app_open_context_menu(app, col, row, px, py);
+			return;
+		}
+
+		if (base_btn == 0) {
+			app->focus = FOCUS_PAGE;
+			long long tnow = now_ms();
+			if (tnow - app->last_click_ms < 420 &&
+			    abs(col - app->last_click_col) <= 1 &&
+			    abs(row - app->last_click_row) <= 1) {
+				app->click_streak = (app->click_streak % 3) + 1;
+			} else {
+				app->click_streak = 1;
+			}
+			app->last_click_ms = tnow;
+			app->last_click_col = col;
+			app->last_click_row = row;
+
+			shell_hover(sh, px, py, app->hover_url, sizeof(app->hover_url));
+			shell_click(sh, px, py, mods);
+			int unit = (app->click_streak == 2) ? SOIE_SELECT_WORD
+			         : (app->click_streak >= 3) ? SOIE_SELECT_BLOCK
+			         : SOIE_SELECT_CHAR;
+			shell_select_start(sh, px, py, unit);
+			app->mouse_dragging = true;
+			app->need_paint = true;
+		}
+	}
+}
+
+static bool app_handle_overlay_key(TSoieApp *app, const OctEdKey *k) {
+	if (app->overlay == OVERLAY_NONE)
+		return false;
+
+	if (k->kind == OCT_KEY_ESC) {
+		app->overlay = OVERLAY_NONE;
+		app->need_paint = true;
+		return true;
+	}
+
+	if (app->overlay == OVERLAY_TABS) {
+		if ((k->kind == OCT_KEY_CTRL_CHAR && k->ch == 'e') || k->kind == OCT_KEY_F4) {
+			app->overlay = OVERLAY_NONE;
+			app->need_paint = true;
+			return true;
+		}
+		if (k->kind == OCT_KEY_UP && app->overlay_sel > 0) {
+			app->overlay_sel--; app->need_present = true; return true;
+		}
+		if (k->kind == OCT_KEY_DOWN && app->overlay_sel + 1 < app->ntabs) {
+			app->overlay_sel++; app->need_present = true; return true;
+		}
+		if (k->kind == OCT_KEY_ENTER) {
+			app_tab_switch(app, app->overlay_sel);
+			return true;
+		}
+		if (k->kind == OCT_KEY_DELETE ||
+		    (k->kind == OCT_KEY_UTF8 && k->utf8_len == 1 && (k->utf8[0] == 'x' || k->utf8[0] == 'd'))) {
+			app_tab_close(app, app->overlay_sel);
+			return true;
+		}
+		if (k->kind == OCT_KEY_UTF8 && k->utf8_len == 1) {
+			char c = k->utf8[0];
+			if (c >= '1' && c <= '9') {
+				int idx = c - '1';
+				if (idx < app->ntabs) app_tab_switch(app, idx);
+				return true;
+			}
+			if (c == '+' || c == 'n') {
+				app->overlay = OVERLAY_NONE;
+				app_tab_new(app, SHELL_HOME, false, true);
+				app->focus = FOCUS_URL;
+				return true;
+			}
+		}
+		return false; /* let Ctrl+T / Ctrl+D / Ctrl+Q pass through */
+	}
+
+	if (app->overlay == OVERLAY_DOWNLOADS) {
+		if (k->kind == OCT_KEY_CTRL_CHAR && k->ch == 'd') {
+			app->overlay = OVERLAY_NONE;
+			app->need_paint = true;
+			return true;
+		}
+		if (k->kind == OCT_KEY_UP && app->overlay_sel > 0) {
+			app->overlay_sel--; app->need_present = true; return true;
+		}
+		if (k->kind == OCT_KEY_DOWN && app->overlay_sel + 1 < app->ndls) {
+			app->overlay_sel++; app->need_present = true; return true;
+		}
+		if ((k->kind == OCT_KEY_DELETE ||
+		    (k->kind == OCT_KEY_UTF8 && k->utf8_len == 1 && k->utf8[0] == 'x')) &&
+		    app->ndls > 0 && app->overlay_sel < app->ndls) {
+			TSoieDownload *d = &app->dls[app->ndls - 1 - app->overlay_sel];
+			if (!d->done && !d->cancelled) {
+				shell_download_cancel(d->id);
+				d->cancelled = true;
+				app->need_present = true;
+			}
+			return true;
+		}
+		return true;
+	}
+
+	if (app->overlay == OVERLAY_CONTEXT) {
+		if (k->kind == OCT_KEY_UP && app->overlay_sel > 0) {
+			app->overlay_sel--; app->need_present = true; return true;
+		}
+		if (k->kind == OCT_KEY_DOWN && app->overlay_sel + 1 < app->ctx_count) {
+			app->overlay_sel++; app->need_present = true; return true;
+		}
+		if (k->kind == OCT_KEY_ENTER && app->overlay_sel >= 0 && app->overlay_sel < app->ctx_count) {
+			app_exec_context_action(app, app->ctx_items[app->overlay_sel].action);
+			return true;
+		}
+		app->overlay = OVERLAY_NONE;
+		app->need_paint = true;
+		return true;
+	}
+	return false;
+}
+
+static void app_apply_pasted_text(TSoieApp *app, const char *txt, size_t len) {
+	if (!txt || len == 0) return;
+	app_clip_set(app, txt, len);
+	shell *sh = app_cur_sh(app);
+
+	if (app->focus == FOCUS_URL) {
+		oct_ed_doc_insert(&app->url_bar.doc, txt, len, true);
+		app->need_present = true;
+	} else if (app->focus == FOCUS_FIND) {
+		oct_ed_doc_insert(&app->find_bar.doc, txt, len, true);
+		app->need_present = true;
+	} else if (sh && shell_field(sh)) {
+		char *z = (char *)malloc(len + 1);
+		if (z) {
+			memcpy(z, txt, len);
+			z[len] = '\0';
+			shell_paste(sh, z);
+			free(z);
+			app->need_paint = true;
+		}
+	}
+}
+
+static void app_handle_key(TSoieApp *app, const OctEdKey *k) {
+	if (k->kind == OCT_KEY_NONE)
+		return;
+
+	/* Handle Bracketed Paste (\x1b[200~ ... \x1b[201~) across OS/Termux clipboard */
+	if (k->kind == OCT_KEY_PASTE_START) {
+		app->in_paste = true;
+		oct_buf_reset(&app->paste_buf);
+		return;
+	}
+	if (k->kind == OCT_KEY_PASTE_END) {
+		app->in_paste = false;
+		if (app->paste_buf.len > 0) {
+			app_apply_pasted_text(app, (const char *)app->paste_buf.data, app->paste_buf.len);
+			oct_buf_reset(&app->paste_buf);
+		}
+		return;
+	}
+	if (app->in_paste) {
+		if (k->kind == OCT_KEY_UTF8 && k->utf8_len > 0)
+			oct_buf_append(&app->paste_buf, k->utf8, (size_t)k->utf8_len);
+		else if (k->kind == OCT_KEY_ENTER)
+			oct_buf_push_u8(&app->paste_buf, '\n');
+		else if (k->kind == OCT_KEY_TAB)
+			oct_buf_push_u8(&app->paste_buf, '\t');
+		return;
+	}
+
+	if (k->kind == OCT_KEY_MOUSE) {
+		app_handle_mouse(app, k);
+		return;
+	}
+
+	/* Hide hover pointer highlight on keyboard activity */
+	app->mouse_visible = false;
+
+	if (app_handle_overlay_key(app, k))
+		return;
+
+	shell *sh = app_cur_sh(app);
+	TSoieTab *tab = app_cur_tab(app);
+
+	/* --- Safe Special Engine / Render Toggles (Alt+Shift+<Key> + F-key fallbacks) --- */
+	if ((k->kind == OCT_KEY_ALT_CHAR && k->shift && (k->ch == 'T' || k->ch == 't')) ||
+	    k->kind == OCT_KEY_F9) {
+		app_toggle_text_mode(app);
+		return;
+	}
+	if ((k->kind == OCT_KEY_ALT_CHAR && k->shift && (k->ch == 'R' || k->ch == 'r')) ||
+	    k->kind == OCT_KEY_F8) {
+		app_cycle_img_preset(app);
+		return;
+	}
+	if (k->kind == OCT_KEY_ALT_CHAR && k->shift && (k->ch == 'U' || k->ch == 'u')) {
+		app_cycle_ua_mode(app);
+		return;
+	}
+	if (k->kind == OCT_KEY_ALT_CHAR && k->shift && (k->ch == 'D' || k->ch == 'd')) {
+		app->dark_mode = !app->dark_mode;
+		for (int i = 0; i < app->ntabs; i++)
+			if (app->tabs[i].sh) shell_dark(app->tabs[i].sh, app->dark_mode ? 1 : 0);
+		app_status(app, app->dark_mode ? "Theme: Dark" : "Theme: Light");
+		app->need_paint = true;
+		return;
+	}
+	if (k->kind == OCT_KEY_ALT_CHAR && k->shift && (k->ch == 'P' || k->ch == 'p')) {
+		app->pinch_zoom_mode = !app->pinch_zoom_mode;
+		app->base_cols = app->term_cols;
+		if (sh) shell_zoom(sh, app_effective_zoom(app));
+		app_status(app, app->pinch_zoom_mode ? "Pinch mode: Lock-Width HiDPI" : "Pinch mode: Pinch-Zoom");
+		app->need_paint = true;
+		return;
+	}
+	if ((k->kind == OCT_KEY_ALT_CHAR && k->shift && (k->ch == 'S' || k->ch == 's')) ||
+	    k->kind == OCT_KEY_F10) {
+		app->tr.shape_dumb_term = !app->tr.shape_dumb_term;
+		app_status(app, app->tr.shape_dumb_term ? "Dumb-TTY Shaping: ON" : "Dumb-TTY Shaping: OFF (Native BiDi)");
+		app->need_paint = true;
+		return;
+	}
+	if (k->kind == OCT_KEY_ALT_CHAR && k->shift && (k->ch == 'N' || k->ch == 'n')) {
+		app_tab_new(app, SHELL_HOME, true, true);
+		app->focus = FOCUS_URL;
+		app_status(app, "Opened Private Tab");
+		return;
+	}
+
+	/* --- Universal Standard Browser Shortcuts (Ctrl / Function Keys) --- */
+	if (k->kind == OCT_KEY_CTRL_CHAR && k->ch == 'q') {
+		app->running = false;
+		return;
+	}
+	if ((k->kind == OCT_KEY_CTRL_CHAR && k->ch == 'l') || k->kind == OCT_KEY_F6) {
+		app->focus = FOCUS_URL;
+		const char *cur_url = sh ? shell_url(sh) : "";
+		if (cur_url && cur_url[0]) {
+			oct_ed_doc_set_text(&app->url_bar.doc, cur_url, strlen(cur_url));
+			app->url_bar.doc.sel_anchor.para = 0;
+			app->url_bar.doc.sel_anchor.off = 0;
+			app->url_bar.doc.has_sel = true;
+		}
+		app->need_present = true;
+		return;
+	}
+	if (k->kind == OCT_KEY_CTRL_CHAR && k->ch == 't') {
+		app_tab_new(app, SHELL_HOME, false, true);
+		app->focus = FOCUS_URL;
+		oct_ed_doc_set_text(&app->url_bar.doc, "", 0);
+		return;
+	}
+	if (k->kind == OCT_KEY_CTRL_CHAR && k->ch == 'w') {
+		app_tab_close(app, app->active_tab);
+		return;
+	}
+	if ((k->kind == OCT_KEY_CTRL_CHAR && k->ch == 'e') || k->kind == OCT_KEY_F4) {
+		app->overlay = OVERLAY_TABS;
+		app->overlay_sel = app->active_tab;
+		app->need_present = true;
+		return;
+	}
+	if ((k->kind == OCT_KEY_TAB && k->ctrl && !k->shift) ||
+	    (k->kind == OCT_KEY_PGDN && k->ctrl)) {
+		if (app->ntabs > 1)
+			app_tab_switch(app, (app->active_tab + 1) % app->ntabs);
+		return;
+	}
+	if ((k->kind == OCT_KEY_TAB && k->ctrl && k->shift) ||
+	    (k->kind == OCT_KEY_PGUP && k->ctrl)) {
+		if (app->ntabs > 1)
+			app_tab_switch(app, (app->active_tab - 1 + app->ntabs) % app->ntabs);
+		return;
+	}
+	if (k->kind == OCT_KEY_ALT_CHAR && !k->shift && k->ch >= '1' && k->ch <= '9') {
+		int idx = k->ch - '1';
+		if (idx < app->ntabs) app_tab_switch(app, idx);
+		return;
+	}
+	if (k->kind == OCT_KEY_CTRL_CHAR && k->ch == 'd') {
+		app->overlay = OVERLAY_DOWNLOADS;
+		app->overlay_sel = 0;
+		app->need_present = true;
+		return;
+	}
+	if (k->kind == OCT_KEY_CTRL_CHAR && k->ch == 'f') {
+		app->focus = FOCUS_FIND;
+		app->need_present = true;
+		return;
+	}
+	if ((k->kind == OCT_KEY_CTRL_CHAR && k->ch == 'r') || k->kind == OCT_KEY_F5) {
+		if (sh) shell_reload(sh);
+		app_status(app, "Reloading...");
+		app->need_paint = true;
+		return;
+	}
+	if (k->kind == OCT_KEY_F12) {
+		if (sh) shell_go(sh, "about:settings");
+		app->focus = FOCUS_PAGE;
+		app->need_paint = true;
+		return;
+	}
+	if (k->kind == OCT_KEY_CTRL_CHAR && k->ch == 'h') {
+		if (sh) shell_go(sh, "tgs:history");
+		app->focus = FOCUS_PAGE;
+		app->need_paint = true;
+		return;
+	}
+	if (k->kind == OCT_KEY_CTRL_CHAR && k->ch == 'k') {
+		if (sh) shell_go(sh, "tgs:bookmarks");
+		app->focus = FOCUS_PAGE;
+		app->need_paint = true;
+		return;
+	}
+	if (k->kind == OCT_KEY_CTRL_CHAR && k->ch == 's') {
+		if (tab && tab->url[0]) {
+			bool added = bookmark_toggle(tab->url, tab->title);
+			app_status(app, added ? "Bookmarked page (Ctrl+K to view)" : "Removed bookmark");
+		}
+		return;
+	}
+	if ((k->kind == OCT_KEY_LEFT && k->alt) ||
+	    (app->focus == FOCUS_PAGE && !(sh && shell_field(sh)) && k->kind == OCT_KEY_CTRL_CHAR && k->ch == 'b')) {
+		if (sh) shell_history(sh, -1);
+		app->need_paint = true;
+		return;
+	}
+	if ((k->kind == OCT_KEY_RIGHT && k->alt) ||
+	    (app->focus == FOCUS_PAGE && !(sh && shell_field(sh)) && k->kind == OCT_KEY_CTRL_CHAR && k->ch == 'n')) {
+		if (sh) shell_history(sh, 1);
+		app->need_paint = true;
+		return;
+	}
+
+	/* --- URL Bar Focus --- */
+	if (app->focus == FOCUS_URL) {
+		if (k->kind == OCT_KEY_ESC) {
+			app->focus = FOCUS_PAGE;
+			app->need_present = true;
+			return;
+		}
+		if (k->kind == OCT_KEY_CTRL_CHAR && k->ch == 'v' && app->clipboard && app->clip_len > 0) {
+			oct_ed_doc_insert(&app->url_bar.doc, app->clipboard, app->clip_len, true);
+			app->need_present = true;
+			return;
+		}
+		oct_ed_widget_handle_key(&app->url_bar, k);
+		if (k->kind == OCT_KEY_CTRL_CHAR && (k->ch == 'c' || k->ch == 'x') &&
+		    app->url_bar.doc.clipboard && app->url_bar.doc.clip_len > 0) {
+			app_clip_set(app, app->url_bar.doc.clipboard, app->url_bar.doc.clip_len);
+		}
+		if (app->url_bar.submitted) {
+			app->url_bar.submitted = false;
+			size_t ulen = 0;
+			char *typed = oct_ed_doc_get_text(&app->url_bar.doc, &ulen);
+			if (typed && typed[0] && sh) {
+				char resolved[4096];
+				resolve_local_or_url(typed, resolved, sizeof(resolved));
+				shell_go(sh, resolved);
+				app->focus = FOCUS_PAGE;
+				app->need_paint = true;
+			}
+			free(typed);
+		}
+		app->need_present = true;
+		return;
+	}
+
+	/* --- Find Bar Focus --- */
+	if (app->focus == FOCUS_FIND) {
+		if (k->kind == OCT_KEY_ESC) {
+			app->focus = FOCUS_PAGE;
+			if (sh && tab) {
+				shell_find(sh, NULL, 0, &tab->find_cur);
+				tab->find_total = 0;
+				tab->find_cur = 0;
+			}
+			app->need_paint = true;
+			return;
+		}
+		int dir = 1;
+		if (k->kind == OCT_KEY_F3 || (k->kind == OCT_KEY_ENTER && k->shift)) {
+			dir = -1;
+		} else {
+			if (k->kind == OCT_KEY_CTRL_CHAR && k->ch == 'v' && app->clipboard && app->clip_len > 0) {
+				oct_ed_doc_insert(&app->find_bar.doc, app->clipboard, app->clip_len, true);
+			} else {
+				oct_ed_widget_handle_key(&app->find_bar, k);
+			}
+		}
+		size_t qlen = 0;
+		char *q = oct_ed_doc_get_text(&app->find_bar.doc, &qlen);
+		if (q && sh && tab) {
+			app->find_bar.submitted = false;
+			tab->find_total = shell_find(sh, q, dir, &tab->find_cur);
+			app->need_paint = true;
+		}
+		free(q);
+		app->need_present = true;
+		return;
+	}
+
+	if (!sh) return;
+
+	/* --- Standard Clipboard & Selection Shortcuts on Page / Form Fields --- */
+	if (k->kind == OCT_KEY_CTRL_CHAR && k->ch == 'c') {
+		char *sel = shell_selection(sh);
+		if (sel && sel[0]) {
+			size_t n = strlen(sel);
+			app_clip_set(app, sel, n);
+			char msg[64];
+			snprintf(msg, sizeof(msg), "Copied %zu chars (OSC 52 + clipboard)", n);
+			app_status(app, msg);
+		} else {
+			app_status(app, "Nothing selected (drag mouse or Ctrl+A to select)");
+		}
+		free(sel);
+		return;
+	}
+	if (k->kind == OCT_KEY_CTRL_CHAR && k->ch == 'x') {
+		char *sel = shell_cut(sh);
+		if (sel && sel[0]) {
+			size_t n = strlen(sel);
+			app_clip_set(app, sel, n);
+			char msg[64];
+			snprintf(msg, sizeof(msg), "Cut %zu chars", n);
+			app_status(app, msg);
+			app->need_paint = true;
+		}
+		free(sel);
+		return;
+	}
+	if (k->kind == OCT_KEY_CTRL_CHAR && k->ch == 'v') {
+		if (app->clipboard && app->clip_len > 0) {
+			if (shell_paste(sh, app->clipboard)) {
+				app->need_paint = true;
+			} else {
+				app_status(app, "Focus an input field to paste");
+			}
+		} else {
+			app_status(app, "Clipboard is empty");
+		}
+		return;
+	}
+	if (k->kind == OCT_KEY_CTRL_CHAR && k->ch == 'a') {
+		shell_select_all(sh);
+		app_status(app, "Selected all (Ctrl+C to copy, Esc to clear)");
+		app->need_paint = true;
+		return;
+	}
+
+	/* --- Tab / Shift+Tab Page Focus Navigation --- */
+	if (k->kind == OCT_KEY_TAB && !k->ctrl && !k->alt) {
+		if (shell_tab_focus(sh, k->shift ? -1 : 1)) {
+			app->need_paint = true;
+			return;
+		}
+	}
+
+	int mods = key_to_soie_mods(k);
+	bool has_field = (shell_field(sh) != NULL);
+
+	if (has_field) {
+		if (k->kind == OCT_KEY_ESC) {
+			shell_blur(sh);
+			app->need_paint = true;
+			return;
+		}
+		if (k->kind == OCT_KEY_CTRL_SPACE || k->kind == OCT_KEY_F2) {
+			app->url_bar.layout = (OctEdLayout)((app->url_bar.layout + 1) % OCT_ED_LAYOUT_COUNT);
+			char msg[64];
+			snprintf(msg, sizeof(msg), "Page IME: %s", oct_ed_layout_name(app->url_bar.layout));
+			app_status(app, msg);
+			return;
+		}
+		if (k->kind == OCT_KEY_UTF8) {
+			char mapped[16];
+			int mlen = 0;
+			if (k->utf8_len == 1 && (unsigned char)k->utf8[0] < 0x80u) {
+				mlen = oct_ed_map_ascii_to_layout(app->url_bar.layout, (unsigned char)k->utf8[0], mapped);
+			} else {
+				memcpy(mapped, k->utf8, (size_t)k->utf8_len);
+				mlen = k->utf8_len;
+				mapped[mlen] = '\0';
+			}
+			shell_key(sh, mapped, mapped, mods);
+			app->need_paint = true;
+			return;
+		}
+		if (k->kind == OCT_KEY_BACKSPACE) { shell_key(sh, "Backspace", "", mods); app->need_paint = true; return; }
+		if (k->kind == OCT_KEY_DELETE)    { shell_key(sh, "Delete", "", mods); app->need_paint = true; return; }
+		if (k->kind == OCT_KEY_ENTER)     { shell_key(sh, "Enter", "\n", mods); app->need_paint = true; return; }
+		if (k->kind == OCT_KEY_LEFT)      { shell_key(sh, "ArrowLeft", "", mods); app->need_paint = true; return; }
+		if (k->kind == OCT_KEY_RIGHT)     { shell_key(sh, "ArrowRight", "", mods); app->need_paint = true; return; }
+		if (k->kind == OCT_KEY_UP)        { shell_key(sh, "ArrowUp", "", mods); app->need_paint = true; return; }
+		if (k->kind == OCT_KEY_DOWN)      { shell_key(sh, "ArrowDown", "", mods); app->need_paint = true; return; }
+		if (k->kind == OCT_KEY_HOME)      { shell_key(sh, "Home", "", mods); app->need_paint = true; return; }
+		if (k->kind == OCT_KEY_END)       { shell_key(sh, "End", "", mods); app->need_paint = true; return; }
+	}
+
+	if (k->kind == OCT_KEY_ESC) {
+		if (shell_select_clear(sh)) {
+			app_status(app, "");
+			app->need_paint = true;
+		} else {
+			shell_blur(sh);
+			app->need_paint = true;
+		}
+		return;
+	}
+
+	int step = app->tr.cell_px_h * 4;
+	int page_step = (int)app_page_rows(app) * app->tr.cell_px_h * 4 / 5;
+	switch (k->kind) {
+		case OCT_KEY_UP:   shell_scroll(sh, -step); app->need_paint = true; break;
+		case OCT_KEY_DOWN: shell_scroll(sh, +step); app->need_paint = true; break;
+		case OCT_KEY_PGUP: shell_scroll(sh, -page_step); app->need_paint = true; break;
+		case OCT_KEY_PGDN: shell_scroll(sh, +page_step); app->need_paint = true; break;
+		case OCT_KEY_HOME: shell_scroll_to(sh, 0); app->need_paint = true; break;
+		case OCT_KEY_END: {
+			int sc = 0, ph = 0, vh = 0;
+			shell_view(sh, &sc, &ph, &vh);
+			shell_scroll_to(sh, ph);
+			app->need_paint = true;
+			break;
+		}
+		case OCT_KEY_ENTER:
+			shell_key(sh, "Enter", "", mods);
+			app->need_paint = true;
+			break;
+		case OCT_KEY_BACKSPACE:
+			shell_history(sh, -1);
+			app->need_paint = true;
+			break;
+		case OCT_KEY_UTF8:
+			if (k->utf8_len == 1) {
+				char ch = k->utf8[0];
+				if (ch == '/') { app->focus = FOCUS_FIND; app->need_present = true; }
+				else if (ch == ' ') {
+					if (!(shell_has_focus(sh) && shell_key(sh, " ", " ", mods) == 1))
+						shell_scroll(sh, +page_step);
+					app->need_paint = true;
+				}
+				else if (ch == 'j') { shell_scroll(sh, +step); app->need_paint = true; }
+				else if (ch == 'k') { shell_scroll(sh, -step); app->need_paint = true; }
+				else if (ch == 'g') { shell_scroll_to(sh, 0); app->need_paint = true; }
+				else if (ch == 'G') {
+					int sc = 0, ph = 0, vh = 0;
+					shell_view(sh, &sc, &ph, &vh);
+					shell_scroll_to(sh, ph);
+					app->need_paint = true;
+				} else if (ch == '+' || ch == '=') {
+					app->user_zoom *= 1.15f;
+					if (app->user_zoom > 4.0f) app->user_zoom = 4.0f;
+					term_renderer_sync_soie_metrics(&app->tr);
+					app_sync_ua_viewport(app);
+					float ez = app_effective_zoom(app);
+					shell_zoom(sh, ez);
+					shell_relayout(sh);
+					char msg[64];
+					snprintf(msg, sizeof(msg), "Zoom: %.0f%%", (double)(ez * 100.0f));
+					app_status(app, msg);
+					app->dirty_rect_only = false;
+					app->need_paint = true;
+				} else if (ch == '-') {
+					app->user_zoom /= 1.15f;
+					if (app->user_zoom < 0.25f) app->user_zoom = 0.25f;
+					term_renderer_sync_soie_metrics(&app->tr);
+					app_sync_ua_viewport(app);
+					float ez = app_effective_zoom(app);
+					shell_zoom(sh, ez);
+					shell_relayout(sh);
+					char msg[64];
+					snprintf(msg, sizeof(msg), "Zoom: %.0f%%", (double)(ez * 100.0f));
+					app_status(app, msg);
+					app->dirty_rect_only = false;
+					app->need_paint = true;
+				} else if (ch == '0') {
+					app->user_zoom = 1.0f;
+					app->base_cols = app->term_cols;
+					app->tr.font_scale = 1.0f;
+					term_renderer_sync_soie_metrics(&app->tr);
+					app_sync_ua_viewport(app);
+					shell_zoom(sh, 1.0f);
+					shell_relayout(sh);
+					app_status(app, "Zoom & Font reset: 100%");
+					app->dirty_rect_only = false;
+					app->need_paint = true;
+				} else if (ch == '[') {
+					if (app->tr.text_mode == TERM_TEXT_NATIVE) {
+						app->user_zoom /= 1.15f;
+						if (app->user_zoom < 0.25f) app->user_zoom = 0.25f;
+						term_renderer_sync_soie_metrics(&app->tr);
+						app_sync_ua_viewport(app);
+						float ez = app_effective_zoom(app);
+						shell_zoom(sh, ez);
+						shell_relayout(sh);
+						char msg[64];
+						snprintf(msg, sizeof(msg), "Zoom (Native): %.0f%%", (double)(ez * 100.0f));
+						app_status(app, msg);
+					} else {
+						app->tr.font_scale /= 1.15f;
+						if (app->tr.font_scale < 0.4f) app->tr.font_scale = 0.4f;
+						term_renderer_sync_soie_metrics(&app->tr);
+						shell_relayout(sh);
+						char msg[64];
+						snprintf(msg, sizeof(msg), "Font scale (reflow): %.2fx", (double)app->tr.font_scale);
+						app_status(app, msg);
+					}
+					app->dirty_rect_only = false;
+					app->need_paint = true;
+				} else if (ch == ']') {
+					if (app->tr.text_mode == TERM_TEXT_NATIVE) {
+						app->user_zoom *= 1.15f;
+						if (app->user_zoom > 4.0f) app->user_zoom = 4.0f;
+						term_renderer_sync_soie_metrics(&app->tr);
+						app_sync_ua_viewport(app);
+						float ez = app_effective_zoom(app);
+						shell_zoom(sh, ez);
+						shell_relayout(sh);
+						char msg[64];
+						snprintf(msg, sizeof(msg), "Zoom (Native): %.0f%%", (double)(ez * 100.0f));
+						app_status(app, msg);
+					} else {
+						app->tr.font_scale *= 1.15f;
+						if (app->tr.font_scale > 4.0f) app->tr.font_scale = 4.0f;
+						term_renderer_sync_soie_metrics(&app->tr);
+						shell_relayout(sh);
+						char msg[64];
+						snprintf(msg, sizeof(msg), "Font scale (reflow): %.2fx", (double)app->tr.font_scale);
+						app_status(app, msg);
+					}
+					app->dirty_rect_only = false;
+					app->need_paint = true;
+				} else if (ch == 'q') {
+					app->running = false;
+				}
+			}
+			break;
+		default:
+			break;
+	}
+}
+
+static void print_usage(const char *prog) {
+	printf(
+		"Usage: %s [options] [url|local_file.html|video.webm]\n"
+		"  --ua <mode|string>     User-Agent: auto (default: desktop, mobile if <300px,\n"
+		"                         YouTube uses Soie/0.2) | desktop | mobile | mobile-strict |\n"
+		"                         soie | custom UA string\n"
+		"  --text-mode <m>        native (default) | octant (merged browser TTF)\n"
+		"  --mode <spec>          Octant image spec (rgb2-fast-24c, rgb2-fast-256c, fs-err-16c,\n"
+		"                         clahe-stroke-1bit, luma-1bit, lab-km-24c, auto)\n"
+		"  --font <path.ttf>      Optional TTF override in OCT-TTF mode\n"
+		"  --font-size <px>       Force fixed Octant-TTF px (default: 0 = follow CSS em)\n"
+		"  --font-scale <mult>    Multiplier on Octant-TTF font size (default: 1.0)\n"
+		"  --cell <WxH>           CSS pixels per terminal cell (default: 4x8)\n"
+		"  --shape                Manual pure-C99 Arabic/FA shaping (dumb TTYs without BiDi)\n"
+		"  --dark / --light       Force dark or light prefers-color-scheme\n"
+		"  --no-scripts           Disable JavaScript\n"
+		"\n"
+		"Standard Browser Shortcuts (Universal Ctrl / Function keys):\n"
+		"  Ctrl+L / F6            : Focus Address Bar (Ctrl+Space / F2: EN/FA/AR/RU IME)\n"
+		"  Ctrl+T / Ctrl+W        : New Tab / Close Tab  (Alt+Shift+N: Private Tab)\n"
+		"  Ctrl+E / F4 / [1/N]    : Tab Switcher Popup   (Ctrl+Tab / Ctrl+PgDn: Next Tab)\n"
+		"  Ctrl+B / Ctrl+N        : Back / Forward       (or Alt+Left/Right, Backspace)\n"
+		"  Ctrl+R / F5            : Reload               | Ctrl+F / / : Find (F3: Prev)\n"
+		"  Ctrl+D                 : Downloads Manager    | F12        : Settings\n"
+		"  Ctrl+K / Ctrl+S        : Bookmarks / Save Bmk | Ctrl+H     : History\n"
+		"  Ctrl+C / X / V / A     : Copy (OSC 52) / Cut / Paste / Select All\n"
+		"  Tab / Shift+Tab        : Focus link/input/video (Space/Enter: Play/Click)\n"
+		"  + / - / 0              : Page Zoom (Reflow)   | [ / ]      : Font Scale (Reflow)\n"
+		"  Ctrl+Q / q             : Quit\n"
+		"\n"
+		"Safe Render & Engine Toggles (Alt+Shift+<Key> + F-key fallbacks):\n"
+		"  Alt+Shift+T / F9       : Toggle Text Mode (NATIVE / OCT-TTF)\n"
+		"  Alt+Shift+R / F8       : Cycle Image Render Spec\n"
+		"  Alt+Shift+U            : Cycle User-Agent (auto / desktop / mobile / soie)\n"
+		"  Alt+Shift+D            : Toggle Dark / Light Theme\n"
+		"  Alt+Shift+P            : Toggle Pinch Mode (Pinch-Zoom / Lock-Width)\n"
+		"  Alt+Shift+S / F10      : Toggle Dumb-TTY Arabic/FA Shaping\n"
+		"\n"
+		"Mouse: Hover=URL+Cursor | Drag=Select | 2x/3x-Click=Word/Line | Mid=New Tab | Right=Menu\n"
+		"Requires a Unicode 16.0 Octant font (font_octant/4x8-octant.ttf or Cascadia Code 2407.24+).\n"
+		"Full manual & env reference: see USERGUIDE.md and font_octant/README.md (or `make help`).\n",
+		prog);
+}
+
+int main(int argc, char **argv) {
+	const char *start_url = SHELL_HOME;
+	const char *font_path = NULL;
+	const char *img_mode = NULL;
+	const char *text_mode_s = NULL;
+	const char *ua_opt = NULL;
+	int cell_w = 4, cell_h = 8;
+	int explicit_font_size = 0;
+	float font_scale = 1.0f;
+	int scripts = 1;
+	int force_dark = -1;
+	bool shape_dumb = false;
+
+	for (int i = 1; i < argc; i++) {
+		if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+			print_usage(argv[0]);
+			return 0;
+		} else if (strcmp(argv[i], "--mode") == 0 && i + 1 < argc) {
+			img_mode = argv[++i];
+		} else if (strcmp(argv[i], "--text-mode") == 0 && i + 1 < argc) {
+			text_mode_s = argv[++i];
+		} else if (strcmp(argv[i], "--font") == 0 && i + 1 < argc) {
+			font_path = argv[++i];
+		} else if ((strcmp(argv[i], "--font-size") == 0 || strcmp(argv[i], "--size") == 0) && i + 1 < argc) {
+			explicit_font_size = atoi(argv[++i]);
+		} else if (strcmp(argv[i], "--font-scale") == 0 && i + 1 < argc) {
+			float sc = strtof(argv[++i], NULL);
+			if (sc > 0.1f && sc <= 8.0f) font_scale = sc;
+		} else if (strcmp(argv[i], "--cell") == 0 && i + 1 < argc) {
+			int w = 0, h = 0;
+			if (sscanf(argv[++i], "%dx%d", &w, &h) == 2 && w >= 2 && h >= 4) {
+				cell_w = w; cell_h = h;
+			}
+		} else if (strcmp(argv[i], "--shape") == 0) {
+			shape_dumb = true;
+		} else if (strcmp(argv[i], "--no-shape") == 0) {
+			shape_dumb = false;
+		} else if (strcmp(argv[i], "--dark") == 0) {
+			force_dark = 1;
+		} else if (strcmp(argv[i], "--light") == 0) {
+			force_dark = 0;
+		} else if (strcmp(argv[i], "--ua") == 0 && i + 1 < argc) {
+			ua_opt = argv[++i];
+		} else if (strcmp(argv[i], "--no-scripts") == 0) {
+			scripts = 0;
+		} else if (argv[i][0] != '-') {
+			start_url = argv[i];
+		}
+	}
+
+	TSoieApp app;
+	memset(&app, 0, sizeof(app));
+	g_app = &app;
+	oct_buf_init(&app.paste_buf);
+	term_renderer_init(&app.tr);
+	app.tr.cell_px_w = cell_w;
+	app.tr.cell_px_h = cell_h;
+	app.tr.font_size = explicit_font_size;
+	app.tr.font_scale = font_scale;
+	app.tr.shape_dumb_term = shape_dumb;
+	app.user_zoom = 1.0f;
+	app.pinch_zoom_mode = false;
+	app.scripts_enabled = scripts;
+	app.color_mode = oct_detect_color_mode();
+
+	if (ua_opt && ua_opt[0]) {
+		if (oct_str_eq_ci(ua_opt, "auto") || oct_str_eq_ci(ua_opt, "desktop") ||
+		    oct_str_eq_ci(ua_opt, "mobile") || oct_str_eq_ci(ua_opt, "mobile-strict") ||
+		    oct_str_eq_ci(ua_opt, "soie")) {
+			snprintf(app.ua_mode, sizeof(app.ua_mode), "%s", ua_opt);
+			setenv("SOIE_UA_MODE", app.ua_mode, 1);
+			unsetenv("SOIE_USER_AGENT");
+		} else {
+			snprintf(app.ua_mode, sizeof(app.ua_mode), "custom");
+			setenv("SOIE_USER_AGENT", ua_opt, 1);
+		}
+	} else {
+		const char *env_ua = getenv("SOIE_UA_MODE");
+		snprintf(app.ua_mode, sizeof(app.ua_mode), "%s", (env_ua && env_ua[0]) ? env_ua : "auto");
+		if (!env_ua || !env_ua[0])
+			setenv("SOIE_UA_MODE", "auto", 1);
+	}
+
+	if (img_mode) {
+		if (oct_str_eq_ci(img_mode, "auto")) {
+			app.tr.img_spec = oct_img_resolve_auto_spec();
+		} else {
+			const OctImgSpec *sp = oct_img_find_spec(img_mode);
+			if (sp) app.tr.img_spec = *sp;
+		}
+		app.color_mode = app.tr.img_spec.color_mode;
+	}
+
+	if (font_path) {
+		if (term_renderer_load_font(&app.tr, font_path) != 0) {
+			fprintf(stderr, "Warning: could not load override TTF '%s'; using Soie's auto-resolved fonts.\n", font_path);
+		}
+	}
+	if (text_mode_s) {
+		app.tr.text_mode = oct_str_eq_ci(text_mode_s, "native")
+			? TERM_TEXT_NATIVE : TERM_TEXT_OCTANT;
+	}
+
+	if (oct_ed_widget_init(&app.url_bar, true) != 0 ||
+	    oct_ed_widget_init(&app.find_bar, true) != 0) {
+		fprintf(stderr, "Out of memory\n");
+		return 1;
+	}
+
+	app.sh_fd = shell_init();
+	if (app.sh_fd < 0) {
+		fprintf(stderr, "Failed to initialize soie shell\n");
+		return 1;
+	}
+	shell_scheme("tgs", tgs_scheme_handler, &app);
+	shell_downloads(dl_on_progress, dl_on_done, &app);
+	app.dark_mode = (force_dark >= 0) ? (force_dark != 0) : (shell_settings_dark() != 0);
+
+	if (oct_ed_term_enter_raw() != 0) {
+		fprintf(stderr, "tgs requires an interactive POSIX TTY (use tools/tgs-render for pipes).\n");
+		term_renderer_free(&app.tr);
+		oct_ed_widget_free(&app.url_bar);
+		oct_ed_widget_free(&app.find_bar);
+		return 1;
+	}
+
+	if (app_resize(&app, false) != 0 || app_tab_new(&app, start_url, false, true) < 0) {
+		oct_ed_term_restore();
+		term_renderer_free(&app.tr);
+		return 1;
+	}
+
+	app.running = true;
+
+	struct timespec last_sz_chk = {0, 0}, last_paint_ts = {0, 0}, last_tick_ts = {0, 0}, last_bg_ts = {0, 0};
+	bool input_dirty = true;
+	int zero_wait_streak = 0;
+	clock_gettime(CLOCK_MONOTONIC, &last_sz_chk);
+	last_paint_ts = last_sz_chk;
+	last_tick_ts = last_sz_chk;
+	last_bg_ts = last_sz_chk;
+
+	while (app.running) {
+		struct timespec now_ts = {0, 0};
+		clock_gettime(CLOCK_MONOTONIC, &now_ts);
+
+		/* 1. ALWAYS drain pending STDIN input FIRST so UI never lags behind JS! */
+		{
+			struct pollfd ipfd = { STDIN_FILENO, POLLIN, 0 };
+			if (poll(&ipfd, 1, 0) > 0 && (ipfd.revents & POLLIN)) {
+				input_dirty = true;
+				int wheel_dy = 0;
+				int wheel_step = app.tr.cell_px_h * 3;
+				int max_burst = (int)app_page_rows(&app) * app.tr.cell_px_h * 2 / 3;
+				if (max_burst < wheel_step * 2) max_burst = wheel_step * 2;
+				int drained = 0;
+
+				while (app.running && drained < 64) {
+					if (drained > 0 && poll(&ipfd, 1, 0) <= 0)
+						break;
+					OctEdKey k = oct_ed_read_key(0);
+					if (k.kind == OCT_KEY_NONE)
+						break;
+					drained++;
+
+					if (k.kind == OCT_KEY_MOUSE && !k.mouse_motion &&
+					    (k.mouse_btn == 64 || k.mouse_btn == 65)) {
+						if (!k.mouse_release) {
+							wheel_dy += (k.mouse_btn == 64) ? -wheel_step : +wheel_step;
+						}
+						continue;
+					}
+					if (wheel_dy != 0) {
+						if (wheel_dy > max_burst) wheel_dy = max_burst;
+						if (wheel_dy < -max_burst) wheel_dy = -max_burst;
+						if (app_cur_sh(&app)) shell_scroll(app_cur_sh(&app), wheel_dy);
+						app.need_paint = true;
+						app.dirty_rect_only = false;
+						wheel_dy = 0;
+					}
+					app_handle_key(&app, &k);
+				}
+				if (wheel_dy != 0) {
+					if (wheel_dy > max_burst) wheel_dy = max_burst;
+					if (wheel_dy < -max_burst) wheel_dy = -max_burst;
+					if (app_cur_sh(&app)) shell_scroll(app_cur_sh(&app), wheel_dy);
+					app.need_paint = true;
+					app.dirty_rect_only = false;
+				}
+				if (!app.running)
+					break;
+			}
+		}
+
+		long sz_ms = (now_ts.tv_sec - last_sz_chk.tv_sec) * 1000L +
+		             (now_ts.tv_nsec - last_sz_chk.tv_nsec) / 1000000L;
+		if (oct_ed_term_consume_winch() || sz_ms >= 250) {
+			size_t cur_c = app.term_cols, cur_r = app.term_rows;
+			oct_ed_term_get_size(&cur_c, &cur_r);
+			last_sz_chk = now_ts;
+			if (cur_c != app.term_cols || cur_r != app.term_rows) {
+				app_resize(&app, true);
+				app.dirty_rect_only = false;
+				input_dirty = true;
+			}
+		}
+
+		/* 2. Immediate paint for user interaction before heavy JS tick */
+		if (input_dirty && (app.need_paint || app.need_present)) {
+			app.dirty_rect_only = false;
+			app_render(&app);
+			clock_gettime(CLOCK_MONOTONIC, &last_paint_ts);
+			input_dirty = false;
+		}
+
+		/* 3. Tick active tab (+ gentle 500ms tick for background tabs) */
+		shell *sh = app_cur_sh(&app);
+		int repaint = 0;
+		int wait_ms = 16;
+		long since_tick_ms = (now_ts.tv_sec - last_tick_ts.tv_sec) * 1000L +
+		                     (now_ts.tv_nsec - last_tick_ts.tv_nsec) / 1000000L;
+		struct pollfd npfd = { app.sh_fd, POLLIN, 0 };
+		bool net_ready = (poll(&npfd, 1, 0) > 0 && (npfd.revents & POLLIN));
+
+		if (sh && (net_ready || since_tick_ms >= 8 || zero_wait_streak < 2)) {
+			wait_ms = shell_tick(sh, &repaint);
+			clock_gettime(CLOCK_MONOTONIC, &last_tick_ts);
+			if (wait_ms == 0) zero_wait_streak++;
+			else zero_wait_streak = 0;
+		} else {
+			wait_ms = (int)(8 - since_tick_ms);
+		}
+
+		long since_bg_ms = (now_ts.tv_sec - last_bg_ts.tv_sec) * 1000L +
+		                   (now_ts.tv_nsec - last_bg_ts.tv_nsec) / 1000000L;
+		if (app.ntabs > 1 && (net_ready || since_bg_ms >= 500)) {
+			for (int i = 0; i < app.ntabs; i++) {
+				if (i == app.active_tab || !app.tabs[i].sh) continue;
+				int bg_rep = 0;
+				shell_tick(app.tabs[i].sh, &bg_rep);
+				const char *u = shell_url(app.tabs[i].sh);
+				if (u && u[0]) snprintf(app.tabs[i].url, sizeof(app.tabs[i].url), "%s", u);
+			}
+			last_bg_ts = now_ts;
+		}
+
+		if (repaint == 2 && !app.need_paint && sh) {
+			int dx = 0, dy = 0, dw = 0, dh = 0;
+			if (shell_dirty(sh, &dx, &dy, &dw, &dh)) {
+				app.dirty_rect[0] = dx;
+				app.dirty_rect[1] = dy;
+				app.dirty_rect[2] = dw;
+				app.dirty_rect[3] = dh;
+				app.dirty_rect_only = true;
+				app.need_paint = true;
+			}
+		} else if (repaint) {
+			app.dirty_rect_only = false;
+			app.need_paint = true;
+		}
+
+		/* 4. Paint at up to ~30 FPS */
+		clock_gettime(CLOCK_MONOTONIC, &now_ts);
+		long since_paint_ms = (now_ts.tv_sec - last_paint_ts.tv_sec) * 1000L +
+		                      (now_ts.tv_nsec - last_paint_ts.tv_nsec) / 1000000L;
+		if (app.need_paint && (input_dirty || since_paint_ms >= 30)) {
+			app_render(&app);
+			clock_gettime(CLOCK_MONOTONIC, &last_paint_ts);
+			input_dirty = false;
+		} else if (app.need_present) {
+			app_render(&app);
+		} else if (app.need_paint) {
+			int rem = (int)(30 - since_paint_ms);
+			if (rem > 0 && (wait_ms < 0 || rem < wait_ms))
+				wait_ms = rem;
+		}
+
+		if (wait_ms == 0 && zero_wait_streak >= 3)
+			wait_ms = 10;
+		if (wait_ms < 0 || wait_ms > 80)
+			wait_ms = 80;
+
+		struct pollfd pfds[2];
+		pfds[0].fd = STDIN_FILENO;
+		pfds[0].events = POLLIN;
+		pfds[1].fd = app.sh_fd;
+		pfds[1].events = POLLIN;
+		(void)poll(pfds, 2, wait_ms);
+	}
+
+	oct_ed_term_restore();
+	for (int i = 0; i < app.ntabs; i++) {
+		if (app.tabs[i].sh) shell_free(app.tabs[i].sh);
+	}
+	free(app.clipboard);
+	oct_buf_free(&app.paste_buf);
+	oct_grid_free(&app.grid);
+	oct_grid_free(&app.prev_grid);
+	oct_ed_widget_free(&app.url_bar);
+	oct_ed_widget_free(&app.find_bar);
+	term_renderer_free(&app.tr);
+	return 0;
+}
