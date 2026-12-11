@@ -505,8 +505,9 @@ static void overlay_native_spans(
 
 		size_t pos = 0;
 		int cur_c = c_start;
+		int last_gc = -1, last_gr = -1;
 
-		while (pos < slen && cur_c < draw_limit) {
+		while (pos < slen && cur_c <= draw_limit) {
 			uint32_t cp = 0;
 			if (oct_utf8_decode_next(draw_s, slen, &pos, &cp) <= 0)
 				break;
@@ -514,8 +515,19 @@ static void overlay_native_spans(
 				break;
 			if (cp == '\t')
 				cp = ' ';
-			if (cp_is_zero_width(cp))
+			if (cp_is_zero_width(cp)) {
+				bool keep = (cp != 0xFEFFu && cp != 0x200Bu) &&
+				            (!tr->shape_dumb_term || (cp != 0x200Cu && cp != 0x200Du));
+				if (keep && last_gc >= 0 && last_gr >= 0 &&
+				    (size_t)last_gc < grid->cols && (size_t)last_gr < grid->rows) {
+					OctCell *pc = &grid->cells[(size_t)last_gr * grid->cols + (size_t)last_gc];
+					if (pc->comb_len < OCT_CELL_MAX_COMB)
+						pc->comb[pc->comb_len++] = cp;
+				}
 				continue;
+			}
+			if (cur_c >= draw_limit)
+				break;
 			int w = cp_is_wide(cp) ? 2 : 1;
 
 			if (cur_c >= clip_c0 && cur_c + w <= draw_limit) {
@@ -537,6 +549,7 @@ static void overlay_native_spans(
 					}
 					cell.flags = (uint8_t)(style_flags | OCT_CELL_HAS_FG | OCT_CELL_HAS_BG);
 					oct_grid_put_cell(grid, (size_t)gc, (size_t)gr, &cell);
+					last_gc = gc; last_gr = gr;
 					if (used) used[(size_t)r * cols + (size_t)cur_c] = 1;
 					if (w == 2 && (size_t)(gc + 1) < grid->cols) {
 						OctCell cont = cell;
@@ -546,7 +559,11 @@ static void overlay_native_spans(
 						if (used && (size_t)(cur_c + 1) < cols)
 							used[(size_t)r * cols + (size_t)(cur_c + 1)] = 1;
 					}
+				} else {
+					last_gc = -1; last_gr = -1;
 				}
+			} else {
+				last_gc = -1; last_gr = -1;
 			}
 			cur_c += w;
 		}

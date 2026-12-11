@@ -643,13 +643,22 @@ int oct_grid_draw_native_text(
     size_t len = strlen(utf8_text);
     size_t pos = 0;
     int written = 0;
+    int last_dst_c = -1;
 
-    while (pos < len && written < max_cols) {
+    while (pos < len && written <= max_cols) {
         uint32_t cp = 0;
         if (oct_utf8_decode_next(utf8_text, len, &pos, &cp) <= 0) break;
         if (cp == '\n' || cp == '\r') break;
         if (cp == '\t') cp = ' ';
-        if (oct_cp_is_zero_width(cp)) continue;
+        if (oct_cp_is_zero_width(cp)) {
+            if (cp != 0xFEFFu && cp != 0x200Bu && last_dst_c >= 0 && (size_t)last_dst_c < g->cols) {
+                OctCell *prev = &g->cells[(size_t)row * g->cols + (size_t)last_dst_c];
+                if (prev->comb_len < OCT_CELL_MAX_COMB)
+                    prev->comb[prev->comb_len++] = cp;
+            }
+            continue;
+        }
+        if (written >= max_cols) break;
 
         int w = oct_cp_is_wide(cp) ? 2 : 1;
         if (written + w > max_cols) break;
@@ -658,6 +667,7 @@ int oct_grid_draw_native_text(
         if (dst_c >= 0 && (size_t)dst_c < g->cols) {
             OctCell *cell = &g->cells[(size_t)row * g->cols + (size_t)dst_c];
             cell->cp = cp;
+            cell->comb_len = 0;
             cell->flags = (uint8_t)(style_flags & ~(OCT_CELL_HAS_FG | OCT_CELL_HAS_BG | OCT_CELL_WIDE_CONT));
             if (fg) {
                 memcpy(cell->fg, fg, 3);
@@ -674,8 +684,12 @@ int oct_grid_draw_native_text(
                 OctCell *cont = &g->cells[(size_t)row * g->cols + (size_t)(dst_c + 1)];
                 *cont = *cell;
                 cont->cp = 0;
+                cont->comb_len = 0;
                 cont->flags |= OCT_CELL_WIDE_CONT;
             }
+            last_dst_c = dst_c;
+        } else {
+            last_dst_c = -1;
         }
         written += w;
     }
@@ -785,6 +799,10 @@ int oct_grid_render_ansi(
             uint32_t cp = cell->cp ? cell->cp : ' ';
             int ulen = oct_utf8_encode(cp, u8);
             if (oct_buf_append(out, u8, (size_t)ulen) != 0) return -1;
+            for (uint8_t k = 0; k < cell->comb_len && k < OCT_CELL_MAX_COMB; k++) {
+                int clen = oct_utf8_encode(cell->comb[k], u8);
+                if (oct_buf_append(out, u8, (size_t)clen) != 0) return -1;
+            }
         }
 
         if (oct_buf_append(out, "\x1b[0m", 4) != 0) return -1;
@@ -835,6 +853,8 @@ int oct_grid_render_ansi_diff(
             bool wide = (c + 1 < cur->cols) && ((cur->cells[idx + 1].flags & OCT_CELL_WIDE_CONT) != 0);
             const OctCell *pcell = &prev->cells[idx];
             bool same = (cell->cp == pcell->cp &&
+                         cell->comb_len == pcell->comb_len &&
+                         (cell->comb_len == 0 || memcmp(cell->comb, pcell->comb, cell->comb_len * sizeof(uint32_t)) == 0) &&
                          cell->flags == pcell->flags &&
                          memcmp(cell->fg, pcell->fg, 3) == 0 &&
                          memcmp(cell->bg, pcell->bg, 3) == 0);
@@ -934,6 +954,10 @@ int oct_grid_render_ansi_diff(
             uint32_t cp = cell->cp ? cell->cp : ' ';
             int ulen = oct_utf8_encode(cp, u8);
             if (oct_buf_append(out, u8, (size_t)ulen) != 0) return -1;
+            for (uint8_t k = 0; k < cell->comb_len && k < OCT_CELL_MAX_COMB; k++) {
+                int clen = oct_utf8_encode(cell->comb[k], u8);
+                if (oct_buf_append(out, u8, (size_t)clen) != 0) return -1;
+            }
 
             prev->cells[idx] = *cell;
             if (wide)

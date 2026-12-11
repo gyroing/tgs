@@ -97,11 +97,15 @@ enum {
     OCT_CELL_WIDE_CONT = 1u << 7  /* trailing cell of a double-width glyph */
 };
 
+#define OCT_CELL_MAX_COMB 4
+
 typedef struct {
-    uint32_t cp;    /* Unicode codepoint (space = 0x20, octant glyph, or native text char) */
-    uint8_t  fg[3]; /* 24-bit foreground RGB */
-    uint8_t  bg[3]; /* 24-bit background RGB */
-    uint8_t  flags; /* OCT_CELL_* bitmask */
+    uint32_t cp;                        /* Base Unicode codepoint (space = 0x20, octant, or native char) */
+    uint32_t comb[OCT_CELL_MAX_COMB];   /* Trailing zero-width chars (ZWNJ U+200C, ZWJ U+200D, marks) */
+    uint8_t  comb_len;                  /* Number of trailing zero-width codepoints (0..OCT_CELL_MAX_COMB) */
+    uint8_t  fg[3];                     /* 24-bit foreground RGB */
+    uint8_t  bg[3];                     /* 24-bit background RGB */
+    uint8_t  flags;                     /* OCT_CELL_* bitmask */
 } OctCell;
 
 typedef struct {
