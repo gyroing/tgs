@@ -210,6 +210,7 @@ void soie_fonts_cell_min(float min_adv_px, float min_line_h_px);
  *   fixed_em_px : >0 forces fixed CSS em (for --font-size override)
  *   octant_sy   : >0 quantizes em to exact integer octant px (round(em*sy)/sy) */
 void soie_fonts_scale(float scale, float min_em_px, float fixed_em_px, float octant_sy);
+int soie_fonts_override(const char *path);
 
 enum {
 	SOIE_TEXT_BOLD         = 1 << 0,

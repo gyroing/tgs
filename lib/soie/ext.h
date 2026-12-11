@@ -237,6 +237,11 @@ typedef struct {
 	 * when unknown). The host copies what it keeps. May be NULL. */
 	void (*download)(void *data, const char *url, const char *name,
 		const char *type, const void *bytes, size_t len);
+	int (*pick_file)(void *data, soie_node *el, const char *accept,
+		int multiple);
+	int (*read_file)(void *data, soie_node *el, char *name, size_t name_sz,
+		char *mime, size_t mime_sz, void **bytes, size_t *len,
+		long long *mtime_ms);
 } soie_script_host;
 
 #define SOIE_MOD_SHIFT 1

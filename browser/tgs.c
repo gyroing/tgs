@@ -39,11 +39,12 @@
 #include <soie/soie.h>
 #include "shell.h"
 #include "term_render.h"
+#include "file_browser.h"
 #include "octant_edit.h"
 
 #define MAX_TABS      16
 #define MAX_DOWNLOADS 32
-#define MAX_CTX_ITEMS 12
+#define MAX_CTX_ITEMS 16
 
 typedef enum {
 	FOCUS_PAGE = 0,
@@ -69,6 +70,11 @@ typedef enum {
 	CTX_BACK,
 	CTX_FORWARD,
 	CTX_RELOAD,
+	CTX_DROP_FILE,
+	CTX_SAVE_LINK,
+	CTX_SAVE_IMG,
+	CTX_SAVE_PAGE,
+	CTX_OPEN_LOCAL,
 	CTX_BOOKMARK,
 	CTX_DUMP_PAGE
 } CtxAction;
@@ -132,8 +138,11 @@ typedef struct {
 	int           ctx_count;
 	int           ctx_col;
 	int           ctx_row;
+	int           ctx_px;
+	int           ctx_py;
 	char          ctx_link[2048];
 	char          ctx_img[2048];
+	char          last_dir[4096];
 
 	/* Downloads state */
 	TSoieDownload dls[MAX_DOWNLOADS];
@@ -535,12 +544,123 @@ static TSoieDownload *dl_find(TSoieApp *app, unsigned id) {
 	return NULL;
 }
 
+
+static void fb_split_path(const char *full, char *dir, size_t dir_sz, char *name, size_t name_sz) {
+	if (!full || !full[0]) {
+		if (dir && dir_sz) dir[0] = '\0';
+		if (name && name_sz) name[0] = '\0';
+		return;
+	}
+	const char *sl = strrchr(full, '/');
+	if (sl) {
+		if (dir && dir_sz) {
+			if (sl == full) snprintf(dir, dir_sz, "/");
+			else snprintf(dir, dir_sz, "%.*s", (int)(sl - full), full);
+		}
+		if (name && name_sz) snprintf(name, name_sz, "%s", sl + 1);
+	} else {
+		if (dir && dir_sz) dir[0] = '\0';
+		if (name && name_sz) snprintf(name, name_sz, "%s", full);
+	}
+}
+
+static void suggest_page_filename(const TSoieTab *tab, char *out, size_t out_sz) {
+	const char *src = (tab && tab->title[0]) ? tab->title : (tab && tab->url[0] ? tab->url : "page");
+	char base[160];
+	size_t j = 0;
+	for (size_t i = 0; src[i] && j + 1 < sizeof(base) && j < 80; i++) {
+		unsigned char c = (unsigned char)src[i];
+		if (c < 0x20 || c == 0x7f || c == '/' || c == '\\' || c == ':' ||
+		    c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|') {
+			if (j > 0 && base[j - 1] != '_') base[j++] = '_';
+		} else if (c == ' ') {
+			if (j > 0 && base[j - 1] != '_') base[j++] = '_';
+		} else {
+			base[j++] = (char)c;
+		}
+	}
+	while (j > 0 && (base[j - 1] == '_' || base[j - 1] == '.')) j--;
+	base[j] = '\0';
+	if (!base[0]) snprintf(base, sizeof(base), "page");
+	size_t bl = strlen(base);
+	if (bl >= 5 && strcasecmp(base + bl - 5, ".html") == 0)
+		snprintf(out, out_sz, "%s", base);
+	else if (bl >= 4 && strcasecmp(base + bl - 4, ".htm") == 0)
+		snprintf(out, out_sz, "%s", base);
+	else
+		snprintf(out, out_sz, "%s.html", base);
+}
+
+static int app_run_file_browser(
+	TSoieApp *app,
+	TgsFbMode mode,
+	const char *title,
+	const char *initial_dir,
+	const char *suggested_name,
+	const char *accept_hint,
+	char *out_path,
+	size_t out_path_sz
+) {
+	if (!app || !app->grid.cells) return 0;
+	TgsFbOptions opts;
+	memset(&opts, 0, sizeof(opts));
+	opts.mode = mode;
+	opts.title = title;
+	opts.initial_dir = (initial_dir && initial_dir[0]) ? initial_dir
+	                 : (app->last_dir[0] ? app->last_dir : NULL);
+	opts.suggested_name = suggested_name;
+	opts.accept_hint = accept_hint;
+	opts.dark_mode = app->dark_mode;
+	opts.color_mode = app->color_mode;
+
+	int ok = tgs_file_browser_run(&app->grid, &app->prev_grid, &opts,
+	                              out_path, out_path_sz,
+	                              app->last_dir, sizeof(app->last_dir));
+	app->need_present = true;
+	return ok;
+}
+
+static int ui_on_pick_file(void *data, const char *accept, int multiple,
+                           char *out, size_t size) {
+	TSoieApp *app = (TSoieApp *)data;
+	(void)multiple;
+	if (!app || !out || size == 0) return 0;
+	int ok = app_run_file_browser(app, TGS_FB_UPLOAD_FILE, "Upload File",
+	                              NULL, NULL, accept, out, size);
+	if (ok) {
+		char msg[256];
+		const char *bn = strrchr(out, '/');
+		snprintf(msg, sizeof(msg), "Selected file: %.200s", bn ? (bn + 1) : out);
+		app_status(app, msg);
+		app->need_paint = true;
+	} else {
+		app_status(app, "File upload cancelled");
+	}
+	return ok;
+}
+
 static void ui_on_download(void *data, unsigned id, const char *url,
                            const char *type, long long total,
                            char *dest, size_t size) {
 	TSoieApp *app = (TSoieApp *)data;
-	(void)type; (void)size;
-	if (!app) return;
+	if (!app || !dest || size == 0) return;
+	char init_dir[4096] = "", sug_name[512] = "";
+	fb_split_path(dest, init_dir, sizeof(init_dir), sug_name, sizeof(sug_name));
+	char chosen[4096] = "";
+	char title[192];
+	if (type && type[0])
+		snprintf(title, sizeof(title), "Save Download As (%s)", type);
+	else
+		snprintf(title, sizeof(title), "Save Download As");
+	if (!app_run_file_browser(app, TGS_FB_SAVE_AS, title,
+	                          init_dir[0] ? init_dir : NULL,
+	                          sug_name[0] ? sug_name : "download",
+	                          NULL, chosen, sizeof(chosen)) || !chosen[0]) {
+		dest[0] = '\0';
+		app_status(app, "Download cancelled");
+		return;
+	}
+	snprintf(dest, size, "%s", chosen);
 	if (app->ndls >= MAX_DOWNLOADS) {
 		memmove(&app->dls[0], &app->dls[1], (MAX_DOWNLOADS - 1) * sizeof(app->dls[0]));
 		app->ndls = MAX_DOWNLOADS - 1;
@@ -550,9 +670,9 @@ static void ui_on_download(void *data, unsigned id, const char *url,
 	d->id = id;
 	d->total = total;
 	snprintf(d->url, sizeof(d->url), "%s", url ? url : "");
-	snprintf(d->dest, sizeof(d->dest), "%s", dest ? dest : "");
-	char msg[192];
-	snprintf(msg, sizeof(msg), "Downloading -> %s (Ctrl+D to view)", dest && *dest ? dest : url);
+	snprintf(d->dest, sizeof(d->dest), "%s", dest);
+	char msg[256];
+	snprintf(msg, sizeof(msg), "Downloading -> %.190s (Ctrl+D to view)", dest);
 	app_status(app, msg);
 }
 
@@ -664,8 +784,9 @@ static int app_tab_new(TSoieApp *app, const char *url, bool is_private, bool swi
 	ui.address  = ui_on_address;
 	ui.alert    = ui_on_alert;
 	ui.open     = ui_on_open;
-	ui.download = ui_on_download;
-	ui.settings = ui_on_settings;
+	ui.download  = ui_on_download;
+	ui.settings  = ui_on_settings;
+	ui.pick_file = ui_on_pick_file;
 
 	shell *sh = shell_new(&ui, app, app->scripts_enabled);
 	if (!sh) return -1;
@@ -678,7 +799,10 @@ static int app_tab_new(TSoieApp *app, const char *url, bool is_private, bool swi
 	int ph = (int)prows * app->tr.cell_px_h;
 	if (pw < 8) pw = 320;
 	if (ph < 8) ph = 180;
-	shell_zoom(sh, app_effective_zoom(app));
+	float ez = app_effective_zoom(app);
+	app->tr.page_zoom = ez;
+	term_renderer_sync_soie_metrics(&app->tr);
+	shell_zoom(sh, ez);
 	shell_resize(sh, pw, ph);
 
 	int idx = app->ntabs++;
@@ -799,9 +923,10 @@ static int app_resize(TSoieApp *app, bool is_pinch) {
 	if (term_renderer_prepare(&app->tr, c, prows, &pw, &ph) != 0)
 		return -1;
 
+	float ez = app_effective_zoom(app);
+	app->tr.page_zoom = ez;
 	term_renderer_sync_soie_metrics(&app->tr);
 	app_sync_ua_viewport(app);
-	float ez = app_effective_zoom(app);
 	shell *sh = app_cur_sh(app);
 	if (sh) {
 		shell_zoom(sh, ez);
@@ -944,7 +1069,7 @@ static void app_draw_overlays(TSoieApp *app) {
 			}
 		}
 	} else if (app->overlay == OVERLAY_CONTEXT && app->ctx_count > 0) {
-		int w = 28;
+		int w = 32;
 		int h = app->ctx_count + 2;
 		int x = app->ctx_col;
 		int y = app->ctx_row;
@@ -1187,11 +1312,92 @@ static void app_render(TSoieApp *app) {
  * Context Menu Execution
  * --------------------------------------------------------------------------- */
 
+
+static void app_open_local_file(TSoieApp *app) {
+	shell *sh = app_cur_sh(app);
+	if (!sh) return;
+	char chosen[4096] = "";
+	if (app_run_file_browser(app, TGS_FB_OPEN_FILE, "Open Local File",
+	                         NULL, NULL, NULL, chosen, sizeof(chosen)) && chosen[0]) {
+		char url[4160];
+		resolve_local_or_url(chosen, url, sizeof(url));
+		shell_go(sh, url);
+		app->focus = FOCUS_PAGE;
+		app->need_paint = true;
+		char msg[256];
+		snprintf(msg, sizeof(msg), "Opening %.220s", chosen);
+		app_status(app, msg);
+	}
+}
+
+static void app_save_page_as(TSoieApp *app) {
+	shell *sh = app_cur_sh(app);
+	TSoieTab *tab = app_cur_tab(app);
+	if (!sh) return;
+	char sug[256];
+	suggest_page_filename(tab, sug, sizeof(sug));
+	char chosen[4096] = "";
+	if (app_run_file_browser(app, TGS_FB_SAVE_AS, "Save Page As",
+	                         NULL, sug, NULL, chosen, sizeof(chosen)) && chosen[0]) {
+		if (shell_save_page(sh, chosen) == 0) {
+			char msg[256];
+			snprintf(msg, sizeof(msg), "Saved page: %.220s", chosen);
+			app_status(app, msg);
+		} else {
+			app_status(app, "Failed to save page");
+		}
+	}
+}
+
+static void app_drop_file_at(TSoieApp *app, int px, int py) {
+	shell *sh = app_cur_sh(app);
+	if (!sh) return;
+	char chosen[4096] = "";
+	if (app_run_file_browser(app, TGS_FB_DROP_FILE, "Drop / Upload File Here",
+	                         NULL, NULL, NULL, chosen, sizeof(chosen)) && chosen[0]) {
+		if (shell_drop_file(sh, px, py, chosen)) {
+			const char *bn = strrchr(chosen, '/');
+			char msg[256];
+			snprintf(msg, sizeof(msg), "Dropped file: %.210s", bn ? (bn + 1) : chosen);
+			app_status(app, msg);
+			app->need_paint = true;
+		} else {
+			app_status(app, "No target document for file drop");
+		}
+	}
+}
+
+static void app_current_target_pos(TSoieApp *app, int *out_col, int *out_row, int *out_px, int *out_py) {
+	shell *sh = app_cur_sh(app);
+	int col = (int)app->term_cols / 2;
+	int row = (int)app->term_rows / 2;
+	int px = col * app->tr.cell_px_w;
+	int py = (row > 0 ? row - 1 : 0) * app->tr.cell_px_h;
+	float frect[4];
+	if (app->mouse_visible && app->mouse_row >= 1 && (size_t)app->mouse_row + 1 < app->term_rows) {
+		col = app->mouse_col;
+		row = app->mouse_row;
+		px = col * app->tr.cell_px_w + app->tr.cell_px_w / 2;
+		py = (row - 1) * app->tr.cell_px_h + app->tr.cell_px_h / 2;
+	} else if (sh && shell_focus_rect(sh, frect)) {
+		px = (int)((frect[0] + frect[2]) * 0.5f);
+		py = (int)((frect[1] + frect[3]) * 0.5f);
+		col = px / (app->tr.cell_px_w > 0 ? app->tr.cell_px_w : 4);
+		row = 1 + py / (app->tr.cell_px_h > 0 ? app->tr.cell_px_h : 8);
+	}
+	if (out_col) *out_col = col;
+	if (out_row) *out_row = row;
+	if (out_px) *out_px = px;
+	if (out_py) *out_py = py;
+}
+
 static void app_open_context_menu(TSoieApp *app, int col, int row, int px, int py) {
 	shell *sh = app_cur_sh(app);
 	if (!sh) return;
 	app->ctx_link[0] = '\0';
 	app->ctx_img[0] = '\0';
+	app->ctx_px = px;
+	app->ctx_py = py;
 	int is_field = shell_hit(sh, px, py, app->ctx_link, app->ctx_img, sizeof(app->ctx_link));
 	char *sel = shell_selection(sh);
 	bool has_sel = (sel && sel[0] != '\0');
@@ -1199,24 +1405,29 @@ static void app_open_context_menu(TSoieApp *app, int col, int row, int px, int p
 
 	int n = 0;
 	if (app->ctx_link[0]) {
-		app->ctx_items[n++] = (CtxItem){ "Open Link in New Tab", CTX_OPEN_LINK_TAB };
-		app->ctx_items[n++] = (CtxItem){ "Copy Link URL",        CTX_COPY_LINK };
+		if (n < MAX_CTX_ITEMS) app->ctx_items[n++] = (CtxItem){ "Open Link in New Tab",   CTX_OPEN_LINK_TAB };
+		if (n < MAX_CTX_ITEMS) app->ctx_items[n++] = (CtxItem){ "Save Link As...",        CTX_SAVE_LINK };
+		if (n < MAX_CTX_ITEMS) app->ctx_items[n++] = (CtxItem){ "Copy Link URL",          CTX_COPY_LINK };
 	}
 	if (app->ctx_img[0]) {
-		app->ctx_items[n++] = (CtxItem){ "Open Image in New Tab", CTX_OPEN_IMG_TAB };
-		app->ctx_items[n++] = (CtxItem){ "Copy Image URL",        CTX_COPY_IMG };
+		if (n < MAX_CTX_ITEMS) app->ctx_items[n++] = (CtxItem){ "Open Image in New Tab",  CTX_OPEN_IMG_TAB };
+		if (n < MAX_CTX_ITEMS) app->ctx_items[n++] = (CtxItem){ "Save Image As...",       CTX_SAVE_IMG };
+		if (n < MAX_CTX_ITEMS) app->ctx_items[n++] = (CtxItem){ "Copy Image URL",         CTX_COPY_IMG };
 	}
-	if (has_sel)
+	if (n < MAX_CTX_ITEMS) app->ctx_items[n++] = (CtxItem){ "Drop / Upload File Here...", CTX_DROP_FILE };
+	if (has_sel && n < MAX_CTX_ITEMS)
 		app->ctx_items[n++] = (CtxItem){ "Copy Selection (Ctrl+C)", CTX_COPY_SEL };
-	if (is_field && app->clipboard && app->clip_len > 0)
+	if (is_field && app->clipboard && app->clip_len > 0 && n < MAX_CTX_ITEMS)
 		app->ctx_items[n++] = (CtxItem){ "Paste (Ctrl+V)",          CTX_PASTE };
-	if (is_field && has_sel)
+	if (is_field && has_sel && n < MAX_CTX_ITEMS)
 		app->ctx_items[n++] = (CtxItem){ "Cut (Ctrl+X)",            CTX_CUT };
-	if (n < MAX_CTX_ITEMS) app->ctx_items[n++] = (CtxItem){ "Back",              CTX_BACK };
-	if (n < MAX_CTX_ITEMS) app->ctx_items[n++] = (CtxItem){ "Forward",           CTX_FORWARD };
-	if (n < MAX_CTX_ITEMS) app->ctx_items[n++] = (CtxItem){ "Reload",            CTX_RELOAD };
-	if (n < MAX_CTX_ITEMS) app->ctx_items[n++] = (CtxItem){ "Bookmark Page",     CTX_BOOKMARK };
-	if (n < MAX_CTX_ITEMS) app->ctx_items[n++] = (CtxItem){ "Save Debug Dump",   CTX_DUMP_PAGE };
+	if (n < MAX_CTX_ITEMS) app->ctx_items[n++] = (CtxItem){ "Save Page As... (Ctrl+S)", CTX_SAVE_PAGE };
+	if (n < MAX_CTX_ITEMS) app->ctx_items[n++] = (CtxItem){ "Open Local File (Ctrl+O)", CTX_OPEN_LOCAL };
+	if (n < MAX_CTX_ITEMS) app->ctx_items[n++] = (CtxItem){ "Back",                     CTX_BACK };
+	if (n < MAX_CTX_ITEMS) app->ctx_items[n++] = (CtxItem){ "Forward",                  CTX_FORWARD };
+	if (n < MAX_CTX_ITEMS) app->ctx_items[n++] = (CtxItem){ "Reload (Ctrl+R)",          CTX_RELOAD };
+	if (n < MAX_CTX_ITEMS) app->ctx_items[n++] = (CtxItem){ "Bookmark (Alt+Shift+B)",   CTX_BOOKMARK };
+	if (n < MAX_CTX_ITEMS) app->ctx_items[n++] = (CtxItem){ "Save Debug Dump",          CTX_DUMP_PAGE };
 
 	app->ctx_count = n;
 	app->ctx_col = col;
@@ -1292,6 +1503,23 @@ static void app_exec_context_action(TSoieApp *app, CtxAction act) {
 		case CTX_RELOAD:
 			shell_reload(sh);
 			app->need_paint = true;
+			break;
+		case CTX_DROP_FILE:
+			app_drop_file_at(app, app->ctx_px, app->ctx_py);
+			break;
+		case CTX_SAVE_LINK:
+			if (app->ctx_link[0])
+				shell_download_url(sh, app->ctx_link);
+			break;
+		case CTX_SAVE_IMG:
+			if (app->ctx_img[0])
+				shell_download_url(sh, app->ctx_img);
+			break;
+		case CTX_SAVE_PAGE:
+			app_save_page_as(app);
+			break;
+		case CTX_OPEN_LOCAL:
+			app_open_local_file(app);
 			break;
 		case CTX_BOOKMARK:
 			if (tab) {
@@ -1422,7 +1650,7 @@ static void app_handle_overlay_mouse(TSoieApp *app, int col, int row, int btn, b
 			}
 		}
 	} else if (app->overlay == OVERLAY_CONTEXT) {
-		int w = 28, h = app->ctx_count + 2;
+		int w = 32, h = app->ctx_count + 2;
 		int x = app->ctx_col, y = app->ctx_row;
 		if (x + w > cols) x = cols - w;
 		if (y + h > rows - 1) y = rows - 1 - h;
@@ -1795,6 +2023,26 @@ static void app_handle_key(TSoieApp *app, const OctEdKey *k) {
 		app_status(app, "Opened Private Tab");
 		return;
 	}
+	if ((k->kind == OCT_KEY_ALT_CHAR && k->shift && (k->ch == 'M' || k->ch == 'm')) ||
+	    k->kind == OCT_KEY_F7) {
+		int c, r, px, py;
+		app_current_target_pos(app, &c, &r, &px, &py);
+		app_open_context_menu(app, c, r, px, py);
+		return;
+	}
+	if (k->kind == OCT_KEY_ALT_CHAR && k->shift && (k->ch == 'F' || k->ch == 'f')) {
+		int px, py;
+		app_current_target_pos(app, NULL, NULL, &px, &py);
+		app_drop_file_at(app, px, py);
+		return;
+	}
+	if (k->kind == OCT_KEY_ALT_CHAR && k->shift && (k->ch == 'B' || k->ch == 'b')) {
+		if (tab && tab->url[0]) {
+			bool added = bookmark_toggle(tab->url, tab->title);
+			app_status(app, added ? "Bookmarked page (Ctrl+K to view)" : "Removed bookmark");
+		}
+		return;
+	}
 
 	/* --- Universal Standard Browser Shortcuts (Ctrl / Function Keys) --- */
 	if (k->kind == OCT_KEY_CTRL_CHAR && k->ch == 'q') {
@@ -1881,11 +2129,12 @@ static void app_handle_key(TSoieApp *app, const OctEdKey *k) {
 		app->need_paint = true;
 		return;
 	}
+	if (k->kind == OCT_KEY_CTRL_CHAR && k->ch == 'o') {
+		app_open_local_file(app);
+		return;
+	}
 	if (k->kind == OCT_KEY_CTRL_CHAR && k->ch == 's') {
-		if (tab && tab->url[0]) {
-			bool added = bookmark_toggle(tab->url, tab->title);
-			app_status(app, added ? "Bookmarked page (Ctrl+K to view)" : "Removed bookmark");
-		}
+		app_save_page_as(app);
 		return;
 	}
 	if ((k->kind == OCT_KEY_LEFT && k->alt) ||
@@ -2121,9 +2370,10 @@ static void app_handle_key(TSoieApp *app, const OctEdKey *k) {
 				} else if (ch == '+' || ch == '=') {
 					app->user_zoom *= 1.15f;
 					if (app->user_zoom > 4.0f) app->user_zoom = 4.0f;
+					float ez = app_effective_zoom(app);
+					app->tr.page_zoom = ez;
 					term_renderer_sync_soie_metrics(&app->tr);
 					app_sync_ua_viewport(app);
-					float ez = app_effective_zoom(app);
 					shell_zoom(sh, ez);
 					shell_relayout(sh);
 					char msg[64];
@@ -2134,9 +2384,10 @@ static void app_handle_key(TSoieApp *app, const OctEdKey *k) {
 				} else if (ch == '-') {
 					app->user_zoom /= 1.15f;
 					if (app->user_zoom < 0.25f) app->user_zoom = 0.25f;
+					float ez = app_effective_zoom(app);
+					app->tr.page_zoom = ez;
 					term_renderer_sync_soie_metrics(&app->tr);
 					app_sync_ua_viewport(app);
-					float ez = app_effective_zoom(app);
 					shell_zoom(sh, ez);
 					shell_relayout(sh);
 					char msg[64];
@@ -2148,6 +2399,7 @@ static void app_handle_key(TSoieApp *app, const OctEdKey *k) {
 					app->user_zoom = 1.0f;
 					app->base_cols = app->term_cols;
 					app->tr.font_scale = 1.0f;
+					app->tr.page_zoom = 1.0f;
 					term_renderer_sync_soie_metrics(&app->tr);
 					app_sync_ua_viewport(app);
 					shell_zoom(sh, 1.0f);
@@ -2159,9 +2411,10 @@ static void app_handle_key(TSoieApp *app, const OctEdKey *k) {
 					if (app->tr.text_mode == TERM_TEXT_NATIVE) {
 						app->user_zoom /= 1.15f;
 						if (app->user_zoom < 0.25f) app->user_zoom = 0.25f;
+						float ez = app_effective_zoom(app);
+						app->tr.page_zoom = ez;
 						term_renderer_sync_soie_metrics(&app->tr);
 						app_sync_ua_viewport(app);
-						float ez = app_effective_zoom(app);
 						shell_zoom(sh, ez);
 						shell_relayout(sh);
 						char msg[64];
@@ -2182,9 +2435,10 @@ static void app_handle_key(TSoieApp *app, const OctEdKey *k) {
 					if (app->tr.text_mode == TERM_TEXT_NATIVE) {
 						app->user_zoom *= 1.15f;
 						if (app->user_zoom > 4.0f) app->user_zoom = 4.0f;
+						float ez = app_effective_zoom(app);
+						app->tr.page_zoom = ez;
 						term_renderer_sync_soie_metrics(&app->tr);
 						app_sync_ua_viewport(app);
-						float ez = app_effective_zoom(app);
 						shell_zoom(sh, ez);
 						shell_relayout(sh);
 						char msg[64];
@@ -2235,7 +2489,10 @@ static void print_usage(const char *prog) {
 		"  Ctrl+B / Ctrl+N        : Back / Forward       (or Alt+Left/Right, Backspace)\n"
 		"  Ctrl+R / F5            : Reload               | Ctrl+F / / : Find (F3: Prev)\n"
 		"  Ctrl+D                 : Downloads Manager    | F12        : Settings\n"
-		"  Ctrl+K / Ctrl+S        : Bookmarks / Save Bmk | Ctrl+H     : History\n"
+		"  Ctrl+O / Ctrl+S        : Open Local File / Save Page As (File Browser)\n"
+		"  Ctrl+K / Alt+Shift+B   : Bookmarks / Toggle Bookmark | Ctrl+H : History\n"
+		"  F7 / Alt+Shift+M       : Context Menu (Right-Click: Save/Drop/Copy)\n"
+		"  Alt+Shift+F            : Drop / Upload File Here (React/Vue & Forms)\n"
 		"  Ctrl+C / X / V / A     : Copy (OSC 52) / Cut / Paste / Select All\n"
 		"  Tab / Shift+Tab        : Focus link/input/video (Space/Enter: Play/Click)\n"
 		"  + / - / 0              : Page Zoom (Reflow)   | [ / ]      : Font Scale (Reflow)\n"

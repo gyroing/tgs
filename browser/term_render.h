@@ -74,9 +74,11 @@ typedef struct {
 	int cell_px_w;          /* CSS px per terminal column (default 4) */
 	int cell_px_h;          /* CSS px per terminal row (default 8) */
 	int font_size;          /* Explicit Octant-TTF px override (0 = follow CSS em) */
-	float font_scale;       /* Multiplier on Octant-TTF font size (default 1.0f) */
+	float font_scale;
+	float page_zoom;       /* Multiplier on Octant-TTF font size (default 1.0f) */
 	bool shape_dumb_term;   /* pure-C99 Arabic/Persian shaping in native mode */
 	bool has_override_ttf;  /* true if user explicitly passed --font */
+	char override_font_path[1024];
 	int active_ttf_faces;   /* number of Soie TTF faces cached in OCT-TTF mode */
 #ifndef OCTANT_NO_TTF
 	OctTTFFont override_font;

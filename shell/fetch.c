@@ -58,7 +58,8 @@ static void *worker(void *arg)
 		memset(&rq, 0, sizeof(rq));
 		rq.url = j->url;
 		rq.body = j->post;
-		rq.body_len = j->post ? strlen(j->post) : 0;
+		rq.body_len = j->post ? j->post_len : 0;
+		rq.headers = j->headers;
 		rq.first_party = j->first_party;
 		rq.flags = j->flags;
 		j->ok = net_fetch(&rq, &j->r) == 0;
@@ -106,16 +107,25 @@ static char *dup_or_null(const char *s)
 	return d;
 }
 
-struct job *fetch_add(const char *url, const char *post,
-	const char *first_party, int kind, unsigned gen, int is_urgent,
-	int flags, struct download *dl)
+struct job *fetch_add_ex(const char *url, const void *post, size_t post_len,
+	const char *headers, const char *first_party, int kind, unsigned gen,
+	int is_urgent, int flags, struct download *dl)
 {
 	struct job *j = calloc(1, sizeof(*j));
 
 	if (!j)
 		abort();
 	j->url = dup_or_null(url);
-	j->post = dup_or_null(post);
+	if (post) {
+		j->post = malloc(post_len + 1);
+		if (!j->post)
+			abort();
+		if (post_len)
+			memcpy(j->post, post, post_len);
+		j->post[post_len] = '\0';
+		j->post_len = post_len;
+	}
+	j->headers = dup_or_null(headers);
 	j->first_party = dup_or_null(first_party);
 	j->kind = kind;
 	j->flags = flags;
@@ -126,6 +136,14 @@ struct job *fetch_add(const char *url, const char *post,
 	pthread_cond_signal(&cond);
 	pthread_mutex_unlock(&lock);
 	return j;
+}
+
+struct job *fetch_add(const char *url, const char *post,
+	const char *first_party, int kind, unsigned gen, int is_urgent,
+	int flags, struct download *dl)
+{
+	return fetch_add_ex(url, post, post ? strlen(post) : 0, NULL,
+		first_party, kind, gen, is_urgent, flags, dl);
 }
 
 struct job *fetch_done(void)
@@ -190,6 +208,7 @@ void job_free(struct job *j)
 	response_free(&j->r);
 	free(j->url);
 	free(j->post);
+	free(j->headers);
 	free(j->first_party);
 	free(j);
 }

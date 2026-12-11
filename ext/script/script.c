@@ -2715,6 +2715,57 @@ static JSValue n_download(JSContext *js, JSValueConst this, int argc,
 	return JS_UNDEFINED;
 }
 
+static JSValue n_pick_file(JSContext *js, JSValueConst this, int argc,
+	JSValueConst *argv)
+{
+	struct sctx *c = ctx_of(js);
+	soie_node *el = (argc > 0 && !JS_IsNull(argv[0]) && !JS_IsUndefined(argv[0]))
+		? unwrap(argv[0]) : NULL;
+	const char *accept = (argc > 1 && !JS_IsNull(argv[1]) && !JS_IsUndefined(argv[1]))
+		? JS_ToCString(js, argv[1]) : NULL;
+	int multiple = argc > 2 && JS_ToBool(js, argv[2]);
+	int ok = 0;
+
+	(void)this;
+	if (c->host->pick_file)
+		ok = c->host->pick_file(c->host->data, el, accept, multiple);
+	JS_FreeCString(js, accept);
+	return JS_NewBool(js, ok != 0);
+}
+
+static JSValue n_read_file(JSContext *js, JSValueConst this, int argc,
+	JSValueConst *argv)
+{
+	struct sctx *c = ctx_of(js);
+	soie_node *el = (argc > 0 && !JS_IsNull(argv[0]) && !JS_IsUndefined(argv[0]))
+		? unwrap(argv[0]) : NULL;
+	char name[512] = "", mime[128] = "application/octet-stream";
+	void *bytes = NULL;
+	size_t len = 0;
+	long long mtime_ms = 0;
+	JSValue obj, ab, u8, ctor, glob;
+
+	(void)this;
+	if (!c->host->read_file ||
+	    !c->host->read_file(c->host->data, el, name, sizeof(name),
+		mime, sizeof(mime), &bytes, &len, &mtime_ms))
+		return JS_NULL;
+	obj = JS_NewObject(js);
+	JS_SetPropertyStr(js, obj, "name", JS_NewString(js, name));
+	JS_SetPropertyStr(js, obj, "type", JS_NewString(js, mime));
+	JS_SetPropertyStr(js, obj, "lastModified", JS_NewFloat64(js, (double)mtime_ms));
+	ab = JS_NewArrayBufferCopy(js, bytes ? (const uint8_t *)bytes : (const uint8_t *)"", len);
+	free(bytes);
+	glob = JS_GetGlobalObject(js);
+	ctor = JS_GetPropertyStr(js, glob, "Uint8Array");
+	JS_FreeValue(js, glob);
+	u8 = JS_CallConstructor(js, ctor, 1, &ab);
+	JS_FreeValue(js, ctor);
+	JS_FreeValue(js, ab);
+	JS_SetPropertyStr(js, obj, "bytes", u8);
+	return obj;
+}
+
 static JSValue n_show_url(JSContext *js, JSValueConst this, int argc,
 	JSValueConst *argv)
 {
@@ -3925,6 +3976,8 @@ static const JSCFunctionListEntry natives[] = {
 	JS_CFUNC_DEF("storage", 1, n_storage),
 	JS_CFUNC_DEF("navigate", 2, n_navigate),
 	JS_CFUNC_DEF("download", 4, n_download),
+	JS_CFUNC_DEF("pickFile", 3, n_pick_file),
+	JS_CFUNC_DEF("readFile", 1, n_read_file),
 	JS_CFUNC_DEF("showURL", 2, n_show_url),
 	JS_CFUNC_DEF("message", 2, n_message),
 	JS_CFUNC_DEF("now", 0, n_now),

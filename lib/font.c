@@ -36,6 +36,7 @@ static int scanned;
 static int stub_mode;
 static float cell_min_adv;
 static float cell_min_lh;
+static int override_face = -1;
 static float font_scale_mult = 1.0f;
 static float font_min_em_px;
 static float font_fixed_em_px;
@@ -266,11 +267,54 @@ void fonts_drop_document(const void *doc)
 			free(faces[i].data);
 			continue;
 		}
+		if (i == override_face)
+			override_face = j;
 		faces[j++] = faces[i];
 	}
 	nfaces = j;
 	font_cache_clear();
 	glyph_cache_clear();
+}
+
+int soie_fonts_override(const char *path)
+{
+	int found = -1, i;
+
+	if (!path || !*path) {
+		if (override_face == -1)
+			return 0;
+		override_face = -1;
+		metrics_serial++;
+		font_cache_clear();
+		glyph_cache_clear();
+		return 0;
+	}
+	if (!lib_init())
+		return -1;
+	if (!scanned)
+		fonts_scan(NULL);
+	for (i = 0; i < nfaces; i++) {
+		if (!faces[i].doc && faces[i].path &&
+		    strcmp(faces[i].path, path) == 0) {
+			found = i;
+			break;
+		}
+	}
+	if (found < 0) {
+		int before = nfaces;
+		add_file(path);
+		if (nfaces > before)
+			found = before;
+	}
+	if (found < 0)
+		return -1;
+	if (override_face == found)
+		return 0;
+	override_face = found;
+	metrics_serial++;
+	font_cache_clear();
+	glyph_cache_clear();
+	return 0;
 }
 
 int face_open(struct face *x)
@@ -521,6 +565,10 @@ int font_pick(const struct style *st, unsigned long cp)
 	const struct chain *c = chain_for(st);
 	int i;
 
+	if (override_face >= 0 && override_face < nfaces &&
+	    has_glyph(override_face, cp))
+		return override_face;
+
 	for (i = 0; i < c->n; i++)
 		if (c->face[i] >= 0 && c->face[i] < nfaces &&
 		    has_glyph(c->face[i], cp))
@@ -541,6 +589,8 @@ int font_pick(const struct style *st, unsigned long cp)
 
 int font_primary(const struct style *st)
 {
+	if (override_face >= 0 && override_face < nfaces)
+		return override_face;
 	const struct chain *c = chain_for(st);
 
 	return c->n ? c->face[0] : -1;

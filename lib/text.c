@@ -118,7 +118,7 @@ static int shape_run(int fi, float em, const char *s, size_t len,
 	float *pen)
 {
 	struct face *x = &faces[fi];
-	float scale = (fonts_octant_sy() > 0.0f ? em * 1.05f : em) / (float)x->upem;
+	float scale = em / (float)x->upem;
 #ifdef SOIE_HARFBUZZ
 	hb_glyph_info_t *info;
 	hb_glyph_position_t *pos;

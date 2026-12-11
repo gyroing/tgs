@@ -203,7 +203,7 @@ To build offline **with** JavaScript, place an unpacked QuickJS source tree in `
 
 | Variable | Default | Description |
 |---|---|---|
-| `NO_JS` | `0` | `0`: auto-fetch/patch/build QuickJS (`ext/script.so`). `1`: skip JavaScript completely. |
+| `NO_JS` | `0` | `0`: auto-fetch/patch/build QuickJS (`ext/script.so`). `1`: skip JavaScript completely (C99 HTML forms + multipart uploads still work). |
 | `NO_TTF` | Auto (`0` if `freetype2 + harfbuzz + fribidi` exist) | `0`: enable `OCT-TTF` proportional font rendering. `1`: native terminal text + basic raster only. |
 | `AUDIO` | Auto (`pulse` -> `alsa` -> `none`) | Audio backend for `ext/media.so`: `pulse`, `alsa`, or `none`. |
 | `HARFBUZZ` | Auto (`1` if `harfbuzz` exists) | Enable HarfBuzz shaping inside `libsoie` (`-DSOIE_HARFBUZZ`). |

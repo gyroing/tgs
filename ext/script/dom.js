@@ -226,6 +226,46 @@ class SubmitEvent extends Event {
 		this.submitter = init.submitter || null;
 	}
 }
+class DataTransfer {
+	constructor() {
+		this._files = [];
+		this._data = new Map();
+		this.dropEffect = 'none';
+		this.effectAllowed = 'all';
+		const self = this;
+		this.items = {
+			get length() { return self._files.length; },
+			add(f) { if (f instanceof File) self._files.push(f); },
+			clear() { self._files.length = 0; },
+			[Symbol.iterator]() {
+				return self._files.map((f) => ({
+					kind: 'file', type: f.type, getAsFile: () => f
+				}))[Symbol.iterator]();
+			}
+		};
+	}
+	get files() { return list(this._files.slice()); }
+	get types() {
+		const t = [...this._data.keys()];
+		if (this._files.length && !t.includes('Files')) t.push('Files');
+		return t;
+	}
+	getData(type) { return this._data.get(String(type)) || ''; }
+	setData(type, val) { this._data.set(String(type), String(val)); }
+	clearData(type) { type ? this._data.delete(String(type)) : this._data.clear(); }
+}
+class DragEvent extends MouseEvent {
+	constructor(type, init = {}) {
+		super(type, init);
+		this.dataTransfer = init.dataTransfer || new DataTransfer();
+	}
+}
+class ClipboardEvent extends Event {
+	constructor(type, init = {}) {
+		super(type, init);
+		this.clipboardData = init.clipboardData || new DataTransfer();
+	}
+}
 class AnimationEvent extends Event {
 	constructor(type, init = {}) {
 		super(type, init);
@@ -723,6 +763,13 @@ api.dispatch = function (target, type, init) {
 			{ inputType: 'insertText' }));
 	else if (type === 'submit')
 		ev = new SubmitEvent(type, opts);
+	else if (/^(drag(enter|over|leave|start|end)?|drop)$/.test(type)) {
+		const dt = new DataTransfer();
+		const rf = api.readFile ? api.readFile(null) : null;
+		if (rf && rf.bytes)
+			dt.items.add(new File([rf.bytes], rf.name, { type: rf.type, lastModified: rf.lastModified }));
+		ev = new DragEvent(type, Object.assign(opts, { dataTransfer: dt }));
+	}
 	else
 		ev = new Event(type, opts);
 	ev.isTrusted = true;
@@ -4187,11 +4234,38 @@ html('HTMLInputElement', ['input'], (B) => class extends formControl(B) {
 	set defaultChecked(v) { this.checked = v; }
 	get valueAsNumber() { return parseFloat(this.value); }
 	set valueAsNumber(v) { this.value = String(v); }
-	get files() { return list([]); }
+	get files() {
+		if (this._files)
+			return list(this._files.slice());
+		if (this.type === 'file' && api.readFile) {
+			const rf = api.readFile(this);
+			if (rf && rf.bytes)
+				return list([new File([rf.bytes], rf.name, { type: rf.type, lastModified: rf.lastModified })]);
+		}
+		return list([]);
+	}
+	set files(v) {
+		this._files = v ? [...v].filter((f) => f instanceof File) : [];
+	}
 	setRangeText() {}
 	stepUp() {}
 	stepDown() {}
-	showPicker() {}
+	_pickFile() {
+		if (this.disabled || !api.pickFile)
+			return;
+		if (!api.pickFile(this, this.accept || null, !!this.multiple))
+			return;
+		this._files = null;
+		const rf = api.readFile ? api.readFile(this) : null;
+		if (rf && rf.bytes)
+			this._files = [new File([rf.bytes], rf.name, { type: rf.type, lastModified: rf.lastModified })];
+		dispatch(this, new Event('input', { bubbles: true, composed: true }));
+		dispatch(this, new Event('change', { bubbles: true }));
+	}
+	showPicker() {
+		if (this.type === 'file')
+			this._pickFile();
+	}
 	click() {
 		if (this.disabled)
 			return;
@@ -4208,7 +4282,9 @@ html('HTMLInputElement', ['input'], (B) => class extends formControl(B) {
 				this.checked = was;
 			return;
 		}
-		if ((t === 'checkbox' || t === 'radio') && was !== this.checked) {
+		if (t === 'file') {
+			this._pickFile();
+		} else if ((t === 'checkbox' || t === 'radio') && was !== this.checked) {
 			dispatch(this, new InputEvent('input', { bubbles: true,
 				composed: true }));
 			dispatch(this, new Event('change', { bubbles: true }));
@@ -6089,6 +6165,40 @@ class File extends Blob {
 		this.lastModified = opts.lastModified || Date.now();
 	}
 }
+class FileReader extends EventTarget {
+	constructor() {
+		super();
+		this.readyState = 0;
+		this.result = null;
+		this.error = null;
+	}
+	_finish(val) {
+		this.readyState = 2;
+		this.result = val;
+		addTimer(() => {
+			dispatch(this, new ProgressEvent('load'));
+			dispatch(this, new ProgressEvent('loadend'));
+		}, 0, [], false);
+	}
+	readAsArrayBuffer(blob) {
+		this.readyState = 1;
+		this._finish(blob instanceof Blob ? bufferOf(blob._b) : new ArrayBuffer(0));
+	}
+	readAsText(blob) {
+		this.readyState = 1;
+		this._finish(blob instanceof Blob ? api.utf8Decode(blob._b) : '');
+	}
+	readAsDataURL(blob) {
+		this.readyState = 1;
+		const b = blob instanceof Blob ? blob._b : new Uint8Array(0);
+		let bin = '';
+		for (let i = 0; i < b.length; i++) bin += String.fromCharCode(b[i]);
+		const mime = (blob && blob.type) || 'application/octet-stream';
+		this._finish('data:' + mime + ';base64,' + btoa(bin));
+	}
+	abort() { this.readyState = 2; }
+}
+FileReader.EMPTY = 0; FileReader.LOADING = 1; FileReader.DONE = 2;
 class FormData {
 	constructor(form, submitter) {
 		this._list = [];
@@ -6109,7 +6219,12 @@ class FormData {
 						this._list.push([name, o.value]);
 				continue;
 			}
-			if (t === 'file' || e.localName === 'fieldset' ||
+			if (t === 'file') {
+				for (const f of e.files)
+					this._list.push([name, f]);
+				continue;
+			}
+			if (e.localName === 'fieldset' ||
 			    e.localName === 'object' || e.localName === 'output')
 				continue;
 			this._list.push([name, e.value]);
@@ -8425,7 +8540,7 @@ const globals = {
 	DOMException, MessageChannel, MessagePort, DOMParser, XMLSerializer,
 	TreeWalker, NodeIterator: TreeWalker, Range,
 	NodeList: Array, HTMLCollection: Array, URL, URLSearchParams,
-	TextEncoder, TextDecoder, Blob, File, FormData, Headers, Request,
+	TextEncoder, TextDecoder, Blob, File, FileReader, DataTransfer, DragEvent, ClipboardEvent, FormData, Headers, Request,
 	ReadableStream, Worker,
 	Response, fetch, XMLHttpRequest, XMLHttpRequestEventTarget,
 	XMLHttpRequestUpload, AbortController, AbortSignal,

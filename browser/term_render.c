@@ -167,7 +167,9 @@ int term_renderer_load_font(TermRenderer *tr, const char *font_path) {
 	int init_sz = tr->font_size > 0 ? tr->font_size : OCTANT_DEFAULT_FONT_SIZE;
 	if (oct_load_ui_font(font_path, init_sz, &tr->override_font) == 0) {
 		tr->has_override_ttf = true;
+		snprintf(tr->override_font_path, sizeof(tr->override_font_path), "%s", font_path);
 		tr->text_mode = TERM_TEXT_OCTANT;
+		term_renderer_sync_soie_metrics(tr);
 		return 0;
 	}
 	tr->has_override_ttf = false;
@@ -185,13 +187,16 @@ void term_renderer_sync_soie_metrics(const TermRenderer *tr) {
 	if (tr->text_mode == TERM_TEXT_NATIVE) {
 		soie_fonts_cell_min((float)tr->cell_px_w, (float)tr->cell_px_h);
 		soie_fonts_scale(1.0f, 0.0f, 0.0f, 0.0f);
+		soie_fonts_override(NULL);
 	} else {
 		float sy = (tr->cell_px_h > 0) ? (4.0f / (float)tr->cell_px_h) : 0.5f;
 		float scale = (tr->font_scale > 0.1f) ? tr->font_scale : 1.0f;
 		float min_em = (float)OCTANT_MIN_FONT_SIZE / sy;
-		float fixed_em = (tr->font_size > 0) ? ((float)tr->font_size * scale / sy) : 0.0f;
+		float pz = (tr->page_zoom > 0.05f) ? tr->page_zoom : 1.0f;
+		float fixed_em = (tr->font_size > 0) ? ((float)tr->font_size * scale * pz / sy) : 0.0f;
 		soie_fonts_cell_min(0, 0);
 		soie_fonts_scale(scale, min_em, fixed_em, sy);
+		soie_fonts_override((tr->has_override_ttf && tr->override_font_path[0]) ? tr->override_font_path : NULL);
 	}
 }
 
@@ -712,7 +717,7 @@ static void overlay_octant_ttf_spans(
 		if ((sp->flags & SOIE_TEXT_ALIGN_RIGHT) || (dir == OCT_DIR_RTL && !(sp->flags & SOIE_TEXT_ALIGN_CENTER))) {
 			int tw = oct_get_text_width(font, sp->utf8, fsz, bold, italic, uline, strike);
 			double right_px = (double)(sp->x + sp->w) * sx;
-			if (right_px > (double)cx1) right_px = (double)cx1;
+			if (right_px > (double)cx1 && sp->x + sp->w <= sp->clip[2] + 2.0f) right_px = (double)cx1;
 			if (tw > 0)
 				ox = right_px - (double)tw;
 		} else if (sp->flags & SOIE_TEXT_ALIGN_CENTER) {
@@ -724,7 +729,7 @@ static void overlay_octant_ttf_spans(
 		if (ox < (double)cx0 && sp->x >= sp->clip[0] - 2.0f) ox = (double)cx0;
 
 		double oy = (double)sp->y * sy - (double)asc;
-		if (oy < 0.0) oy = 0.0;
+		/* keep negative oy for scrolled-off top lines; by0/py0 clip safely */
 
 		uint8_t bg_sample[3], fg_blend[3];
 		int sc = (int)floorf((sp->x + sp->w * 0.5f) / (float)tr->cell_px_w);

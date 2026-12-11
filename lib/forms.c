@@ -494,17 +494,26 @@ void paint_control(struct canvas *c, const struct box *b)
 		return;
 	}
 	if (n->tag == TAG_INPUT && type && ascii_ieq(type, "file")) {
-		/* its button, then what is chosen: nothing here */
 		static const unsigned char face[4] = { 233, 233, 237, 255 },
 			edge[4] = { 143, 143, 157, 255 };
 		static const char label[] = "Browse\xe2\x80\xa6";
 		static const char none[] = "No file selected.";
+		const char *val = soie_element_get_attr(n, "value");
+		const char *shown = none;
 		float bw = text_width(st, label, sizeof(label) - 1) + 10;
 
+		if (val && *val) {
+			const char *p = val, *s;
+			for (s = val; *s; s++)
+				if (*s == '/' || *s == '\\')
+					p = s + 1;
+			if (*p)
+				shown = p;
+		}
 		fill_round(c, b->x, b->y, bw, b->h, 4, edge);
 		fill_round(c, b->x + 1, b->y + 1, bw - 2, b->h - 2, 3, face);
 		paint_text(c, st, label, sizeof(label) - 1, b->x + 5, base);
-		paint_text(c, st, none, sizeof(none) - 1, b->x + bw + 5, base);
+		paint_text(c, st, shown, strlen(shown), b->x + bw + 5, base);
 		return;
 	}
 	if (n->tag == TAG_SELECT && (soie_element_get_attr(n, "multiple") ||

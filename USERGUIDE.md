@@ -189,7 +189,11 @@ Shortcuts are cleanly split into **universal standard browser shortcuts** (`Ctrl
 | `Ctrl+R` / `F5` / `[R]` | Reload current page |
 | `Ctrl+F` or `/` | Open Find Bar (`Enter`: next match, `F3` / `Shift+Enter`: previous match, `Esc`: close) |
 | `Ctrl+D` | Toggle Downloads Manager (`Up`/`Down` select, `x` cancel active download, `Esc` close) |
-| `Ctrl+S` | Toggle Bookmark for the current page |
+| `Ctrl+O` | Open Local File using the native TUI File Browser |
+| `Ctrl+S` | Save Page As (serialized HTML) using the native TUI File Browser |
+| `F7` or `Alt+Shift+M` | Open Context Menu at pointer or focused element (same as right-click) |
+| `Alt+Shift+F` | Drop / Upload File Here (fires `dragenter`/`dragover`/`drop` or attaches to `<input type="file">`) |
+| `Alt+Shift+B` | Toggle Bookmark for the current page |
 | `Ctrl+K` | Open Bookmarks page (`tgs:bookmarks`) |
 | `Ctrl+H` | Open Browsing History page (`tgs:history`) |
 | `F12` | Open built-in Settings page (`about:settings`) |
@@ -227,6 +231,31 @@ Shortcuts are cleanly split into **universal standard browser shortcuts** (`Ctrl
 | **Middle Click** | Opens link under cursor in a background tab |
 | **Right Click** | Opens context menu (Open Link/Image in New Tab, Copy Link/Image URL, Copy Selection, Paste, Cut, Back, Forward, Reload, Bookmark Page, Save Debug Dump) |
 | **Scroll Wheel** | Smooth burst-coalesced vertical scrolling |
+
+
+### D. Built-In Native TUI File Browser (Upload, Drag & Drop, Open & Save As)
+
+TGS includes a lightweight, native-font English TUI modal file browser (`browser/file_browser.c`) styled to match the active Dark/Light theme. It is used automatically for:
+
+1. **HTML & React/Vue File Uploads:**
+   * Clicking or pressing `Enter`/`Space` on `<input type="file">` opens the File Browser, displays the selected filename next to `Browse…`, and submits binary `multipart/form-data` natively in C99 (works even with `--no-scripts` / `NO_JS=1`).
+   * Hidden file inputs triggered by JavaScript (`input.click()` / `input.showPicker()` in React/Vue) open the same C99 File Browser and populate `input.files`, `new FormData(form)`, `FileReader`, and `input`/`change` events.
+2. **Drag & Drop Dropzones Without Forms (`Alt+Shift+F` or Context Menu → `Drop / Upload File Here...`):**
+   * Hover or focus any dropzone element (e.g., React/Vue `<div onDrop={...}>`) and trigger `Alt+Shift+F` or right-click / `F7` → **Drop / Upload File Here...**. TGS reads the chosen file in C99 and dispatches standard `dragenter` → `dragover` → `drop` events with `DataTransfer.files` (or directly attaches it if the target is an `<input type="file">`).
+3. **Downloads, Save Page As (`Ctrl+S`), Save Link As & Save Image As:**
+   * Opens the File Browser pre-filled with the **site-suggested filename** (from `Content-Disposition` or URL).
+   * You can navigate folders, click or press `Tab` to **Rename** the file, or confirm with `Enter` / `[Save]`.
+   * **Duplicate File Warning:** If the target file already exists, a warning bar appears with four actions: **`[O] Overwrite`**, **`[R] Rename`**, **`[A] Auto (<name>-1.<ext>)`**, and **`[Esc] Back`**.
+
+| File Browser Key / Mouse | Action |
+|---|---|
+| `Up` / `Down` / `PgUp` / `PgDn` / Wheel | Navigate directory entries |
+| `Enter` / Double-Click | Enter directory or confirm selected file |
+| `Tab` / Click Filename box | Switch focus between File List and Filename/Path input |
+| `Backspace` | Go to parent directory (`..`) |
+| `~` | Jump to `$HOME` directory |
+| `.` or `Ctrl+H` | Toggle hidden dotfiles (`.`) |
+| `Esc` / Click outside / `[Cancel]` | Cancel and return to page |
 
 ---
 

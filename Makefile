@@ -239,12 +239,15 @@ $(SHELL_OBJS): CPPFLAGS += $(shell $(PKG_CONFIG) --cflags $(SHELL_PKGS)) \
 browser/term_render.o: browser/term_render.c browser/term_render.h $(OCTANT_HEADERS) $(HEADERS)
 	$(CC) -std=c99 -O2 -Wall -Wextra -fPIC -Ilib $(OCTANT_CPPFLAGS) -c -o $@ $<
 
-browser/tgs.o: browser/tgs.c browser/term_render.h $(OCTANT_HEADERS) $(SHELL_HEADERS) $(HEADERS)
+browser/file_browser.o: browser/file_browser.c browser/file_browser.h $(OCTANT_HEADERS)
+	$(CC) -std=c99 -O2 -Wall -Wextra -fPIC $(OCTANT_CPPFLAGS) -c -o $@ $<
+
+browser/tgs.o: browser/tgs.c browser/term_render.h browser/file_browser.h $(OCTANT_HEADERS) $(SHELL_HEADERS) $(HEADERS)
 	$(CC) -std=c99 -O2 -Wall -Wextra -fPIC -Ilib -Ishell $(OCTANT_CPPFLAGS) -c -o $@ $<
 
-browser/tgs: browser/tgs.o browser/term_render.o $(SHELL_OBJS) \
+browser/tgs: browser/tgs.o browser/term_render.o browser/file_browser.o $(SHELL_OBJS) \
 	lib/libsoie.so.$(SOVERSION) liboctant/liboctant.a
-	$(CC) $(LDFLAGS) $(RPATH) -o $@ browser/tgs.o browser/term_render.o $(SHELL_OBJS) \
+	$(CC) $(LDFLAGS) $(RPATH) -o $@ browser/tgs.o browser/term_render.o browser/file_browser.o $(SHELL_OBJS) \
 		lib/libsoie.so.$(SOVERSION) liboctant/liboctant.a \
 		$(LIBS) $(OCTANT_LIBS) $(shell $(PKG_CONFIG) --libs $(SHELL_PKGS)) $(BROTLI_LIBS) -lpthread
 

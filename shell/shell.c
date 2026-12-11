@@ -115,6 +115,8 @@ struct shell {
 		int scroll;
 		struct res *res;
 		int nres;
+		struct { soie_node *el; char *path; } *uploads;
+		int nuploads;
 		char *user_css;		/* from the content extensions */
 		unsigned gen;		/* each load's, unique among the
 					 * shells: older jobs drop */
@@ -177,6 +179,7 @@ struct shell {
 	int scripts;		/* 0: no JavaScript */
 	char *pending_nav;	/* a script's navigation, done after it */
 	char *pending_open;	/* a script's new window, after it too */
+	char *drop_path;	/* temporary local path during shell_drop_file() */
 	int in_input;		/* in the user's click or key */
 	int hidden;		/* out of sight: shell_visible() */
 	soie_node *pressed;	/* the page's document while a button is
@@ -526,6 +529,11 @@ static void drop_resources(struct shell *s)
 	free(s->page.res);
 	s->page.res = NULL;
 	s->page.nres = 0;
+	for (i = 0; i < s->page.nuploads; i++)
+		free(s->page.uploads[i].path);
+	free(s->page.uploads);
+	s->page.uploads = NULL;
+	s->page.nuploads = 0;
 }
 
 /* DOM helpers */
@@ -767,6 +775,192 @@ static void js_download(void *data, const char *url, const char *name,
 	x = dl_new(s, NULL, url, h, type, (long long)len);
 	dl_end(x, *x->dest ? dl_write(x->dest, bytes, len) : "cancelled");
 }
+
+static const char *file_basename(const char *path)
+{
+	const char *p = path, *s;
+
+	if (!path)
+		return "";
+	for (s = path; *s; s++)
+		if (*s == '/' || *s == '\\')
+			p = s + 1;
+	return p;
+}
+
+static const char *guess_mime(const char *path)
+{
+	const char *dot = path ? strrchr(path, '.') : NULL;
+
+	if (!dot)
+		return "application/octet-stream";
+	if (!strcasecmp(dot, ".png")) return "image/png";
+	if (!strcasecmp(dot, ".jpg") || !strcasecmp(dot, ".jpeg")) return "image/jpeg";
+	if (!strcasecmp(dot, ".gif")) return "image/gif";
+	if (!strcasecmp(dot, ".webp")) return "image/webp";
+	if (!strcasecmp(dot, ".svg")) return "image/svg+xml";
+	if (!strcasecmp(dot, ".ico")) return "image/x-icon";
+	if (!strcasecmp(dot, ".bmp")) return "image/bmp";
+	if (!strcasecmp(dot, ".pdf")) return "application/pdf";
+	if (!strcasecmp(dot, ".txt") || !strcasecmp(dot, ".log")) return "text/plain";
+	if (!strcasecmp(dot, ".md")) return "text/markdown";
+	if (!strcasecmp(dot, ".html") || !strcasecmp(dot, ".htm")) return "text/html";
+	if (!strcasecmp(dot, ".css")) return "text/css";
+	if (!strcasecmp(dot, ".js") || !strcasecmp(dot, ".mjs")) return "application/javascript";
+	if (!strcasecmp(dot, ".json")) return "application/json";
+	if (!strcasecmp(dot, ".xml")) return "application/xml";
+	if (!strcasecmp(dot, ".csv")) return "text/csv";
+	if (!strcasecmp(dot, ".mp3")) return "audio/mpeg";
+	if (!strcasecmp(dot, ".wav")) return "audio/wav";
+	if (!strcasecmp(dot, ".ogg")) return "audio/ogg";
+	if (!strcasecmp(dot, ".mp4")) return "video/mp4";
+	if (!strcasecmp(dot, ".webm")) return "video/webm";
+	if (!strcasecmp(dot, ".zip")) return "application/zip";
+	if (!strcasecmp(dot, ".gz")) return "application/gzip";
+	if (!strcasecmp(dot, ".tar")) return "application/x-tar";
+	if (!strcasecmp(dot, ".ttf")) return "font/ttf";
+	if (!strcasecmp(dot, ".otf")) return "font/otf";
+	if (!strcasecmp(dot, ".woff2")) return "font/woff2";
+	return "application/octet-stream";
+}
+
+static void upload_set(struct shell *s, soie_node *el, const char *path)
+{
+	int i;
+	char fake[540];
+	const char *bn;
+
+	if (!s || !el || !path || !*path)
+		return;
+	for (i = 0; i < s->page.nuploads; i++) {
+		if (s->page.uploads[i].el == el) {
+			free(s->page.uploads[i].path);
+			s->page.uploads[i].path = strdup(path);
+			goto set_val;
+		}
+	}
+	s->page.uploads = realloc(s->page.uploads,
+		(size_t)(s->page.nuploads + 1) * sizeof(*s->page.uploads));
+	if (!s->page.uploads)
+		abort();
+	s->page.uploads[s->page.nuploads].el = el;
+	s->page.uploads[s->page.nuploads].path = strdup(path);
+	s->page.nuploads++;
+set_val:
+	bn = file_basename(path);
+	snprintf(fake, sizeof(fake), "C:\\fakepath\\%s", bn);
+	soie_element_set_attr(el, "value", fake);
+}
+
+static const char *upload_get(const struct shell *s, const soie_node *el)
+{
+	int i;
+
+	if (!s || !el)
+		return NULL;
+	for (i = 0; i < s->page.nuploads; i++)
+		if (s->page.uploads[i].el == el)
+			return s->page.uploads[i].path;
+	return NULL;
+}
+
+static int read_local_file_safe(const char *path, char *name, size_t name_sz,
+	char *mime, size_t mime_sz, void **bytes, size_t *len,
+	long long *mtime_ms)
+{
+	struct stat st;
+	FILE *f;
+	unsigned char *buf;
+	size_t n;
+	const size_t MAX_UPLOAD = 64u << 20;
+
+	if (!path || !*path || stat(path, &st) != 0 || !S_ISREG(st.st_mode))
+		return 0;
+	if ((size_t)st.st_size > MAX_UPLOAD)
+		return 0;
+	f = fopen(path, "rb");
+	if (!f)
+		return 0;
+	n = (size_t)st.st_size;
+	buf = malloc(n ? n : 1);
+	if (!buf) {
+		fclose(f);
+		return 0;
+	}
+	if (n > 0 && fread(buf, 1, n, f) != n) {
+		free(buf);
+		fclose(f);
+		return 0;
+	}
+	fclose(f);
+	if (name && name_sz)
+		snprintf(name, name_sz, "%s", file_basename(path));
+	if (mime && mime_sz)
+		snprintf(mime, mime_sz, "%s", guess_mime(path));
+	if (bytes)
+		*bytes = buf;
+	else
+		free(buf);
+	if (len)
+		*len = n;
+	if (mtime_ms)
+		*mtime_ms = (long long)st.st_mtime * 1000LL;
+	return 1;
+}
+
+static int pick_for_input(struct shell *s, soie_node *el)
+{
+	char path[4096] = "";
+	const char *accept;
+	int multiple;
+
+	if (!s || !el || !s->ui.pick_file)
+		return 0;
+	accept = soie_element_get_attr(el, "accept");
+	multiple = soie_element_get_attr(el, "multiple") != NULL;
+	if (!s->ui.pick_file(s->ui_data, accept, multiple, path, sizeof(path)) ||
+	    !*path)
+		return 0;
+	upload_set(s, el, path);
+	return 1;
+}
+
+static int js_pick_file(void *data, soie_node *el, const char *accept,
+	int multiple)
+{
+	struct shell *s = data;
+	char path[4096] = "";
+
+	if (!s || !s->ui.pick_file)
+		return 0;
+	if (!s->ui.pick_file(s->ui_data, accept, multiple, path, sizeof(path)) ||
+	    !*path)
+		return 0;
+	if (el)
+		upload_set(s, el, path);
+	else {
+		free(s->drop_path);
+		s->drop_path = strdup(path);
+	}
+	return 1;
+}
+
+static int js_read_file(void *data, soie_node *el, char *name, size_t name_sz,
+	char *mime, size_t mime_sz, void **bytes, size_t *len,
+	long long *mtime_ms)
+{
+	struct shell *s = data;
+	const char *path;
+
+	if (!s)
+		return 0;
+	path = el ? upload_get(s, el) : s->drop_path;
+	if (!path || !*path)
+		return 0;
+	return read_local_file_safe(path, name, name_sz, mime, mime_sz,
+		bytes, len, mtime_ms);
+}
+
 
 static void js_message(void *data, int kind, const char *text)
 {
@@ -1561,6 +1755,8 @@ static int auth_ask(struct shell *s, struct job *j)
 	return 1;
 }
 
+static void load_ex(struct shell *s, const char *url, const void *post,
+	size_t post_len, const char *headers, int push);
 static void load(struct shell *s, const char *url, const char *post,
 	int push);
 
@@ -1615,6 +1811,12 @@ static void auth_answer(struct shell *s, const char *post)
 
 static void load(struct shell *s, const char *url, const char *post, int push)
 {
+	load_ex(s, url, post, post ? strlen(post) : 0, NULL, push);
+}
+
+static void load_ex(struct shell *s, const char *url, const void *post,
+	size_t post_len, const char *headers, int push)
+{
 	int k;
 
 	debug(1, "load%s %s", post ? " (POST)" : "", url);
@@ -1630,7 +1832,7 @@ static void load(struct shell *s, const char *url, const char *post, int push)
 	}
 	if (settings_get() && settings_url(url)) {
 		int changed;
-		char *html = settings_page(post, &changed);
+		char *html = settings_page((const char *)post, &changed);
 
 		load_here(s, SETTINGS_URL, html);
 		free(html);
@@ -1639,7 +1841,7 @@ static void load(struct shell *s, const char *url, const char *post, int push)
 		return;
 	}
 	if (auth_url(url)) {
-		auth_answer(s, post);
+		auth_answer(s, (const char *)post);
 		return;
 	}
 	if ((k = scheme_of(url)) >= 0) {
@@ -1660,7 +1862,8 @@ static void load(struct shell *s, const char *url, const char *post, int push)
 			snprintf(d->path, sizeof(d->path), "%s/dl-XXXXXX", dir);
 		}
 		s->page_dl = d;
-		fetch_add(url, post, s->parent ? site_of(s) : NULL, K_DOC,
+		fetch_add_ex(url, post, post_len, headers,
+			s->parent ? site_of(s) : NULL, K_DOC,
 			s->page.gen, 1, s->private | (s->reload ? NET_RELOAD :
 			0) | s->nav_guard | s->frame_guard, d);
 		/* while the page comes, connections for its resources (not
@@ -1801,7 +2004,10 @@ static struct sdl *dl_new(struct shell *s, struct download *d,
 	x->told = -1;
 	dl_dir(dir, sizeof(dir));
 	dl_name(x->url, headers, name, sizeof(name));
-	dl_free_path(dir, name, x->dest, sizeof(x->dest));
+	if (s->ui.download)
+		snprintf(x->dest, sizeof(x->dest), "%s/%s", dir, name);
+	else
+		dl_free_path(dir, name, x->dest, sizeof(x->dest));
 	x->next = downloads;
 	downloads = x;
 	debug(1, "download %u: %s -> %s", x->id, x->url, x->dest);
@@ -2762,11 +2968,183 @@ static void collect(soie_node *n, soie_node *submitter, char **q, size_t *len)
 	}
 }
 
+
+struct mp_buf {
+	char *data;
+	size_t len, cap;
+};
+
+static void mp_add(struct mp_buf *b, const void *src, size_t n)
+{
+	if (!n)
+		return;
+	if (b->len + n + 1 > b->cap) {
+		size_t ncap = b->cap ? b->cap * 2 : 4096;
+		while (ncap < b->len + n + 1)
+			ncap *= 2;
+		b->data = realloc(b->data, ncap);
+		if (!b->data)
+			abort();
+		b->cap = ncap;
+	}
+	memcpy(b->data + b->len, src, n);
+	b->len += n;
+	b->data[b->len] = '\0';
+}
+
+static void mp_adds(struct mp_buf *b, const char *s)
+{
+	mp_add(b, s, strlen(s));
+}
+
+static void mp_add_esc(struct mp_buf *b, const char *s)
+{
+	for (; *s; s++) {
+		if (*s == '"') mp_adds(b, "%22");
+		else if (*s == '\r') mp_adds(b, "%0D");
+		else if (*s == '\n') mp_adds(b, "%0A");
+		else mp_add(b, s, 1);
+	}
+}
+
+static void mp_field(struct mp_buf *b, const char *bnd, const char *name,
+	const char *val)
+{
+	mp_adds(b, "--");
+	mp_adds(b, bnd);
+	mp_adds(b, "\r\nContent-Disposition: form-data; name=\"");
+	mp_add_esc(b, name);
+	mp_adds(b, "\"\r\n\r\n");
+	mp_adds(b, val ? val : "");
+	mp_adds(b, "\r\n");
+}
+
+static void mp_file(struct mp_buf *b, const char *bnd, const char *name,
+	const char *path)
+{
+	char fname[512] = "", mime[128] = "application/octet-stream";
+	void *bytes = NULL;
+	size_t flen = 0;
+
+	if (path && *path)
+		read_local_file_safe(path, fname, sizeof(fname), mime,
+			sizeof(mime), &bytes, &flen, NULL);
+	mp_adds(b, "--");
+	mp_adds(b, bnd);
+	mp_adds(b, "\r\nContent-Disposition: form-data; name=\"");
+	mp_add_esc(b, name);
+	mp_adds(b, "\"; filename=\"");
+	mp_add_esc(b, fname);
+	mp_adds(b, "\"\r\nContent-Type: ");
+	mp_adds(b, mime);
+	mp_adds(b, "\r\n\r\n");
+	if (bytes && flen > 0)
+		mp_add(b, bytes, flen);
+	mp_adds(b, "\r\n");
+	free(bytes);
+}
+
+static int form_has_upload(const struct shell *s, soie_node *n)
+{
+	soie_node *c;
+
+	for (c = soie_node_first_child(n); c; c = soie_node_next_sibling(c)) {
+		if (soie_node_get_type(c) != SOIE_ELEMENT)
+			continue;
+		if (!strcmp(soie_element_name(c), "input")) {
+			const char *t = soie_element_get_attr(c, "type");
+			if (t && !strcasecmp(t, "file") && upload_get(s, c))
+				return 1;
+		}
+		if (form_has_upload(s, c))
+			return 1;
+	}
+	return 0;
+}
+
+static void collect_mp(const struct shell *s, soie_node *n, soie_node *submitter,
+	struct mp_buf *b, const char *bnd)
+{
+	soie_node *c;
+	const char *tag, *name, *type, *v;
+
+	for (c = soie_node_first_child(n); c; c = soie_node_next_sibling(c)) {
+		if (soie_node_get_type(c) != SOIE_ELEMENT)
+			continue;
+		tag = soie_element_name(c);
+		name = soie_element_get_attr(c, "name");
+		if (name && !soie_element_get_attr(c, "disabled")) {
+			type = soie_element_get_attr(c, "type");
+			v = soie_element_get_attr(c, "value");
+			if (!strcmp(tag, "input")) {
+				if (type && (!strcasecmp(type, "checkbox") ||
+					     !strcasecmp(type, "radio"))) {
+					if (soie_element_get_attr(c, "checked"))
+						mp_field(b, bnd, name, v ? v : "on");
+				} else if (type && (!strcasecmp(type, "submit") ||
+						    !strcasecmp(type, "image") ||
+						    !strcasecmp(type, "button") ||
+						    !strcasecmp(type, "reset"))) {
+					if (c == submitter)
+						mp_field(b, bnd, name, v ? v : "");
+				} else if (type && !strcasecmp(type, "file")) {
+					mp_file(b, bnd, name, upload_get(s, c));
+				} else {
+					mp_field(b, bnd, name, v ? v : "");
+				}
+			} else if (!strcmp(tag, "button")) {
+				if (c == submitter)
+					mp_field(b, bnd, name, v ? v : "");
+			} else if (!strcmp(tag, "textarea")) {
+				if (v) {
+					mp_field(b, bnd, name, v);
+				} else {
+					size_t max = 4 << 20;
+					char *t = malloc(max);
+					if (t) {
+						*t = '\0';
+						text_of(c, t, max);
+						mp_field(b, bnd, name, t);
+						free(t);
+					}
+				}
+			} else if (!strcmp(tag, "select")) {
+				soie_node *o, *pick = NULL;
+				for (o = soie_node_first_child(c); o; ) {
+					if (soie_node_get_type(o) == SOIE_ELEMENT &&
+					    !strcmp(soie_element_name(o), "option") &&
+					    (!pick || soie_element_get_attr(o, "selected")))
+						pick = o;
+					if (soie_node_first_child(o) &&
+					    soie_node_get_type(o) == SOIE_ELEMENT &&
+					    strcmp(soie_element_name(o), "option")) {
+						o = soie_node_first_child(o);
+						continue;
+					}
+					while (o && o != c && !soie_node_next_sibling(o))
+						o = soie_node_parent(o);
+					o = o && o != c ? soie_node_next_sibling(o) : NULL;
+				}
+				if (pick) {
+					char t[1024] = "";
+					v = soie_element_get_attr(pick, "value");
+					if (!v)
+						text_of(pick, t, sizeof(t));
+					mp_field(b, bnd, name, v ? v : t);
+				}
+			}
+		}
+		if (strcmp(tag, "select") && strcmp(tag, "textarea"))
+			collect_mp(s, c, submitter, b, bnd);
+	}
+}
+
 static void submit(struct shell *s, soie_node *form, soie_node *submitter)
 {
-	const char *action, *method;
-	char *q, *abs, *url;
+	const char *action, *method, *enctype;
+	char *q = NULL, *abs, *url;
 	size_t len = 0;
+	int is_post, is_mp;
 
 	/* a sandboxed iframe's page sends none without allow-forms */
 	if (s->parent && !(s->sandbox & SB_FORMS)) {
@@ -2778,24 +3156,40 @@ static void submit(struct shell *s, soie_node *form, soie_node *submitter)
 		return;
 	action = soie_element_get_attr(form, "action");
 	method = soie_element_get_attr(form, "method");
-	q = calloc(1, 1);
-	collect(form, submitter, &q, &len);
+	enctype = soie_element_get_attr(form, "enctype");
+	is_post = method && !strcasecmp(method, "post");
+	is_mp = is_post && ((enctype && !strncasecmp(enctype, "multipart/form-data", 19)) ||
+		form_has_upload(s, form));
 	abs = soie_url_resolve(s->page.url, action && *action ? action :
 		s->page.url);
 	if (!abs || !scheme_allowed(s->page.url, abs)) {
 		debug(1, "not from this page: %s", abs ? abs : "a form");
 		free(abs);
-		free(q);
 		return;
 	}
-	if (method && !strcasecmp(method, "post")) {
-		/* a form that changes something (a router's settings):
-		 * guarded like the page's requests; links and GET forms
-		 * go anywhere, the user sees where they land */
+	if (is_mp) {
+		struct mp_buf mb = { NULL, 0, 0 };
+		char bnd[64], ct[128];
+		snprintf(bnd, sizeof(bnd), "----TgsFormBoundary%08lx%08lx",
+			(unsigned long)time(NULL), (unsigned long)(uintptr_t)form);
+		collect_mp(s, form, submitter, &mb, bnd);
+		mp_adds(&mb, "--");
+		mp_adds(&mb, bnd);
+		mp_adds(&mb, "--\r\n");
+		snprintf(ct, sizeof(ct), "Content-Type: multipart/form-data; boundary=%s\r\n", bnd);
+		s->nav_guard = page_flags(s) & ~SOIE_REQ_PRIVATE;
+		load_ex(s, abs, mb.data, mb.len, ct, 1);
+		s->nav_guard = 0;
+		free(mb.data);
+	} else if (is_post) {
+		q = calloc(1, 1);
+		collect(form, submitter, &q, &len);
 		s->nav_guard = page_flags(s) & ~SOIE_REQ_PRIVATE;
 		load(s, abs, q, 1);
 		s->nav_guard = 0;
 	} else {
+		q = calloc(1, 1);
+		collect(form, submitter, &q, &len);
 		size_t n = strcspn(abs, "?#");
 
 		url = malloc(n + len + 2);
@@ -3698,10 +4092,16 @@ static void pop_paint(struct shell *s, unsigned char *rgba, int stride,
 	iy0 = py + 1 > c[1] ? py + 1 : c[1];
 	ix1 = dx1 < c[2] ? dx1 : c[2];
 	iy1 = y1 - 1 < c[3] ? y1 - 1 : c[3];
-	if (ix0 < ix1 && iy0 < iy1)
+	if (ix0 < ix1 && iy0 < iy1) {
+		float pclip[4];
+		pclip[0] = (float)ix0; pclip[1] = (float)iy0;
+		pclip[2] = (float)ix1; pclip[3] = (float)iy1;
+		soie_push_text_offset((float)ix0, (float)iy0, pclip);
 		paint_doc(s, s->pop.doc, rgba + (size_t)iy0 * (size_t)stride +
 			(size_t)ix0 * 4, ix1 - ix0, iy1 - iy0, stride,
 			ix0 - px - 1, iy0 - py - 1 + s->pop.scroll);
+		soie_pop_text_offset();
+	}
 }
 
 /* The caret in text field n where the press at x, y is; Shift: the
@@ -3721,10 +4121,66 @@ static void field_click(struct shell *s, soie_node *n, int x, int y,
 	}
 }
 
+static int is_interactive_node(soie_node *n)
+{
+	for (; n; n = soie_node_parent(n)) {
+		const char *tag, *role;
+
+		if (soie_node_get_type(n) != SOIE_ELEMENT)
+			continue;
+		if (soie_element_get_attr(n, "disabled"))
+			return 0;
+		tag = soie_element_name(n);
+		if (!strcmp(tag, "a") && soie_element_get_attr(n, "href"))
+			return 1;
+		if (!strcmp(tag, "button") || !strcmp(tag, "input") ||
+		    !strcmp(tag, "select") || !strcmp(tag, "textarea") ||
+		    !strcmp(tag, "label") || !strcmp(tag, "summary") ||
+		    !strcmp(tag, "video") || !strcmp(tag, "audio"))
+			return 1;
+		if (soie_element_get_attr(n, "onclick") ||
+		    soie_element_get_attr(n, "tabindex"))
+			return 1;
+		role = soie_element_get_attr(n, "role");
+		if (role && (!strcasecmp(role, "button") ||
+		    !strcasecmp(role, "link") || !strcasecmp(role, "tab") ||
+		    !strcasecmp(role, "menuitem")))
+			return 1;
+	}
+	return 0;
+}
+
+static soie_node *hit_smart(struct shell *s, int x, int y, int *ox, int *oy)
+{
+	static const int dx[12] = { 0, 0, -2, 2, -2, 2, -2, 2, 0, 0, -4, 4 };
+	static const int dy[12] = { -3, 3, 0, 0, -3, -3, 3, 3, -5, 5, 0, 0 };
+	soie_node *n, *c;
+	int i;
+
+	if (ox) *ox = x;
+	if (oy) *oy = y;
+	if (!s || !s->page.doc)
+		return NULL;
+	n = soie_hit_test(s->page.doc, (float)x, (float)(y + s->page.scroll));
+	if (is_interactive_node(n))
+		return n;
+	for (i = 0; i < 12; i++) {
+		int tx = x + dx[i], ty = y + dy[i];
+		if (tx < 0 || ty < 0)
+			continue;
+		c = soie_hit_test(s->page.doc, (float)tx, (float)(ty + s->page.scroll));
+		if (c && c != n && is_interactive_node(c)) {
+			if (ox) *ox = tx;
+			if (oy) *oy = ty;
+			return c;
+		}
+	}
+	return n;
+}
+
 static void click(struct shell *s, int x, int y, int mods)
 {
-	soie_node *n = s->page.doc ? soie_hit_test(s->page.doc, (float)x,
-		(float)(y + s->page.scroll)) : NULL, *a, *form, *sm;
+	soie_node *n = hit_smart(s, x, y, &x, &y), *a, *form, *sm;
 	const char *t;
 	float cy = (float)y;
 	int md = 0;
@@ -3805,10 +4261,35 @@ static void click(struct shell *s, int x, int y, int mods)
 	form = form_of(n);
 	if (!strcmp(soie_element_name(n), "input")) {
 		t = soie_element_get_attr(n, "type");
+		if (t && !strcasecmp(t, "file") && !soie_element_get_attr(n, "disabled")) {
+			if (pick_for_input(s, n)) {
+				relayout(s);
+				changed(s, n);
+			}
+			return;
+		}
 		if (t && (!strcasecmp(t, "submit") || !strcasecmp(t, "image")) &&
 		    form) {
 			submit(s, form, n);
 			return;
+		}
+	}
+	if (!s->scripts && (a = ancestor(n, "label"))) {
+		soie_node *ctl = NULL;
+		const char *for_id = soie_element_get_attr(a, "for");
+		if (for_id && *for_id && s->page.doc)
+			ctl = find_id(s->page.doc, for_id);
+		else
+			ctl = find_tag(a, "input");
+		if (ctl && !strcmp(soie_element_name(ctl), "input")) {
+			t = soie_element_get_attr(ctl, "type");
+			if (t && !strcasecmp(t, "file") && !soie_element_get_attr(ctl, "disabled")) {
+				if (pick_for_input(s, ctl)) {
+					relayout(s);
+					changed(s, ctl);
+				}
+				return;
+			}
 		}
 	}
 	if (!strcmp(soie_element_name(n), "select")) {
@@ -4128,6 +4609,18 @@ static int key_in(struct shell *s, const char *key, const char *text, int mods)
 				after_scripts(s);
 				return 1;
 			}
+			if (fname && !strcmp(fname, "input")) {
+				const char *it = soie_element_get_attr(s->focus, "type");
+				if (it && !strcasecmp(it, "file") && !soie_element_get_attr(s->focus, "disabled")) {
+					if (!fire(s, s->focus, "click", 0, 0, NULL, mods) &&
+					    pick_for_input(s, s->focus)) {
+						relayout(s);
+						changed(s, s->focus);
+					}
+					after_scripts(s);
+					return 1;
+				}
+			}
 			if (fname && !strcmp(fname, "button")) {
 				const char *bt = soie_element_get_attr(s->focus, "type");
 				if (!fire(s, s->focus, "click", 0, 0, NULL, mods) && form &&
@@ -4342,8 +4835,7 @@ int shell_hover(struct shell *s, int x, int y, char *link, size_t size)
 	} else if ((f = frame_at(s, x, y, &kx, &ky))) {
 		return shell_hover(f->kid, kx, ky, link, size);
 	}
-	n = s->page.doc ? soie_hit_test(s->page.doc, (float)x,
-		(float)(y + s->page.scroll)) : NULL;
+	n = hit_smart(s, x, y, NULL, NULL);
 	r = is_text_control(n) ? SHELL_TEXT : SHELL_ARROW;
 	if ((a = ancestor(n, "a")) && soie_element_get_attr(a, "href")) {
 		char *abs = soie_url_resolve(s->page.url,
@@ -4371,8 +4863,7 @@ int shell_hit(struct shell *s, int x, int y, char *link, char *image,
 
 	if ((f = frame_at(s, x, y, &kx, &ky)))
 		return shell_hit(f->kid, kx, ky, link, image, size);
-	n = s->page.doc ? soie_hit_test(s->page.doc, (float)x,
-		(float)(y + s->page.scroll)) : NULL;
+	n = hit_smart(s, x, y, NULL, NULL);
 
 	*link = *image = '\0';
 	if ((a = ancestor(n, "a")) && (v = soie_element_get_attr(a, "href")) &&
@@ -5387,6 +5878,8 @@ struct shell *shell_new(const struct shell_ui *ui, void *data, int js)
 	s->host.request = page_request;
 	s->host.navigate = js_navigate;
 	s->host.download = js_download;
+	s->host.pick_file = js_pick_file;
+	s->host.read_file = js_read_file;
 	s->host.message = js_message;
 	s->host.viewport = js_viewport;
 	s->host.scroll = js_scroll;
@@ -5439,6 +5932,7 @@ void shell_free(struct shell *s)
 	job_free(s->deferred);
 	free(s->pending_nav);
 	free(s->pending_open);
+	free(s->drop_path);
 	free(s->refresh_url);
 	auth_forget(s);
 	free(s->found.text);
@@ -5985,4 +6479,97 @@ int shell_focus_rect(struct shell *s, float out_rect[4])
 int shell_has_focus(struct shell *s)
 {
 	return s && s->focus != NULL;
+}
+
+
+int shell_save_page(struct shell *s, const char *path)
+{
+	char *html;
+	size_t hl = 0;
+	FILE *f;
+	int ok = 0;
+
+	if (!s || !s->page.doc || !path || !*path)
+		return -1;
+	html = soie_node_serialize(s->page.doc, 1, &hl);
+	f = fopen(path, "wb");
+	if (!f) {
+		free(html);
+		return -1;
+	}
+	if (hl > 0 && html)
+		ok = (fwrite(html, 1, hl, f) == hl) ? 0 : -1;
+	if (fclose(f) != 0)
+		ok = -1;
+	free(html);
+	return ok;
+}
+
+void shell_download_url(struct shell *s, const char *url)
+{
+	const char *dir;
+	struct download *d = NULL;
+	struct sdl *x;
+	struct res *r;
+
+	if (!s || !url || !*url)
+		return;
+	if (!scheme_allowed(s->page.url, url))
+		return;
+	r = res_find(s, url);
+	if (r && r->state == R_DONE && r->data) {
+		x = dl_new(s, NULL, url, r->headers, "", (long long)r->len);
+		dl_end(x, *x->dest ? dl_write(x->dest, r->data, r->len) : "cancelled");
+		return;
+	}
+	dir = debug_dir();
+	if (dir && (d = calloc(1, sizeof(*d)))) {
+		d->fd = -1;
+		snprintf(d->path, sizeof(d->path), "%s/dl-XXXXXX", dir);
+	}
+	x = dl_new(s, d, url, NULL, "", -1);
+	if (!*x->dest) {
+		dl_end(x, "cancelled");
+		free(d);
+		return;
+	}
+	fetch_add(url, NULL, s->page.url, K_DOC, 0, 1, s->private, d);
+}
+
+int shell_drop_file(struct shell *s, int x, int y, const char *path)
+{
+	soie_node *n, *inp = NULL;
+
+	if (!s || !s->page.doc || !path || !*path)
+		return 0;
+	n = soie_hit_test(s->page.doc, (float)x, (float)(y + s->page.scroll));
+	if (!n)
+		n = s->focus;
+	if (!n)
+		n = find_tag(s->page.doc, "body");
+	if (!n)
+		n = s->page.doc;
+
+	if (soie_node_get_type(n) == SOIE_ELEMENT && !strcmp(soie_element_name(n), "input")) {
+		const char *t = soie_element_get_attr(n, "type");
+		if (t && !strcasecmp(t, "file") && !soie_element_get_attr(n, "disabled"))
+			inp = n;
+	}
+	if (inp) {
+		upload_set(s, inp, path);
+		relayout(s);
+		changed(s, inp);
+		after_scripts(s);
+		return 1;
+	}
+
+	free(s->drop_path);
+	s->drop_path = strdup(path);
+	fire(s, n, "dragenter", (float)x, (float)y, NULL, 0);
+	fire(s, n, "dragover", (float)x, (float)y, NULL, 0);
+	fire(s, n, "drop", (float)x, (float)y, NULL, 0);
+	free(s->drop_path);
+	s->drop_path = NULL;
+	after_scripts(s);
+	return 1;
 }

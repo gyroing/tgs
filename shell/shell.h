@@ -46,6 +46,8 @@ struct shell_ui {
 	/* about:settings changed them: apply shell_settings() again
 	 * (zoom, colours) */
 	void (*settings)(void *data);
+	int (*pick_file)(void *data, const char *accept, int multiple,
+		char *out, size_t size);
 };
 
 /* Load the extensions, start the fetch threads, once; returns the
@@ -260,5 +262,8 @@ int shell_render_png(shell *s, const char *url, const char *path);
 int shell_dump(shell *s, char *path, size_t size);
 /* Run the file $SOIE_DEBUG_JS names in the page. */
 int shell_debug_js(shell *s);
+int shell_save_page(shell *s, const char *path);
+void shell_download_url(shell *s, const char *url);
+int shell_drop_file(shell *s, int x, int y, const char *path);
 
 #endif

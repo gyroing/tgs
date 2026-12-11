@@ -8,6 +8,58 @@
 
 ---
 
+## Screenshots (Termux — Click Any Thumbnail to Enlarge)
+
+Captured live inside **Termux** on Android using `font_octant/4x8-octant.ttf` across **TrueColor Octant**, **1-Bit Monochrome**, **Dark/Light themes**, and multiple **Zoom / Reflow** scales. Click any small preview to open the full-resolution screenshot.
+
+<table>
+  <tr>
+    <td align="center"><a href="docs/screenshots/termux-01.jpg"><img src="docs/screenshots/termux-01.jpg" width="180" alt="TGS Termux Screenshot 01 (Dark, TrueColor Octant)"/></a><br/><sub>#01 · Dark · TrueColor Octant</sub></td>
+    <td align="center"><a href="docs/screenshots/termux-08.jpg"><img src="docs/screenshots/termux-08.jpg" width="180" alt="TGS Termux Screenshot 08 (Dark, TrueColor Octant)"/></a><br/><sub>#08 · Dark · TrueColor Octant</sub></td>
+    <td align="center"><a href="docs/screenshots/termux-09.jpg"><img src="docs/screenshots/termux-09.jpg" width="180" alt="TGS Termux Screenshot 09 (Light, 1-Bit / Monochrome)"/></a><br/><sub>#09 · Light · 1-Bit / Monochrome</sub></td>
+    <td align="center"><a href="docs/screenshots/termux-12.jpg"><img src="docs/screenshots/termux-12.jpg" width="180" alt="TGS Termux Screenshot 12 (Dark, TrueColor Octant)"/></a><br/><sub>#12 · Dark · TrueColor Octant</sub></td>
+  </tr>
+  <tr>
+    <td align="center"><a href="docs/screenshots/termux-16.jpg"><img src="docs/screenshots/termux-16.jpg" width="180" alt="TGS Termux Screenshot 16 (Dark, 1-Bit / Monochrome)"/></a><br/><sub>#16 · Dark · 1-Bit / Monochrome</sub></td>
+    <td align="center"><a href="docs/screenshots/termux-19.jpg"><img src="docs/screenshots/termux-19.jpg" width="180" alt="TGS Termux Screenshot 19 (Light, TrueColor Octant)"/></a><br/><sub>#19 · Light · TrueColor Octant</sub></td>
+    <td align="center"><a href="docs/screenshots/termux-21.jpg"><img src="docs/screenshots/termux-21.jpg" width="180" alt="TGS Termux Screenshot 21 (Light, TrueColor Octant)"/></a><br/><sub>#21 · Light · TrueColor Octant</sub></td>
+    <td align="center"><a href="docs/screenshots/termux-22.jpg"><img src="docs/screenshots/termux-22.jpg" width="180" alt="TGS Termux Screenshot 22 (Light, TrueColor Octant)"/></a><br/><sub>#22 · Light · TrueColor Octant</sub></td>
+  </tr>
+</table>
+
+<details>
+<summary><strong>View all 23 screenshots (additional render modes, 1-bit presets & zoom levels)</strong></summary>
+
+<table>
+  <tr>
+    <td align="center"><a href="docs/screenshots/termux-02.jpg"><img src="docs/screenshots/termux-02.jpg" width="170" alt="TGS Termux Screenshot 02 (Dark, TrueColor Octant)"/></a><br/><sub>#02 · Dark · TrueColor Octant</sub></td>
+    <td align="center"><a href="docs/screenshots/termux-03.jpg"><img src="docs/screenshots/termux-03.jpg" width="170" alt="TGS Termux Screenshot 03 (Dark, TrueColor Octant)"/></a><br/><sub>#03 · Dark · TrueColor Octant</sub></td>
+    <td align="center"><a href="docs/screenshots/termux-04.jpg"><img src="docs/screenshots/termux-04.jpg" width="170" alt="TGS Termux Screenshot 04 (Dark, 1-Bit / Monochrome)"/></a><br/><sub>#04 · Dark · 1-Bit / Monochrome</sub></td>
+    <td align="center"><a href="docs/screenshots/termux-05.jpg"><img src="docs/screenshots/termux-05.jpg" width="170" alt="TGS Termux Screenshot 05 (Dark, TrueColor Octant)"/></a><br/><sub>#05 · Dark · TrueColor Octant</sub></td>
+  </tr>
+  <tr>
+    <td align="center"><a href="docs/screenshots/termux-06.jpg"><img src="docs/screenshots/termux-06.jpg" width="170" alt="TGS Termux Screenshot 06 (Dark, TrueColor Octant)"/></a><br/><sub>#06 · Dark · TrueColor Octant</sub></td>
+    <td align="center"><a href="docs/screenshots/termux-07.jpg"><img src="docs/screenshots/termux-07.jpg" width="170" alt="TGS Termux Screenshot 07 (Dark, TrueColor Octant)"/></a><br/><sub>#07 · Dark · TrueColor Octant</sub></td>
+    <td align="center"><a href="docs/screenshots/termux-10.jpg"><img src="docs/screenshots/termux-10.jpg" width="170" alt="TGS Termux Screenshot 10 (Light, 1-Bit / Monochrome)"/></a><br/><sub>#10 · Light · 1-Bit / Monochrome</sub></td>
+    <td align="center"><a href="docs/screenshots/termux-11.jpg"><img src="docs/screenshots/termux-11.jpg" width="170" alt="TGS Termux Screenshot 11 (Dark, TrueColor Octant)"/></a><br/><sub>#11 · Dark · TrueColor Octant</sub></td>
+  </tr>
+  <tr>
+    <td align="center"><a href="docs/screenshots/termux-13.jpg"><img src="docs/screenshots/termux-13.jpg" width="170" alt="TGS Termux Screenshot 13 (Dark, TrueColor Octant)"/></a><br/><sub>#13 · Dark · TrueColor Octant</sub></td>
+    <td align="center"><a href="docs/screenshots/termux-14.jpg"><img src="docs/screenshots/termux-14.jpg" width="170" alt="TGS Termux Screenshot 14 (Dark, TrueColor Octant)"/></a><br/><sub>#14 · Dark · TrueColor Octant</sub></td>
+    <td align="center"><a href="docs/screenshots/termux-15.jpg"><img src="docs/screenshots/termux-15.jpg" width="170" alt="TGS Termux Screenshot 15 (Dark, TrueColor Octant)"/></a><br/><sub>#15 · Dark · TrueColor Octant</sub></td>
+    <td align="center"><a href="docs/screenshots/termux-17.jpg"><img src="docs/screenshots/termux-17.jpg" width="170" alt="TGS Termux Screenshot 17 (Dark, 1-Bit / Monochrome)"/></a><br/><sub>#17 · Dark · 1-Bit / Monochrome</sub></td>
+  </tr>
+  <tr>
+    <td align="center"><a href="docs/screenshots/termux-18.jpg"><img src="docs/screenshots/termux-18.jpg" width="170" alt="TGS Termux Screenshot 18 (Dark, 1-Bit / Monochrome)"/></a><br/><sub>#18 · Dark · 1-Bit / Monochrome</sub></td>
+    <td align="center"><a href="docs/screenshots/termux-20.jpg"><img src="docs/screenshots/termux-20.jpg" width="170" alt="TGS Termux Screenshot 20 (Light, TrueColor Octant)"/></a><br/><sub>#20 · Light · TrueColor Octant</sub></td>
+    <td align="center"><a href="docs/screenshots/termux-23.jpg"><img src="docs/screenshots/termux-23.jpg" width="170" alt="TGS Termux Screenshot 23 (Light, TrueColor Octant)"/></a><br/><sub>#23 · Light · TrueColor Octant</sub></td>
+  </tr>
+</table>
+
+</details>
+
+---
+
 ## ⚠️ Required: Unicode 16.0 Octant Terminal Font
 
 **TGS requires a terminal font that supports Unicode 16.0 Octant characters (`U+1CD00`–`U+1CDE5` + legacy block/quadrant/sextant characters).** Without an Octant-capable font configured in your terminal, images, video frames, and `OCT-TTF` text will render as missing-glyph boxes (`□`).
@@ -56,7 +108,8 @@ See **[font_octant/README.md](font_octant/README.md)** for full installation ste
 * **Full Terminal Browser UX Without Clutter:**
   * Multi-tab browsing via a compact clickable `[1/N]` pill + Tab Switcher (`Ctrl+E` / `F4`), plus Private Tabs (`Alt+Shift+N`).
   * Full mouse support: real-time hover URL & `[LINK]`/`[TEXT]` cursor, drag/double/triple-click text selection (mode-aware highlight in both `NATIVE` and `OCT-TTF`), middle-click open in new tab, and right-click context menu.
-  * Two-way clipboard (`Ctrl+C`/`X`/`V`/`A`, **OSC 52** system copy, **Bracketed Paste**), `Tab`/`Shift+Tab` focus cycling with a crisp dashed blue `#38BDF8` perimeter ring (`Space`/`Enter` plays/pauses focused `<video>`), Downloads Manager (`Ctrl+D`), persistent Bookmarks (`Ctrl+K`/`Ctrl+S`), persistent History (`Ctrl+H`), built-in Settings (`F12` / `about:settings`), smart User-Agent (`--ua auto`), and built-in multilingual IME (`EN / FA / AR / RU`, `Ctrl+Space` / `F2`).
+  * **Built-in Native TUI File Browser (Upload, Drag & Drop, Open & Save As):** Modal English native-font file picker matching TGS's Dark/Light theme for `<input type="file">` (pure-C99 `multipart/form-data` + QuickJS `input.files` / `FormData` / `FileReader` for React & Vue hidden pickers), **Drop / Upload File Here** (`Alt+Shift+F` or Context Menu for JS drag-and-drop dropzones), **Open Local File** (`Ctrl+O`), and **Save As / Downloads** (`Ctrl+S`, Save Link/Image As, or web downloads) with the **site-suggested filename**, inline **Rename**, and **duplicate-file warning** (`[O] Overwrite` / `[R] Rename` / `[A] Auto-name`).
+  * Two-way clipboard (`Ctrl+C`/`X`/`V`/`A`, **OSC 52** system copy, **Bracketed Paste**), keyboard-accessible Context Menu (`F7` / `Alt+Shift+M` or right-click), `Tab`/`Shift+Tab` focus cycling with a crisp dashed blue `#38BDF8` perimeter ring (`Space`/`Enter` plays/pauses focused `<video>`), Downloads Manager (`Ctrl+D`), persistent Bookmarks (`Ctrl+K` / `Alt+Shift+B`), persistent History (`Ctrl+H`), built-in Settings (`F12` / `about:settings`), smart User-Agent (`--ua auto`), and built-in multilingual IME (`EN / FA / AR / RU`, `Ctrl+Space` / `F2`).
 
 ---
 
@@ -102,8 +155,9 @@ pulseaudio --start 2>/dev/null || true
 | Category | Shortcuts |
 |---|---|
 | **Navigation & Tabs** | `Ctrl+L` / `F6` Address Bar · `Ctrl+T` New Tab · `Alt+Shift+N` Private Tab · `Ctrl+W` Close Tab · `Ctrl+E` / `F4` / `[1/N]` Tab Switcher · `Ctrl+Tab` Next Tab · `Ctrl+B`/`Ctrl+N` Back/Forward · `Ctrl+R`/`F5` Reload |
-| **Tools & Clipboard** | `Ctrl+F` / `/` Find · `Ctrl+D` Downloads · `Ctrl+K` / `Ctrl+S` Bookmarks / Save · `Ctrl+H` History · `F12` Settings · `Ctrl+C`/`X`/`V`/`A` Copy (OSC 52)/Cut/Paste/Select All · `Ctrl+Space`/`F2` IME (`EN/FA/AR/RU`) |
-| **Focus & Zoom** | `Tab` / `Shift+Tab` Focus Link/Input/Video (`Space`/`Enter` Click/Play) · `+`/`-`/`0` Zoom (Reflow) · `[`/`]` Font Scale (Reflow) · `Ctrl+Q` / `q` Quit |
+| **Files, Upload & Save** | `Ctrl+O` Open Local File · `Ctrl+S` Save Page As (File Browser) · `Alt+Shift+F` Drop / Upload File Here · `F7` / `Alt+Shift+M` / Right-Click Context Menu (Save Link/Image, Drop File) |
+| **Tools & Clipboard** | `Ctrl+F` / `/` Find · `Ctrl+D` Downloads · `Ctrl+K` / `Alt+Shift+B` Bookmarks / Toggle Bookmark · `Ctrl+H` History · `F12` Settings · `Ctrl+C`/`X`/`V`/`A` Copy (OSC 52)/Cut/Paste/Select All · `Ctrl+Space`/`F2` IME (`EN/FA/AR/RU`) |
+| **Focus & Zoom** | `Tab` / `Shift+Tab` Focus Link/Input/Video (`Space`/`Enter` Click/Play/Browse) · `+`/`-`/`0` Zoom (Reflow) · `[`/`]` Font Scale (Reflow) · `Ctrl+Q` / `q` Quit |
 | **Render Toggles (Safe)** | `Alt+Shift+T` / `F9` `NATIVE`↔`OCT-TTF` · `Alt+Shift+R` / `F8` Image Spec · `Alt+Shift+U` Cycle User-Agent · `Alt+Shift+D` Dark/Light · `Alt+Shift+P` Pinch Mode · `Alt+Shift+S` / `F10` Dumb-TTY Shaping |
 
 ---

@@ -13,7 +13,8 @@
 #include "net.h"
 
 struct job {
-	char *url, *post, *first_party;
+	char *url, *post, *headers, *first_party;
+	size_t post_len;
 	int kind;		/* the host's: what the bytes are for */
 	int flags;		/* SOIE_REQ_* */
 	unsigned gen;		/* the host's: which page asked */
@@ -31,6 +32,9 @@ int fetch_start(int threads);
 struct job *fetch_add(const char *url, const char *post,
 	const char *first_party, int kind, unsigned gen, int urgent,
 	int flags, struct download *dl);
+struct job *fetch_add_ex(const char *url, const void *post, size_t post_len,
+	const char *headers, const char *first_party, int kind, unsigned gen,
+	int urgent, int flags, struct download *dl);
 /* Open n connections to url's server ahead, for the resources of the
  * page it is loading (page generation gen): urgent, not reported. */
 void fetch_preconnect(const char *url, int n, unsigned gen);
