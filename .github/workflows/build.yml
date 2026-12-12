@@ -3,8 +3,12 @@ name: Multi-Platform Build & Test
 on:
   push:
     branches: [ main, master ]
+    tags: [ 'v*' ]
   pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   linux-ubuntu-wsl2:
@@ -36,10 +40,14 @@ jobs:
 
       - name: Build, test, and package
         run: |
+          PKG_VER=""
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            PKG_VER="VERSION=${GITHUB_REF_NAME#v}"
+          fi
           make info CC=${{ matrix.cc }}
           make -j$(nproc) CC=${{ matrix.cc }}
           make check CC=${{ matrix.cc }}
-          make package CC=${{ matrix.cc }} PKG_TAG=${{ matrix.pkg_tag }}
+          make package CC=${{ matrix.cc }} PKG_TAG=${{ matrix.pkg_tag }} $PKG_VER
 
       - name: Upload release tarball
         uses: actions/upload-artifact@v4
@@ -64,10 +72,14 @@ jobs:
 
       - name: Build, test, and package
         run: |
+          PKG_VER=""
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            PKG_VER="VERSION=${GITHUB_REF_NAME#v}"
+          fi
           make info
           make -j$(nproc)
           make check
-          make package PKG_TAG=linux-musl-x86_64
+          make package PKG_TAG=linux-musl-x86_64 $PKG_VER
 
       - name: Upload Alpine tarball
         uses: actions/upload-artifact@v4
@@ -128,13 +140,54 @@ jobs:
       - name: Build, test, and package
         run: |
           export PKG_CONFIG_PATH="$(brew --prefix)/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+          PKG_VER=""
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            PKG_VER="VERSION=${GITHUB_REF_NAME#v}"
+          fi
           make info
           make -j$(sysctl -n hw.ncpu)
           make check
-          make package PKG_TAG=macos-arm64
+          make package PKG_TAG=macos-arm64 $PKG_VER
 
       - name: Upload macOS tarball
         uses: actions/upload-artifact@v4
         with:
           name: tgs-macos-arm64
           path: dist/*.tar.gz
+
+  release:
+    name: Publish GitHub Release (${{ github.ref_name }})
+    needs:
+      - linux-ubuntu-wsl2
+      - linux-alpine-musl
+      - linux-fedora
+      - linux-minimal-offline
+      - macos-arm64
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download all release tarballs
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-assets
+          sha256sum *.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" release-assets/* --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" release-assets/* \
+              --title "TGS ${GITHUB_REF_NAME}" \
+              --generate-notes
+          fi
