@@ -9,7 +9,15 @@
  */
 #include <stdlib.h>
 #include <string.h>
-#include <decode.h>	/* pkg-config gives .../include/webp */
+#if defined(__has_include)
+#  if __has_include(<webp/decode.h>)
+#    include <webp/decode.h>
+#  else
+#    include <decode.h>
+#  endif
+#else
+#  include <webp/decode.h>
+#endif
 
 #include <soie/ext.h>
 

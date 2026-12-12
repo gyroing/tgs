@@ -166,8 +166,10 @@ int term_renderer_load_font(TermRenderer *tr, const char *font_path) {
 	oct_ttf_font_free(&tr->override_font);
 	int init_sz = tr->font_size > 0 ? tr->font_size : OCTANT_DEFAULT_FONT_SIZE;
 	if (oct_load_ui_font(font_path, init_sz, &tr->override_font) == 0) {
+		const char *resolved = (tr->override_font.path && tr->override_font.path[0])
+			? tr->override_font.path : font_path;
 		tr->has_override_ttf = true;
-		snprintf(tr->override_font_path, sizeof(tr->override_font_path), "%s", font_path);
+		snprintf(tr->override_font_path, sizeof(tr->override_font_path), "%s", resolved);
 		tr->text_mode = TERM_TEXT_OCTANT;
 		term_renderer_sync_soie_metrics(tr);
 		return 0;

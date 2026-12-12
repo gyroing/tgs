@@ -95,16 +95,16 @@ See **[font_octant/README.md](font_octant/README.md)** for full installation ste
 ## Key Features
 
 * **Dual Text Rendering Modes (`Alt+Shift+T` / `F9`):**
-  * **`NATIVE` (default):** Crisp text in your terminal's native font with proper RTL/LTR BiDi alignment.
-  * **`OCT-TTF`:** Renders pages with the browser's own `@font-face` and system TTF/OTF fonts via `FreeType + HarfBuzz + FriBidi` onto a 1-bit Octant canvas (`FT_LOAD_TARGET_MONO` for sharp small glyphs `<= 11px`).
-  * **True Layout Reflow:** Changing font scale (`[` / `]`) or page zoom (`+` / `-` / `0`) recalculates layout and breaks lines cleanly without clipping.
+  * **`NATIVE` (default):** Crisp text in your terminal's native font with paragraph-level RTL/LTR BiDi alignment, preserved even inside transformed containers and `background-clip: text` headings.
+  * **`OCT-TTF`:** Renders pages with the browser's own `@font-face` and system TTF/OTF fonts via `FreeType + HarfBuzz + FriBidi` onto a 1-bit Octant canvas (`FT_LOAD_TARGET_MONO` for sharp small glyphs `<= 11px`; `--font` accepts absolute, relative `./...`, and `~/...` paths).
+  * **True Layout Reflow & Flicker-Free Rendering:** Changing font scale (`[` / `]`), zoom (`+` / `-` / `0`), or terminal size recalculates layout without clipping; full paints overwrite every row cleanly (`\x1b[r;1H`, no `\x1b[2J` black flashes) and default to each website's own color scheme (toggle dark mode anytime with `--dark`, `SOIE_DARK=1`, `Alt+Shift+D`, or `F12`).
 * **Fast Video & Audio Playback (`ext/media.so`):**
-  * Multi-threaded FFmpeg decoding (`2..4` threads, `FRAME + SLICE`) with **Media Source Extensions (MSE)** support.
-  * Zero-allocation `2×2` integer RGBA-to-Octant dirty-rect compositor (`repaint == 2` repaints only the `<video>` rect) + differential ANSI output (**Cell-Diff**).
-  * Cross-platform **PulseAudio** (cached clock latency) or **ALSA**, plus direct playback of local `.webm`/`.mp4`/`.ogg`/`.mp3`/`.wav` files.
+  * Multi-threaded FFmpeg decoding (`2..4` threads, `FRAME + SLICE`) with **Media Source Extensions (MSE)** and SIMD-safe `SWS_BILINEAR` scaling across arbitrary zoom levels.
+  * Zero-allocation `2×2` integer RGBA-to-Octant dirty-rect compositor (`repaint == 2` repaints only the `<video>` rect with strict text/focus clipping for zero ghosting) + differential ANSI output (**Cell-Diff**).
+  * Cross-platform **PulseAudio** (cached clock latency), **ALSA**, or silent mode (`SOIE_AUDIO=none`), plus direct playback of local `.webm`/`.mp4`/`.ogg`/`.mp3`/`.wav` files.
 * **Embedded JavaScript (`ext/script.so` via QuickJS):**
-  * ES2023, DOM, Events, Fetch/XHR, Promises, Web Workers, `MutationObserver`, `IntersectionObserver`, `ResizeObserver`, `MediaSource`, `Shadow DOM`, and `localStorage`.
-  * Auto-fetched and patched on first `make` (skipped automatically if `vendor/quickjs` already exists), built with `-O1 -fno-strict-aliasing -fwrapv` and WeakMap safety guards for ARM64/Clang stability.
+  * ES2023, live `HTMLCollection` DOM APIs, spec-compliant `offsetParent` & `TreeWalker`, Events, Fetch/XHR, Promises, Web Workers, `MutationObserver`, `IntersectionObserver`, `ResizeObserver`, `MediaSource`, `Shadow DOM`, and `localStorage`.
+  * Adaptive JS tick pacing for heavy modern web apps (GitHub, Hugging Face, YouTube), auto-fetched and patched on first `make` (skipped if `vendor/quickjs` exists), compiled with `-O1 -fno-strict-aliasing -fwrapv`.
 * **Full Terminal Browser UX Without Clutter:**
   * Multi-tab browsing via a compact clickable `[1/N]` pill + Tab Switcher (`Ctrl+E` / `F4`), plus Private Tabs (`Alt+Shift+N`).
   * Full mouse support: real-time hover URL & `[LINK]`/`[TEXT]` cursor, drag/double/triple-click text selection (mode-aware highlight in both `NATIVE` and `OCT-TTF`), middle-click open in new tab, and right-click context menu.

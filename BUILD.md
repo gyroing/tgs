@@ -75,7 +75,7 @@ sudo apt-get install -y build-essential pkg-config git python3 \
     libfreetype-dev libharfbuzz-dev libfribidi-dev \
     libpng-dev libjpeg-dev libwebp-dev zlib1g-dev libbrotli-dev libgnutls28-dev \
     libavformat-dev libavcodec-dev libswscale-dev libswresample-dev libavutil-dev \
-    libpulse-dev fonts-dejavu fonts-noto-core
+    libpulse-dev
 
 make -j$(nproc)
 make check
@@ -85,9 +85,9 @@ make check
 Follow the [Alpine Linux (musl)](#4-linux--alpine-linux-musl-libc) section below; both `make` and `make check` work identically under WSL Alpine.
 
 ### WSL2 Tips
-* **Terminal:** Use **Windows Terminal** (supports 24-bit TrueColor `COLORTERM=truecolor`, Unicode 16 Octant characters, SGR mouse, and OSC 52 clipboard). Ensure a font with Unicode Symbols for Legacy Computing Supplement / Octants (or Cascadia Code / JetBrains Mono / Noto fallback) is selected.
-* **Audio:** Windows 11 WSL2 with **WSLg** exposes a built-in PulseAudio server automatically (`PULSE_SERVER`). On older WSL setups without WSLg audio, run with `SOIE_AUDIO=none ./browser/tgs ...` or build with `make AUDIO=none`.
-* **Persian/Arabic Fonts in `OCT-TTF`:** Install `fonts-noto-core` (or `fonts-vazirmatn`) in WSL so Soie resolves clean Arabic/Persian TTF faces automatically.
+* **Terminal:** Use **Windows Terminal** (24-bit TrueColor `COLORTERM=truecolor`, Unicode 16.0 Octants, SGR mouse, OSC 52 clipboard) with `font_octant/4x8-octant.ttf` or **Cascadia Code `2407.24+`**. No extra Linux font packages need to be installed inside WSL.
+* **Audio:** Windows 11 WSL2 with **WSLg** exposes a PulseAudio server automatically (`PULSE_SERVER`). On WSL setups without WSLg audio or if PulseAudio reports shared-memory (`shm`) errors, run with `SOIE_AUDIO=none ./browser/tgs ...` or build with `make AUDIO=none`.
+* **Custom TTF Font Override (`--font`):** Supports absolute, relative (`./...`, `../...`), and `~/...` paths directly.
 
 ---
 
@@ -148,7 +148,7 @@ make check
 ```
 
 ### macOS Notes
-* The `Makefile` automatically detects `Darwin`, sets `PREFIX` to `/opt/homebrew` (Apple Silicon) or `/usr/local` (Intel), uses `-Wl,-install_name,@loader_path/../lib/libsoie.so.0` and `-Wl,-rpath,@loader_path/../lib`, and resolves `libjpeg` and `libbrotlidec` via `pkg-config`.
+* The `Makefile` automatically detects `Darwin`, sets `PREFIX` to `/opt/homebrew` (Apple Silicon) or `/usr/local` (Intel), uses `-Wl,-install_name,@rpath/libsoie.so.0` and `-Wl,-rpath,@loader_path/../lib`, and resolves `libjpeg` and `libbrotlidec` via `pkg-config`.
 * `lib/font.c` automatically scans `/System/Library/Fonts`, `/Library/Fonts`, and `~/Library/Fonts`.
 * For audio playback on macOS via PulseAudio, run `brew services start pulseaudio` (or pass `SOIE_AUDIO=none` for silent video).
 
@@ -212,7 +212,7 @@ To build offline **with** JavaScript, place an unpacked QuickJS source tree in `
 | `PREFIX` | Auto (Termux usr, Homebrew, `/usr/local`, or `/usr`) | Installation prefix and default extension search directory (`$(PREFIX)/lib/soie/ext`). |
 | `DESTDIR` | Empty | Staging root directory for package managers (`make install DESTDIR=/tmp/pkg`). |
 | `CC` / `AR` / `PKG_CONFIG` | `cc` / `ar` / `pkg-config` | Toolchain overrides (e.g. `CC=clang`). |
-| `CFLAGS` / `LDFLAGS` | `-O2 -g` / empty | Compiler and linker flag overrides (QuickJS objects always compile with `-O1 -fno-strict-aliasing -fwrapv`). |
+| `CFLAGS` / `CPPFLAGS` / `LDFLAGS` | `-O2 -g` / auto / empty | Compiler, preprocessor, and linker flag overrides. Required flags (`-std=c99`, `-fPIC`, `-Ilib`, and `pkg-config`/`libwebp` include paths) are preserved automatically via `override`; QuickJS always compiles with `-O1 -fno-strict-aliasing -fwrapv`. |
 | `PKG_TAG` | `<os>-<arch>` (lowercase) | Custom architecture suffix for `make package`. |
 
 ---

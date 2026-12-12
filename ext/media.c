@@ -659,6 +659,8 @@ static void push_video(struct player *p, AVFrame *fr)
 	/* what a seek lands past is not shown */
 	if (ts != AV_NOPTS_VALUE && duration > 0 && pts + dur <= p->skip)
 		return;
+	if (fr->width <= 0 || fr->height <= 0 || fr->format < 0)
+		return;
 	fit(&nw, &nh);
 	if (!nw)
 		return;
@@ -688,19 +690,23 @@ static void push_video(struct player *p, AVFrame *fr)
 		fit(&w, &h);
 	}
 	pthread_mutex_unlock(&p->lock);
-	if (!w)
+	if (w <= 0 || h <= 0)
 		return;
+	if (w < 2) w = 2;
+	if (h < 2) h = 2;
 	p->sws = sws_getCachedContext(p->sws, fr->width, fr->height,
 		fr->format, w, h, bgra ? AV_PIX_FMT_BGRA : AV_PIX_FMT_RGBA,
-		SWS_FAST_BILINEAR, NULL, NULL, NULL);
+		SWS_BILINEAR, NULL, NULL, NULL);
 	if (!p->sws)
 		return;
 	if (f->rgba && (f->w != w || f->h != h)) {
 		free(f->rgba);
 		f->rgba = NULL;
+		f->w = f->h = 0;
 	}
+	/* SIMD tail guard for libswscale on arbitrary zoomed widths */
 	if (!f->rgba)
-		f->rgba = malloc((size_t)w * (size_t)h * 4);
+		f->rgba = malloc((size_t)w * (size_t)h * 4 + 64);
 	if (!f->rgba)
 		return;
 	f->w = w;

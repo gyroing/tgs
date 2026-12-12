@@ -5,12 +5,12 @@ Refactored from `octant1bit.c`, `octant_text_engine.c`, and `octant_editor.c` fo
 ## Modules
 
 - `include/octant_common.h` + `src/octant_common.c` (`liboctant_common.a`):
-  `OctByteBuf`, Unicode 16 Octant LUT, UTF-8 utilities, color quantization, and the unified **`OctCellGrid`** terminal compositor (mixes native terminal-font text + Unicode 16 Octant images in one viewport with SGR deduplication and DEC `?2026` synchronized updates).
+  `OctByteBuf`, Unicode 16 Octant LUT, UTF-8 utilities, color quantization, and the unified **`OctCellGrid`** terminal compositor (mixes native terminal-font text + Unicode 16 Octant images in one viewport with flicker-free full-row overwrites, Cell-Diff updates, SGR deduplication, and DEC `?2026` synchronized updates).
 - `include/octant_img.h` + `src/octant_img.c` (`liboctant_img.a`):
   Pure-C99 PNG/JPEG/BMP decoders, EXIF orientation, RGBA32 alpha-compositing over CSS backgrounds, all 12 Octant pipelines (`rgb2-fast/exact`, `lab-km`, `fs-err-16c`, `bayer-lin-16c`, `luma-1bit`, `clahe-stroke-1bit`), plus direct `oct_img_render_*_to_grid()`.
 - `include/octant_text.h` + `src/octant_text.c` (`liboctant_text.a`):
   - **Layer A (Zero dependencies):** Native terminal-font cell measurement, word wrapping (`oct_text_wrap_cells`), pure-C99 Persian/Arabic contextual shaping & RTL helper, and `oct_text_draw_native_box()`.
-  - **Layer B (`NO_TTF=0`):** Full FreeType + HarfBuzz + FriBidi proportional Octant TTF engine + `oct_canvas_blit_to_grid()`.
+  - **Layer B (`NO_TTF=0`):** Full FreeType + HarfBuzz + FriBidi proportional Octant TTF engine (`oct_load_ui_font()` supports absolute, relative, and `~/...` paths directly) + `oct_canvas_blit_to_grid()`.
 - `include/octant_edit.h` + `src/octant_edit.c` (`liboctant_edit.a`):
   Headless `OctEdDoc` (undo/redo, selection, UTF-8), built-in IME (`EN / FA ISIRI-9147 / AR / RU` + ZWNJ), POSIX raw terminal + CSI-u/SGR mouse decoder, and embeddable `OctEditWidget` (single-line & multi-line) rendering onto `OctCellGrid` or `OctantCanvas`.
 - `liboctant.a`: Combined archive for single-flag linking (`-loctant -lm`).

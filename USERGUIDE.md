@@ -15,14 +15,14 @@ Unlike headless-browser streamers or GUI toolkits, TGS (Text Graphic Soie) requi
 Every web page is parsed, styled, laid out, and rasterized directly into an in-memory RGBA buffer, then composited onto a unified terminal cell grid (`OctCellGrid`) using **Unicode 16 Octant (`2×4` sub-pixel)** characters and native terminal text, and emitted via differential ANSI escape sequences (**Cell-Diff** with DEC `?2026` synchronized updates).
 
 ### Core Architecture Components
-1. **Web Engine (`lib/libsoie.so.0`):** HTML5 tokenizer/treebuilder, CSS3 cascade/selectors/Flexbox/Grid/`@media`/`@font-face`/`calc()`/custom properties/`prefers-color-scheme`, SVG renderer, Canvas 2D, and native HTTP/HTTPS networking (`shell/` with GnuTLS, Gzip, Brotli, UA-partitioned disk cache, HTTP Basic Auth, and content blocking).
-2. **JavaScript Engine (`ext/script.so` — QuickJS):** ES2023 runtime with DOM, Events, Fetch/XHR, Promises, Web Workers, `MutationObserver`, `IntersectionObserver`, `ResizeObserver`, `MediaSource (MSE)`, `Shadow DOM`, and persistent `localStorage`. Compiled with `-O1 -fno-strict-aliasing -fwrapv` plus automated `WeakMap/WeakSet` primitive-key guards for ARM64/Clang stability.
+1. **Web Engine (`lib/libsoie.so.0`):** HTML5 tokenizer/treebuilder, CSS3 cascade/selectors/Flexbox (including §9.9.1 intrinsic column sizing with $O(1)$ memoization and safe `<dialog>`/modal centering)/Grid/`@media`/`@font-face`/`calc()`/custom properties/`prefers-color-scheme`, SVG renderer, Canvas 2D, and native HTTP/HTTPS networking (`shell/` with GnuTLS, Gzip, Brotli, UA-partitioned disk cache, HTTP Basic Auth, and content blocking).
+2. **JavaScript Engine (`ext/script.so` — QuickJS):** ES2023 runtime with live `HTMLCollection` DOM APIs, spec-compliant `offsetParent`/`TreeWalker`, Events, Fetch/XHR, Promises, Web Workers, `MutationObserver`, `IntersectionObserver`, `ResizeObserver`, `MediaSource (MSE)`, `Shadow DOM`, and persistent `localStorage`. Uses adaptive tick pacing and compiles with `-O1 -fno-strict-aliasing -fwrapv` plus automated `WeakMap/WeakSet` primitive-key guards for ARM64/Clang stability.
 3. **Terminal Graphics, Text & Editor (`liboctant/liboctant.a`):**
-   * **`NATIVE` text mode:** Crisp native terminal font rendering with exact RTL/LTR BiDi alignment and unbroken SGR runs per span.
-   * **`OCT-TTF` text mode:** Direct integration with Soie's resolved `@font-face` and system TTF/OTF fonts via `FreeType + HarfBuzz + FriBidi`, using `FT_LOAD_TARGET_MONO` for sharp small text (`<= 11px`).
-   * **True Reflow:** Changing font scale (`[` / `]`) or zoom (`+` / `-`) updates `soie_fonts_scale()` / `soie_fonts_cell_min()`, invalidates cached layout boxes (`fmetrics`), and reflows every line cleanly without left-edge clipping.
-   * **Zero-Alloc Video Compositor & Cell-Diff:** Specialized `2×2` integer box filter on `4×8` cells with zero per-frame `malloc`, paired with `oct_grid_render_ansi_diff()` to transmit only changed cells over the PTY.
-4. **Media & Audio (`ext/media.so` — FFmpeg + PulseAudio/ALSA):** Multi-threaded FFmpeg decoding (`2..4` threads, `FRAME + SLICE`), dirty-rect video repaints (`repaint == 2` via `shell_dirty()` + `shell_paint_rect()`), MSE streaming (YouTube & modern HTML5 players), direct local media playback (`.webm`, `.mp4`, `.ogg`, `.mp3`, `.wav`), and cross-platform **PulseAudio** (cached latency clock) or **ALSA** audio.
+   * **`NATIVE` text mode:** Crisp native terminal font rendering with paragraph-level RTL/LTR BiDi alignment, preserved inside transformed containers and `background-clip: text` headings.
+   * **`OCT-TTF` text mode:** Direct integration with Soie's resolved `@font-face` and system TTF/OTF fonts via `FreeType + HarfBuzz + FriBidi`, using `FT_LOAD_TARGET_MONO` for sharp small text (`<= 11px`); optional `--font` override supports absolute, relative (`./...`, `../...`), and `~/...` paths.
+   * **True Reflow & Flicker-Free Output:** Changing font scale (`[` / `]`), zoom (`+` / `-`), or terminal size consolidates into a single `shell_set_viewport()` relayout without clipping. Full paints overwrite every row cleanly (`\x1b[r;1H`, no `\x1b[2J` black boxes), while `SIGWINCH` bounce events self-heal automatically.
+   * **Zero-Alloc Video Compositor & Cell-Diff:** Specialized `2×2` integer box filter on `4×8` cells with zero per-frame `malloc`, strict dirty-rect text/focus clipping (zero ghosting), and `oct_grid_render_ansi_diff()` for video frames and pointer updates.
+4. **Media & Audio (`ext/media.so` — FFmpeg + PulseAudio/ALSA):** Multi-threaded FFmpeg decoding (`2..4` threads, `FRAME + SLICE`), SIMD-safe `SWS_BILINEAR` scaling across arbitrary zoomed dimensions, dirty-rect video repaints (`repaint == 2` via `shell_dirty()` + `shell_paint_rect()`), MSE streaming (YouTube & modern HTML5 players), direct local media playback (`.webm`, `.mp4`, `.ogg`, `.mp3`, `.wav`), and cross-platform **PulseAudio** (cached latency clock), **ALSA**, or silent (`SOIE_AUDIO=none`) output.
 5. **Other Dynamic Extensions:** `ext/webp.so` (WebP decoding), `ext/cookies.so` (persistent + private-tab cookie jars), and `ext/block.so` (host-based ad/tracker blocking).
 
 ---
@@ -67,7 +67,7 @@ make info    # Show detected platform, compiler, and optional libraries
 * `HARFBUZZ=0|1` — Toggle HarfBuzz shaping inside `libsoie` (auto-detected).
 * `QUICKJS_SRC=<dir>` / `QUICKJS=<prefix>` — Override QuickJS source path or system library prefix.
 * `PREFIX=<dir>` / `DESTDIR=<dir>` — Installation prefix (auto-detects Termux, Homebrew, BSD, Linux) and staging root.
-* `CC=<cc>` / `AR=<ar>` / `PKG_CONFIG=<pc>` / `CFLAGS=...` / `LDFLAGS=...` — Toolchain overrides.
+* `CC=<cc>` / `AR=<ar>` / `PKG_CONFIG=<pc>` / `CFLAGS=...` / `CPPFLAGS=...` / `LDFLAGS=...` — Toolchain overrides (required flags `-std=c99`, `-fPIC`, `-Ilib`, and `pkg-config`/`libwebp` include paths are preserved automatically via `override`).
 
 ---
 
@@ -81,15 +81,15 @@ Every environment variable recognized by `tgs`, `libsoie`, `shell`, `liboctant`,
 | `SOIE_UA_MODE` | `auto` | Unified User-Agent mode for HTTP headers and JS `navigator.userAgent`:<br>• `auto`: Desktop Firefox (`AD`) by default; switches automatically to Mobile (`AM`) when effective CSS width `< 300px`; uses `Soie/0.2` (`AS`) on `youtube.com`/`youtu.be` for full ShadyDOM/MSE compatibility.<br>• `desktop`: Desktop Firefox 128 (`D`).<br>• `mobile`: Mobile Firefox Android (`M`), preserving YouTube compatibility.<br>• `mobile-strict`: Force Mobile UA on all sites including YouTube.<br>• `soie`: Native `Mozilla/5.0 (X11; Linux) Soie/0.2` (`S`). |
 | `SOIE_USER_AGENT` | Unset | Custom User-Agent string (overrides `SOIE_UA_MODE`; displays `C` in status badge). |
 | `SOIE_VIEW_CSS_W` | Managed by `tgs` | Effective viewport CSS width in pixels used by `auto` UA mode to detect very narrow viewports (`< 300px`). |
-| `SOIE_DARK` | Auto | `1`: force `prefers-color-scheme: dark`. `0`: force light. Falls back to `COLORFGBG` when unset. |
-| `COLORFGBG` | Terminal env | `"fg;bg"` hint; if background index `< 7`, dark mode is auto-selected. |
+| `SOIE_DARK` | `0` (site default) | `1` / `true`: force `prefers-color-scheme: dark`. `0` / unset: respect the website's own default theme (light unless the site itself is dark). |
+| `SOIE_TERM_FIT` | `1` (set by `tgs`) | Keeps `<video>` elements and responsive layouts fitted inside the terminal viewport across zoom and pinch-zoom. |
 | `COLORTERM` | Terminal env | `truecolor` or `24bit` enables automatic 24-bit TrueColor (`rgb2-fast-24c`). |
 | `TERM` | Terminal env | Used for automatic 16/256/24-bit color depth detection. |
 
 ### Media, Audio & Network
 | Variable | Default | Description |
 |---|---|---|
-| `SOIE_AUDIO` | Auto | `none`: disable audio output (silent video playback). On ALSA builds, selects the ALSA device name (e.g. `default`, `hw:0,0`). |
+| `SOIE_AUDIO` | Auto | `none`: disable audio output (silent video playback; recommended on WSL if PulseAudio reports shared-memory errors). On PulseAudio/ALSA builds, selects the output device/sink name (e.g. `default`, `hw:0,0`). |
 | `SOIE_MEDIA_SLOW` | `0` | Artificial `N` ms delay per decoded video frame for testing frame-drop/keep-up behavior. |
 | `SOIE_SEARCH` | DuckDuckGo Lite | Search engine URL template containing `%s` used when typing keywords into the address bar (overridden by `about:settings`). |
 | `LANG` / `LC_ALL` / `LC_MESSAGES` | System locale | Determines the HTTP `Accept-Language` header. |
@@ -133,11 +133,11 @@ Every environment variable recognized by `tgs`, `libsoie`, `shell`, `liboctant`,
 | `--text-mode <m>` | `native` | Text renderer: `native` (terminal font) or `octant` (`OCT-TTF` browser font). |
 | `--mode <spec>` | `auto` (`rgb2-fast-24c`) | Octant image pipeline: `rgb2-fast-24c`, `rgb2-fast-256c`, `fs-err-16c`, `bayer-lin-16c`, `clahe-stroke-1bit`, `luma-1bit`, `lab-km-24c`, `rgb2-exact-24c`. |
 | `--cell <WxH>` | `4x8` | CSS pixels per terminal cell (e.g., `4x8` compact default, `8x16` wider view). |
-| `--font <path.ttf>` | Auto | Optional TTF/OTF override font in `OCT-TTF` mode. |
+| `--font <path.ttf>` | Auto | Optional TTF/OTF override font in `OCT-TTF` mode (supports absolute, relative `./...`, and `~/...` paths directly). |
 | `--font-size <px>` / `--size <px>` | `0` (follow CSS) | Force a fixed pixel font size in `OCT-TTF` mode. |
 | `--font-scale <mult>` | `1.0` | Font size multiplier in `OCT-TTF` mode (with full layout reflow). |
 | `--shape` / `--no-shape` | `--no-shape` | Enable/disable manual pure-C99 Arabic/Persian shaping in `NATIVE` mode (only for legacy terminals without native BiDi). |
-| `--dark` / `--light` | Auto | Force dark or light `prefers-color-scheme`. |
+| `--dark` / `--light` | Site default (light) | Force dark or light `prefers-color-scheme` (default follows each website's own theme). |
 | `--no-scripts` | Enabled | Disable JavaScript execution completely. |
 
 ### Headless ANSI Renderer: `./tools/tgs-render`
@@ -202,11 +202,11 @@ Shortcuts are cleanly split into **universal standard browser shortcuts** (`Ctrl
 | `Ctrl+V` | Paste from internal clipboard (OS paste also works automatically via **Bracketed Paste**) |
 | `Ctrl+A` | Select all text on the page or in the focused input (`Esc` clears selection) |
 | `Tab` / `Shift+Tab` | Move keyboard focus across links, buttons, inputs, and `<video>`/`<audio>` elements (drawn with a dashed blue `#38BDF8` perimeter ring and auto-scroll) |
-| `Space` / `Enter` | On focused `<video>`/`<audio>`: Play/Pause. On focused link/button: activate. Outside focused elements: `Space` pages down |
+| `Space` / `Enter` | On focused `<video>`/`<audio>`: Play/Pause. On focused link, button, `<summary>`, `role="button"`, or focusable widget: activate. Outside focused elements: `Space` pages down |
 | `Up`/`Down` · `j`/`k` · `PgUp`/`PgDn` · `Home`/`End` · `g`/`G` | Smooth page scrolling |
 | `+` (or `=`) / `-` / `0` | Zoom in / Zoom out (with true layout reflow) / Reset zoom & font scale to `100%` |
 | `[` / `]` | Decrease / Increase font size with **true layout reflow** (adjusts `OCT-TTF` font scale, or zoom in `NATIVE` mode) |
-| `Esc` | Dismiss overlays / leave URL or Find bar / clear selection / blur focused input |
+| `Esc` | Dismiss overlays / leave URL or Find bar / clear selection / dispatch `Escape` to page modals & dialogs before blurring focus |
 | `Ctrl+Q` or `q` (outside inputs) | Quit cleanly and restore terminal state |
 
 ### B. Safe Engine & Render Toggles (`Alt+Shift+<Key>` + `F`-key fallbacks)
@@ -225,7 +225,7 @@ Shortcuts are cleanly split into **universal standard browser shortcuts** (`Ctrl
 | Action | Behavior |
 |---|---|
 | **Hover (Mouse Move)** | Shows link target URL in bottom bar, `[LINK]`/`[TEXT]` cursor state, and subtle cell cursor highlight |
-| **Left Click** | Clicks links, buttons, video controls, inputs, and top-bar buttons (`[<]`, `[>]`, `[R]`, `[1/N]`, Address Bar) |
+| **Left Click** | Clicks links, buttons, video controls, inputs, and top-bar buttons (`[<]`, `[>]`, `[R]`, `[1/N]`, Address Bar — jumps cursor directly to URL end) |
 | **Click & Drag** | Selects page or input text with live blue selection highlight in both `NATIVE` and `OCT-TTF` modes |
 | **Double / Triple Click** | Selects word / selects paragraph |
 | **Middle Click** | Opens link under cursor in a background tab |
@@ -307,6 +307,12 @@ Example: `AS|JS+AV|OCT-TTF 115%|rgb2-fast-24c`
    ```sh
    ls -lt ~/.cache/soie/crash-*.txt | head -n 3
    tail -n 45 "$(ls -t ~/.cache/soie/crash-*.txt | head -n 1)"
+   ```
+5. **WSL / PulseAudio shared-memory (`shm`) warnings or headless playback:**
+   ```sh
+   SOIE_AUDIO=none ./browser/tgs [https://example.com](https://example.com)
+   # Or build without an audio daemon dependency:
+   make AUDIO=none
    ```
 
 ---

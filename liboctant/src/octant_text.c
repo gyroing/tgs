@@ -1085,18 +1085,37 @@ int oct_load_font_index(const char *path, long face_index, int size_opt, OctTTFF
 
 int oct_load_ui_font(const char *font_path, int size_opt, OctTTFFont *out_font) {
     if (!font_path || font_path[0] == '\0') return -1;
-    bool is_abs = (font_path[0] == '/');
-    bool has_fonts_prefix = (strncmp(font_path, "fonts/", 6) == 0 || strncmp(font_path, "fonts\\", 6) == 0);
-    if (!is_abs && !has_fonts_prefix) {
-        size_t n = strlen(font_path);
-        char *joined = (char *)malloc(6 + n + 2);
-        if (!joined) return -1;
-        snprintf(joined, 6 + n + 2, "fonts/%s", font_path);
-        int rc = oct_load_font(joined, size_opt, out_font);
-        free(joined);
-        return rc;
+    /* Expand leading ~/ and try exact path (relative or absolute) first */
+    const char *path = font_path;
+    char *expanded = NULL;
+    if (font_path[0] == '~' && (font_path[1] == '/' || font_path[1] == '\0')) {
+        const char *home = getenv("HOME");
+        if (home && home[0]) {
+            size_t hlen = strlen(home), rlen = strlen(font_path + 1);
+            expanded = (char *)malloc(hlen + rlen + 2);
+            if (!expanded) return -1;
+            snprintf(expanded, hlen + rlen + 2, "%s%s", home, font_path + 1);
+            path = expanded;
+        }
     }
-    return oct_load_font(font_path, size_opt, out_font);
+    int rc = oct_load_font(path, size_opt, out_font);
+    if (rc == 0) {
+        free(expanded);
+        return 0;
+    }
+    bool is_abs = (path[0] == '/');
+    bool has_fonts_prefix = (strncmp(path, "fonts/", 6) == 0 || strncmp(path, "fonts\\", 6) == 0);
+    if (!is_abs && !has_fonts_prefix) {
+        size_t n = strlen(path);
+        char *joined = (char *)malloc(6 + n + 2);
+        if (joined) {
+            snprintf(joined, 6 + n + 2, "fonts/%s", path);
+            rc = oct_load_font(joined, size_opt, out_font);
+            free(joined);
+        }
+    }
+    free(expanded);
+    return rc;
 }
 
 void oct_font_set_size(OctTTFFont *font, int size) {

@@ -29,7 +29,7 @@ IS_WSL := $(if $(or $(WSL_DISTRO_NAME),$(wildcard /proc/sys/fs/binfmt_misc/WSLIn
 ifeq ($(UNAME_S),Darwin)
   PREFIX ?= $(if $(wildcard /opt/homebrew/bin/brew),/opt/homebrew,/usr/local)
   SONAME_FLAG = -Wl,-install_name,@rpath/libsoie.so.$(SOVERSION)
-  CPPFLAGS += -D_DARWIN_C_SOURCE
+  override CPPFLAGS += -D_DARWIN_C_SOURCE
   RPATH = -Wl,-rpath,@loader_path/../lib
   DL_LIB =
   SCRIPT_OS_CFLAGS =
@@ -56,8 +56,8 @@ CC ?= cc
 AR ?= ar
 PKG_CONFIG ?= pkg-config
 CFLAGS ?= -O2 -g
-CFLAGS += -std=c99 -Wall -Wextra -pedantic -fPIC
-CPPFLAGS += -Ilib -Iliboctant/include
+override CFLAGS += -std=c99 -Wall -Wextra -pedantic -fPIC
+override CPPFLAGS += -Ilib -Iliboctant/include
 
 # Set NO_JS=1 to skip QuickJS fetch/build (e.g. completely offline builds)
 NO_JS ?= 0
@@ -66,9 +66,9 @@ HARFBUZZ ?= $(shell $(PKG_CONFIG) --exists harfbuzz && echo 1 || echo 0)
 FONT_PKGS = freetype2
 ifeq ($(HARFBUZZ),1)
 FONT_PKGS += harfbuzz
-CPPFLAGS += -DSOIE_HARFBUZZ
+override CPPFLAGS += -DSOIE_HARFBUZZ
 endif
-CPPFLAGS += $(shell $(PKG_CONFIG) --cflags $(FONT_PKGS))
+override CPPFLAGS += $(shell $(PKG_CONFIG) --cflags $(FONT_PKGS))
 
 # libjpeg (use pkg-config on Homebrew/BSD/modern distros, fall back to -ljpeg)
 ifeq ($(shell $(PKG_CONFIG) --exists libjpeg && echo y),y)
@@ -116,7 +116,7 @@ LIB_OBJS = lib/dom.o lib/dump.o lib/encoding.o lib/tokenizer.o \
 	lib/xml.o lib/canvas.o
 
 LIBS = $(shell $(PKG_CONFIG) --libs $(FONT_PKGS) libpng) $(JPEG_LIBS) -lm $(DL_LIB)
-CPPFLAGS += $(shell $(PKG_CONFIG) --cflags libpng) $(JPEG_CFLAGS)
+override CPPFLAGS += $(shell $(PKG_CONFIG) --cflags libpng) $(JPEG_CFLAGS)
 
 HEADERS = lib/soie/soie.h lib/soie/dom.h lib/soie/html.h lib/soie/style.h \
 	lib/soie/layout.h lib/soie/canvas.h lib/soie/ext.h
@@ -233,7 +233,7 @@ lib/ua-css.c: lib/ua.css
 	  echo '0 };'; } > $@
 
 $(SHELL_OBJS): $(SHELL_HEADERS) $(HEADERS)
-$(SHELL_OBJS): CPPFLAGS += $(shell $(PKG_CONFIG) --cflags $(SHELL_PKGS)) \
+$(SHELL_OBJS): override CPPFLAGS += $(shell $(PKG_CONFIG) --cflags $(SHELL_PKGS)) \
 	$(SHELL_EXTRA_CPPFLAGS) -DSOIE_EXT_DIR='"$(EXTDIR)"' $(BROTLI)
 
 browser/term_render.o: browser/term_render.c browser/term_render.h $(OCTANT_HEADERS) $(HEADERS)
@@ -259,7 +259,7 @@ tools/tgs-render: tools/tgs-render.o browser/term_render.o \
 	$(CC) $(LDFLAGS) -o $@ tools/tgs-render.o browser/term_render.o \
 		lib/libsoie.a liboctant/liboctant.a $(LIBS) $(OCTANT_LIBS)
 
-tools/soie-render.o: CPPFLAGS += -DSOIE_EXT_DIR='"$(EXTDIR)"'
+tools/soie-render.o: override CPPFLAGS += -DSOIE_EXT_DIR='"$(EXTDIR)"'
 tools/soie-render: tools/soie-render.o lib/libsoie.so.$(SOVERSION)
 	$(CC) $(LDFLAGS) $(RPATH) -o $@ tools/soie-render.o \
 		lib/libsoie.so.$(SOVERSION) $(LIBS)
@@ -269,9 +269,10 @@ ext/%.so: ext/%.c lib/libsoie.so.$(SOVERSION) $(HEADERS)
 		lib/libsoie.so.$(SOVERSION) $(EXT_LIBS)
 
 ext/cookies.so: EXT_LIBS = -lpthread
-ext/media.so: CPPFLAGS += $(shell $(PKG_CONFIG) --cflags $(FFMPEG_PKGS)) $(AUDIO_CFLAGS)
+ext/media.so: override CPPFLAGS += $(shell $(PKG_CONFIG) --cflags $(FFMPEG_PKGS)) $(AUDIO_CFLAGS)
 ext/media.so: EXT_LIBS = $(shell $(PKG_CONFIG) --libs $(FFMPEG_PKGS)) $(AUDIO_LIBS) -lpthread -lm
-ext/webp.so: CPPFLAGS += $(shell $(PKG_CONFIG) --cflags libwebp)
+WEBP_INCDIR := $(shell $(PKG_CONFIG) --variable=includedir libwebp 2>/dev/null)
+ext/webp.so: override CPPFLAGS += $(shell $(PKG_CONFIG) --cflags libwebp) $(if $(wildcard $(WEBP_INCDIR)/webp/decode.h),-I$(WEBP_INCDIR)/webp,$(if $(wildcard /usr/include/webp/decode.h),-I/usr/include/webp,))
 ext/webp.so: EXT_LIBS = $(shell $(PKG_CONFIG) --libs libwebp)
 
 # --- JavaScript Extension (QuickJS -> ext/script.so) ---
@@ -313,7 +314,7 @@ ext/script/dom-js.c: ext/script/dom.js $(filter-out -%,$(QJS_OBJS))
 	ASAN_OPTIONS=detect_leaks=0 ./ext/script/dom-bc $< > $@
 	rm -f ext/script/dom-bc
 
-ext/script/script.o: CPPFLAGS += -isystem $(QJS_INC) $(SCRIPT_OS_CFLAGS)
+ext/script/script.o: override CPPFLAGS += -isystem $(QJS_INC) $(SCRIPT_OS_CFLAGS)
 ext/script/script.o: $(wildcard $(QJS_INC)/quickjs.h)
 ext/script/script.o ext/script/dom-js.o: $(HEADERS)
 ext/script/script.o ext/script/digest.o: ext/script/digest.h
