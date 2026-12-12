@@ -730,13 +730,14 @@ int oct_grid_render_ansi(
             if (cell->flags & OCT_CELL_WIDE_CONT) continue;
 
             uint8_t style = cell->flags & STYLE_MASK;
-            bool plain_space = (cell->cp == ' ' && cell->comb_len == 0 &&
-                                (style & (OCT_CELL_UNDERLINE | OCT_CELL_STRIKE | OCT_CELL_INVERSE)) == 0);
+            bool bg_space = (cell->cp == ' ' && cell->comb_len == 0 &&
+                             (cell->flags & OCT_CELL_HAS_FG) == 0 &&
+                             (style & (OCT_CELL_UNDERLINE | OCT_CELL_STRIKE | OCT_CELL_INVERSE)) == 0);
             bool want_bg = (mode != OCT_COLOR_MONO) && ((cell->flags & OCT_CELL_HAS_BG) != 0);
-            /* Always give background spaces fg=bg so terminals never merge them into adjacent RTL BiDi runs */
+            /* Give pure background spaces fg=bg so terminals never merge them into adjacent RTL BiDi runs */
             bool want_fg = (mode != OCT_COLOR_MONO) &&
-                           (plain_space ? want_bg : ((cell->flags & OCT_CELL_HAS_FG) != 0));
-            const uint8_t *efg = plain_space ? cell->bg : cell->fg;
+                           (bg_space ? want_bg : ((cell->flags & OCT_CELL_HAS_FG) != 0));
+            const uint8_t *efg = bg_space ? cell->bg : cell->fg;
 
             uint32_t fcode = 0, bcode = 0;
             if (want_fg || want_bg) {
@@ -891,13 +892,14 @@ int oct_grid_render_ansi_diff(
             }
 
             uint8_t style = cell->flags & STYLE_MASK;
-            bool plain_space = (cell->cp == ' ' && cell->comb_len == 0 &&
-                                (style & (OCT_CELL_UNDERLINE | OCT_CELL_STRIKE | OCT_CELL_INVERSE)) == 0);
+            bool bg_space = (cell->cp == ' ' && cell->comb_len == 0 &&
+                             (cell->flags & OCT_CELL_HAS_FG) == 0 &&
+                             (style & (OCT_CELL_UNDERLINE | OCT_CELL_STRIKE | OCT_CELL_INVERSE)) == 0);
             bool want_bg = (mode != OCT_COLOR_MONO) && ((cell->flags & OCT_CELL_HAS_BG) != 0);
-            /* Always give background spaces fg=bg so terminals never merge them into adjacent RTL BiDi runs */
+            /* Give pure background spaces fg=bg so terminals never merge them into adjacent RTL BiDi runs */
             bool want_fg = (mode != OCT_COLOR_MONO) &&
-                           (plain_space ? want_bg : ((cell->flags & OCT_CELL_HAS_FG) != 0));
-            const uint8_t *efg = plain_space ? cell->bg : cell->fg;
+                           (bg_space ? want_bg : ((cell->flags & OCT_CELL_HAS_FG) != 0));
+            const uint8_t *efg = bg_space ? cell->bg : cell->fg;
 
             uint32_t fcode = 0, bcode = 0;
             if (want_fg || want_bg) {
