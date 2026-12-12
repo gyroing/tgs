@@ -235,7 +235,7 @@ static bool cell_is_selected(const TermRenderer *tr, int col, int row) {
 	return false;
 }
 
-static void draw_focus_dashed_outline_rgba(TermRenderer *tr) {
+static void draw_focus_dashed_outline_rgba(TermRenderer *tr, int rx0, int ry0, int rx1, int ry1) {
 	if (!tr || !tr->has_focus_rect || !tr->rgba_buf || tr->buf_w <= 0 || tr->buf_h <= 0)
 		return;
 	int x0 = (int)floorf(tr->focus_rect[0]) - 2;
@@ -248,26 +248,30 @@ static void draw_focus_dashed_outline_rgba(TermRenderer *tr) {
 	if (y1 > tr->buf_h) y1 = tr->buf_h;
 	if (x1 - x0 < 4 || y1 - y0 < 4)
 		return;
+	if (x1 <= rx0 || x0 >= rx1 || y1 <= ry0 || y0 >= ry1)
+		return;
 
 	static const uint8_t RING[4] = { 56, 189, 248, 255 }; /* Standard focus blue #38BDF8 */
 	size_t stride = (size_t)tr->buf_w * 4u;
 
 	for (int x = x0; x < x1; x++) {
-		if (((x - x0) / 4) & 1) continue;
+		if (x < rx0 || x >= rx1 || (((x - x0) / 4) & 1)) continue;
 		for (int t = 0; t < 2; t++) {
-			if (y0 + t < y1)
-				memcpy(tr->rgba_buf + (size_t)(y0 + t) * stride + (size_t)x * 4u, RING, 4);
-			if (y1 - 1 - t >= y0)
-				memcpy(tr->rgba_buf + (size_t)(y1 - 1 - t) * stride + (size_t)x * 4u, RING, 4);
+			int yt = y0 + t, yb = y1 - 1 - t;
+			if (yt < y1 && yt >= ry0 && yt < ry1)
+				memcpy(tr->rgba_buf + (size_t)yt * stride + (size_t)x * 4u, RING, 4);
+			if (yb >= y0 && yb >= ry0 && yb < ry1)
+				memcpy(tr->rgba_buf + (size_t)yb * stride + (size_t)x * 4u, RING, 4);
 		}
 	}
 	for (int y = y0; y < y1; y++) {
-		if (((y - y0) / 4) & 1) continue;
+		if (y < ry0 || y >= ry1 || (((y - y0) / 4) & 1)) continue;
 		for (int t = 0; t < 2; t++) {
-			if (x0 + t < x1)
-				memcpy(tr->rgba_buf + (size_t)y * stride + (size_t)(x0 + t) * 4u, RING, 4);
-			if (x1 - 1 - t >= x0)
-				memcpy(tr->rgba_buf + (size_t)y * stride + (size_t)(x1 - 1 - t) * 4u, RING, 4);
+			int xl = x0 + t, xr = x1 - 1 - t;
+			if (xl < x1 && xl >= rx0 && xl < rx1)
+				memcpy(tr->rgba_buf + (size_t)y * stride + (size_t)xl * 4u, RING, 4);
+			if (xr >= x0 && xr >= rx0 && xr < rx1)
+				memcpy(tr->rgba_buf + (size_t)y * stride + (size_t)xr * 4u, RING, 4);
 		}
 	}
 }
@@ -396,7 +400,8 @@ static void overlay_native_spans(
 	int dst_col,
 	int dst_row,
 	size_t cols,
-	size_t rows
+	size_t rows,
+	int lim_c0, int lim_r0, int lim_c1, int lim_r1
 ) {
 	float cw = (float)tr->cell_px_w;
 	float ch = (float)tr->cell_px_h;
@@ -416,6 +421,10 @@ static void overlay_native_spans(
 		int clip_r0 = (int)floorf(sp->clip[1] / ch);
 		int clip_r1 = (int)ceilf(sp->clip[3] / ch);
 
+		if (clip_c0 < lim_c0) clip_c0 = lim_c0;
+		if (clip_r0 < lim_r0) clip_r0 = lim_r0;
+		if (clip_c1 > lim_c1) clip_c1 = lim_c1;
+		if (clip_r1 > lim_r1) clip_r1 = lim_r1;
 		if (clip_c0 < 0) clip_c0 = 0;
 		if (clip_r0 < 0) clip_r0 = 0;
 		if (clip_c1 > (int)cols) clip_c1 = (int)cols;
@@ -466,8 +475,16 @@ static void overlay_native_spans(
 				c_start = box_c0 + (span_cols - text_cols) / 2;
 		}
 
-		if (c_start < clip_c0 && sp->x >= sp->clip[0] - cw * 1.5f)
-			c_start = clip_c0;
+		/* Never chop left side of mostly-visible / right-bounded spans (e.g. RTL/zoom overflow) */
+                if (c_start < clip_c0) {
+                        float vis_w = (sp->x + sp->w) - sp->clip[0];
+                        bool mostly_vis = (sp->w > 0.0f && vis_w >= sp->w * 0.35f &&
+                                           sp->x + sp->w <= sp->clip[2] + cw * 4.0f);
+                        bool fits_clip  = (text_cols <= clip_c1 - clip_c0 &&
+                                           sp->w > 0.0f && vis_w >= sp->w * 0.35f);
+                        if (sp->x >= sp->clip[0] - cw * 1.5f || mostly_vis || fits_clip)
+                                c_start = clip_c0;
+                }
 		if (c_start + text_cols > clip_c1 && sp->x + sp->w <= sp->clip[2] + cw * 1.5f) {
 			int shifted = clip_c1 - text_cols;
 			if (shifted >= clip_c0)
@@ -654,12 +671,13 @@ static void overlay_octant_ttf_spans(
 	int dst_col,
 	int dst_row,
 	size_t cols,
-	size_t rows
+	size_t rows,
+	int lim_c0, int lim_r0, int lim_c1, int lim_r1
 ) {
 	if (tr->txt_canvas.cols != cols || tr->txt_canvas.rows != rows) {
 		oct_canvas_free(&tr->txt_canvas);
 		if (oct_canvas_init(&tr->txt_canvas, cols, rows) != 0) {
-			overlay_native_spans(tr, grid, dst_col, dst_row, cols, rows);
+			overlay_native_spans(tr, grid, dst_col, dst_row, cols, rows, lim_c0, lim_r0, lim_c1, lim_r1);
 			return;
 		}
 	}
@@ -776,7 +794,7 @@ static void overlay_octant_ttf_spans(
 		oct_canvas_free(&span_tmp);
 
 	if (!any_drawn && tr->spans.count > 0) {
-		overlay_native_spans(tr, grid, dst_col, dst_row, cols, rows);
+		overlay_native_spans(tr, grid, dst_col, dst_row, cols, rows, lim_c0, lim_r0, lim_c1, lim_r1);
 		return;
 	}
 
@@ -784,11 +802,13 @@ static void overlay_octant_ttf_spans(
 		{0, 0, 0}, {1, 0, 1}, {0, 1, 2}, {1, 1, 3},
 		{0, 2, 4}, {1, 2, 5}, {0, 3, 6}, {1, 3, 7}
 	};
-	for (size_t r = 0; r < rows; r++) {
+	if (lim_r0 < 0) lim_r0 = 0;
+	if (lim_c0 < 0) lim_c0 = 0;
+	for (size_t r = (size_t)lim_r0; r < (size_t)lim_r1 && r < rows; r++) {
 		int gr = dst_row + (int)r;
 		if (gr < 0 || (size_t)gr >= grid->rows)
 			continue;
-		for (size_t c = 0; c < cols; c++) {
+		for (size_t c = (size_t)lim_c0; c < (size_t)lim_c1 && c < cols; c++) {
 			int gc = dst_col + (int)c;
 			if (gc < 0 || (size_t)gc >= grid->cols)
 				continue;
@@ -861,7 +881,8 @@ int term_renderer_composite_rect(
 	iopt.rows = rows;
 	iopt.trailing_newline = false;
 
-	draw_focus_dashed_outline_rgba(tr);
+	draw_focus_dashed_outline_rgba(tr, c0 * tr->cell_px_w, r0 * tr->cell_px_h,
+	                               c1 * tr->cell_px_w, r1 * tr->cell_px_h);
 	static const uint8_t WHITE_BG[3] = {255, 255, 255};
 	if (oct_img_render_rgba_rect_to_grid(tr->rgba_buf, (size_t)tr->buf_w, (size_t)tr->buf_h,
 	                                     WHITE_BG, &iopt, dst_grid, dst_col, dst_row,
@@ -871,10 +892,10 @@ int term_renderer_composite_rect(
 
 	if (tr->spans.count > 0) {
 		if (tr->text_mode == TERM_TEXT_NATIVE) {
-			overlay_native_spans(tr, dst_grid, dst_col, dst_row, cols, rows);
+			overlay_native_spans(tr, dst_grid, dst_col, dst_row, cols, rows, c0, r0, c1, r1);
 		} else {
 #ifndef OCTANT_NO_TTF
-			overlay_octant_ttf_spans(tr, dst_grid, dst_col, dst_row, cols, rows);
+			overlay_octant_ttf_spans(tr, dst_grid, dst_col, dst_row, cols, rows, c0, r0, c1, r1);
 #endif
 		}
 	}

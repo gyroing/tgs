@@ -979,19 +979,21 @@ static void js_message(void *data, int kind, const char *text)
 static void js_viewport(void *data, int *w, int *h, float *sx, float *sy)
 {
 	struct shell *s = data;
+	float z = s->zoom > 0.05f ? s->zoom : 1.0f;
 
-	*w = s->view_w;
-	*h = s->view_h;
+	*w = (int)((float)s->view_w / z + 0.5f);
+	*h = (int)((float)s->view_h / z + 0.5f);
 	*sx = 0;
-	*sy = (float)s->page.scroll;
+	*sy = (float)s->page.scroll / z;
 }
 
 static void js_scroll(void *data, float x, float y)
 {
 	struct shell *s = data;
+	float z = s->zoom > 0.05f ? s->zoom : 1.0f;
 
 	(void)x;
-	s->page.scroll = (int)y;
+	s->page.scroll = (int)(y * z + 0.5f);
 }
 
 static void collect_jobs(struct shell *s, int nested);
@@ -1597,7 +1599,36 @@ static void doc_arrived(struct shell *s, struct job *j)
 	}
 	soie_document_frames(s->page.doc, frame_px, s);
 	free(s->page.user_css);
-	s->page.user_css = soie_ext_user_css(NULL, s->page.url);
+	{
+		static const char term_fit_css[] =
+			"html,body{max-width:100vw!important;overflow-x:hidden!important}"
+			"video{max-width:100%!important;object-fit:contain!important}"
+			".html5-video-container{width:100%!important;height:100%!important}"
+			"video.html5-main-video,.html5-video-container>video{"
+			"width:100%!important;height:100%!important;left:0!important;top:0!important;object-fit:contain!important}"
+			"ytd-watch-flexy,#columns,#primary,#primary-inner,#below,#meta,#description,"
+			"ytd-watch-metadata,ytd-playlist-panel-renderer,#player,#player-container,"
+			"#player-container-outer,#player-container-inner,.html5-video-player{"
+			"min-width:0!important;max-width:100vw!important;box-sizing:border-box!important}";
+		char *ext_css = soie_ext_user_css(NULL, s->page.url);
+		const char *tf = getenv("SOIE_TERM_FIT");
+		if (tf && tf[0] == '1') {
+			size_t el = ext_css ? strlen(ext_css) : 0;
+			size_t tl = sizeof(term_fit_css) - 1;
+			char *comb = malloc(el + tl + 2);
+			if (comb) {
+				if (el) memcpy(comb, ext_css, el);
+				comb[el] = '\n';
+				memcpy(comb + el + 1, term_fit_css, tl + 1);
+				free(ext_css);
+				s->page.user_css = comb;
+			} else {
+				s->page.user_css = ext_css;
+			}
+		} else {
+			s->page.user_css = ext_css;
+		}
+	}
 	soie_ext_document(s->page.doc, s->page.url);
 	hist_note(s, push);
 	s->page.scroll = 0;
@@ -3216,10 +3247,34 @@ static int is_text_control(soie_node *n)
 	if (strcmp(soie_element_name(n), "input"))
 		return 0;
 	t = soie_element_get_attr(n, "type");
-	return !t || !strcasecmp(t, "text") || !strcasecmp(t, "search") ||
-		!strcasecmp(t, "email") || !strcasecmp(t, "url") ||
-		!strcasecmp(t, "password") || !strcasecmp(t, "number") ||
-		!strcasecmp(t, "tel");
+	/* HTML5: any unknown/empty input type defaults to text */
+	if (!t || !*t)
+		return 1;
+	if (!strcasecmp(t, "checkbox") || !strcasecmp(t, "radio") ||
+	    !strcasecmp(t, "submit") || !strcasecmp(t, "reset") ||
+	    !strcasecmp(t, "button") || !strcasecmp(t, "image") ||
+	    !strcasecmp(t, "file") || !strcasecmp(t, "hidden") ||
+	    !strcasecmp(t, "range") || !strcasecmp(t, "color"))
+		return 0;
+	return 1;
+}
+
+static soie_node *find_text_control_at(soie_node *root, float px, float py)
+{
+	soie_node *c, *r;
+	float rx, ry, rw, rh;
+
+	if (!root)
+		return NULL;
+	if (is_text_control(root) && !soie_element_get_attr(root, "disabled") &&
+	    !soie_element_rect(root, &rx, &ry, &rw, &rh) && rw > 2.0f && rh > 2.0f &&
+	    px >= rx - 4.0f && px <= rx + rw + 4.0f &&
+	    py >= ry - 4.0f && py <= ry + rh + 4.0f)
+		return root;
+	for (c = soie_node_first_child(root); c; c = soie_node_next_sibling(c))
+		if ((r = find_text_control_at(c, px, py)))
+			return r;
+	return NULL;
 }
 
 static void set_page_focus(struct shell *s, soie_node *n, int c)
@@ -4123,7 +4178,7 @@ static void field_click(struct shell *s, soie_node *n, int x, int y,
 
 static int is_interactive_node(soie_node *n)
 {
-	for (; n; n = soie_node_parent(n)) {
+	for (; n; n = up(n)) {
 		const char *tag, *role;
 
 		if (soie_node_get_type(n) != SOIE_ELEMENT)
@@ -4181,6 +4236,7 @@ static soie_node *hit_smart(struct shell *s, int x, int y, int *ox, int *oy)
 static void click(struct shell *s, int x, int y, int mods)
 {
 	soie_node *n = hit_smart(s, x, y, &x, &y), *a, *form, *sm;
+	soie_node *foc_before = s->page.doc ? soie_get_focus(s->page.doc, NULL) : NULL;
 	const char *t;
 	float cy = (float)y;
 	int md = 0;
@@ -4245,6 +4301,38 @@ static void click(struct shell *s, int x, int y, int mods)
 	/* a text field: the press placed the caret */
 	if (is_text_control(n))
 		return;
+	/* Preserve focus if a JS handler explicitly focused a control (e.g. search modal/overlay) */
+	if (s->page.doc) {
+		soie_node *foc_now = soie_get_focus(s->page.doc, NULL);
+		if (foc_now && foc_now != foc_before)
+			return;
+	}
+	/* Clicking a <label> focuses its associated text input/textarea */
+	if (n && !md && (a = ancestor(n, "label"))) {
+		soie_node *ctl = NULL;
+		const char *for_id = soie_element_get_attr(a, "for");
+		if (for_id && *for_id && s->page.doc)
+			ctl = find_id(s->page.doc, for_id);
+		else if (!(ctl = find_tag(a, "input")))
+			ctl = find_tag(a, "textarea");
+		if (ctl && is_text_control(ctl) && !soie_element_get_attr(ctl, "disabled")) {
+			field_click(s, ctl, x, y, mods);
+			return;
+		}
+	}
+	/* Clicking an icon/overlay sitting over a search input inside the same form/wrapper */
+	if (n && !md && !ancestor(n, "a") && !ancestor(n, "button") && !is_dropdown(n)) {
+		soie_node *scope = ancestor(n, "form");
+		if (!scope) scope = soie_node_parent(n);
+		if (scope && soie_node_parent(scope) &&
+		    (soie_node_get_type(scope) != SOIE_ELEMENT || strcmp(soie_element_name(scope), "form") != 0))
+			scope = soie_node_parent(scope);
+		soie_node *ctl = scope ? find_text_control_at(scope, (float)x, (float)(y + s->page.scroll)) : NULL;
+		if (ctl) {
+			field_click(s, ctl, x, y, mods);
+			return;
+		}
+	}
 	if (is_dropdown(n) && !soie_element_get_attr(n, "disabled")) {
 		/* focused, its list opens; not when a script cancelled the
 		 * mousedown (a page's own list), as browsers do */
@@ -5449,21 +5537,33 @@ static void sel_paint(struct shell *s, unsigned char *rgba, int stride, int x,
  * white. Returns the document shown.
  */
 static soie_node *paint_view(struct shell *s, unsigned char *rgba,
-	int stride, int x, int y, int w, int h)
+        int stride, int x, int y, int w, int h)
 {
-	unsigned char *p = rgba + (size_t)y * (size_t)stride + (size_t)x * 4;
-	int j;
+        unsigned char *p = rgba + (size_t)y * (size_t)stride + (size_t)x * 4;
+        int j;
+        int pushed = (x != 0 || y != 0);
 
-	if (s->page.doc && !paint_doc(s, s->page.doc, p, w, h, stride, x,
-	    s->page.scroll + y)) {
-		sel_paint(s, rgba, stride, x, y, w, h);
-		highlight(s, rgba, stride, x, y, w, h);
-		pop_paint(s, rgba, stride, x, y, w, h);
-		return s->page.doc;
-	}
-	if (s->page.old && !paint_doc(s, s->page.old, p, w, h, stride, x,
-	    s->page.old_scroll + y))
-		return s->page.old;
+        if (pushed) {
+                float clip[4] = { (float)x, (float)y, (float)(x + w), (float)(y + h) };
+                soie_push_text_offset((float)x, (float)y, clip);
+        }
+        if (s->page.doc && !paint_doc(s, s->page.doc, p, w, h, stride, x,
+            s->page.scroll + y)) {
+                if (pushed)
+                        soie_pop_text_offset();
+                sel_paint(s, rgba, stride, x, y, w, h);
+                highlight(s, rgba, stride, x, y, w, h);
+                pop_paint(s, rgba, stride, x, y, w, h);
+                return s->page.doc;
+        }
+        if (s->page.old && !paint_doc(s, s->page.old, p, w, h, stride, x,
+            s->page.old_scroll + y)) {
+                if (pushed)
+                        soie_pop_text_offset();
+                return s->page.old;
+        }
+        if (pushed)
+                soie_pop_text_offset();
 	for (j = 0; j < h; j++)
 		memset(p + (size_t)j * (size_t)stride, 255, (size_t)w * 4);
 	return NULL;
@@ -5959,16 +6059,59 @@ void shell_relayout(struct shell *s)
 	}
 }
 
-void shell_resize(struct shell *s, int w, int h)
+static void fire_resize_event(struct shell *s)
 {
-	debug(2, "resize %dx%d", w, h);
+	if (!s || !s->page.doc || s->page.loading != L_NONE)
+		return;
+	fire(s, NULL, "resize", 0, 0, NULL, 0);
+	after_scripts(s);
+}
+
+void shell_set_viewport(struct shell *s, int w, int h, float zoom)
+{
+	int i, zchg;
+
+	if (zoom < 0.1f)
+		zoom = 0.1f;
+	if (zoom > 10)
+		zoom = 10;
+	zchg = (zoom != s->zoom);
+	if (!zchg && w == s->view_w && h == s->view_h)
+		return;
+	debug(2, "viewport %dx%d zoom %.2f", w, h, zoom);
 	pop_close(s);
+	memset(s->page.dirty, 0, sizeof(s->page.dirty));
+	if (zchg) {
+		s->page.scroll = (int)((float)s->page.scroll * zoom / s->zoom);
+		s->zoom = zoom;
+		for (i = 0; i < s->nframes; i++)
+			if (s->frames[i].kid) {
+				shell_zoom(s->frames[i].kid, zoom);
+				s->frames[i].stale = 1;
+			}
+	}
 	s->view_w = w;
 	s->view_h = h;
 	s->damage_full = 1;
 	if (s->page.doc) {
 		relayout(s);
 		clamp_scroll(s);
+		fire_resize_event(s);
+	}
+}
+
+void shell_resize(struct shell *s, int w, int h)
+{
+	debug(2, "resize %dx%d", w, h);
+	pop_close(s);
+	memset(s->page.dirty, 0, sizeof(s->page.dirty));
+	s->view_w = w;
+	s->view_h = h;
+	s->damage_full = 1;
+	if (s->page.doc) {
+		relayout(s);
+		clamp_scroll(s);
+		fire_resize_event(s);
 	}
 }
 
@@ -5984,6 +6127,7 @@ void shell_zoom(struct shell *s, float zoom)
 		return;
 	debug(2, "zoom %.2f", zoom);
 	pop_close(s);
+	memset(s->page.dirty, 0, sizeof(s->page.dirty));
 	/* the same place of the page stays at the top */
 	s->page.scroll = (int)((float)s->page.scroll * zoom / s->zoom);
 	s->zoom = zoom;
@@ -5993,9 +6137,13 @@ void shell_zoom(struct shell *s, float zoom)
 			shell_zoom(s->frames[i].kid, zoom);
 			s->frames[i].stale = 1;
 		}
-	if (s->page.doc)
+	if (s->page.doc) {
 		relayout(s);
-	clamp_scroll(s);
+		clamp_scroll(s);
+		fire_resize_event(s);
+	} else {
+		clamp_scroll(s);
+	}
 }
 
 float shell_get_zoom(struct shell *s)
@@ -6035,20 +6183,12 @@ static int dark_name(const char *n)
  * checks SOIE_DARK=1/0, else COLORFGBG ("fg;bg" where bg < 7 is dark). */
 int shell_system_dark(void)
 {
+	/* Respect site default (light) unless dark mode is explicitly requested */
 	const char *d = getenv("SOIE_DARK");
-	const char *fgbg;
 
 	if (d && *d)
 		return *d == '1' || !strcasecmp(d, "true") || dark_name(d);
-	fgbg = getenv("COLORFGBG");
-	if (fgbg && *fgbg) {
-		const char *semi = strrchr(fgbg, ';');
-		if (semi && semi[1]) {
-			int bg = atoi(semi + 1);
-			return (bg >= 0 && bg <= 6) || bg == 8;
-		}
-	}
-	return 1;
+	return 0;
 }
 
 void shell_private(struct shell *s)

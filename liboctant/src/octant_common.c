@@ -708,11 +708,19 @@ int oct_grid_render_ansi(
     if (synchronized_update) {
         if (oct_buf_append(out, "\x1b[?2026h\x1b[H", 11) != 0) return -1;
     }
+    if (!trailing_newline) {
+        /* Interactive full-screen overwrite: no \x1b[2J black flash */
+        if (oct_buf_append(out, synchronized_update ? "\x1b[0m" : "\x1b[0m\x1b[H",
+                           synchronized_update ? 4 : 7) != 0) return -1;
+    }
 
     const uint8_t STYLE_MASK = OCT_CELL_BOLD | OCT_CELL_ITALIC | OCT_CELL_UNDERLINE |
                                OCT_CELL_STRIKE | OCT_CELL_INVERSE;
 
     for (size_t r = 0; r < g->rows; r++) {
+        if (!trailing_newline) {
+            if (oct_buf_printf(out, "\x1b[%zu;1H", r + 1) != 0) return -1;
+        }
         bool has_fg = false, has_bg = false;
         uint32_t cur_fg = 0, cur_bg = 0;
         uint8_t cur_style = 0;
@@ -722,24 +730,29 @@ int oct_grid_render_ansi(
             if (cell->flags & OCT_CELL_WIDE_CONT) continue;
 
             uint8_t style = cell->flags & STYLE_MASK;
-            bool want_fg = (mode != OCT_COLOR_MONO) && ((cell->flags & OCT_CELL_HAS_FG) != 0);
+            bool plain_space = (cell->cp == ' ' && cell->comb_len == 0 &&
+                                (style & (OCT_CELL_UNDERLINE | OCT_CELL_STRIKE | OCT_CELL_INVERSE)) == 0);
             bool want_bg = (mode != OCT_COLOR_MONO) && ((cell->flags & OCT_CELL_HAS_BG) != 0);
+            /* Always give background spaces fg=bg so terminals never merge them into adjacent RTL BiDi runs */
+            bool want_fg = (mode != OCT_COLOR_MONO) &&
+                           (plain_space ? want_bg : ((cell->flags & OCT_CELL_HAS_FG) != 0));
+            const uint8_t *efg = plain_space ? cell->bg : cell->fg;
 
             uint32_t fcode = 0, bcode = 0;
             if (want_fg || want_bg) {
                 if (mode == OCT_COLOR_TRUE) {
-                    fcode = ((uint32_t)cell->fg[0] << 16) | ((uint32_t)cell->fg[1] << 8) | cell->fg[2];
+                    fcode = ((uint32_t)efg[0] << 16) | ((uint32_t)efg[1] << 8) | efg[2];
                     bcode = ((uint32_t)cell->bg[0] << 16) | ((uint32_t)cell->bg[1] << 8) | cell->bg[2];
                 } else if (mode == OCT_COLOR_256) {
-                    uint8_t f = want_fg ? oct_rgb_to_256(cell->fg) : 0;
+                    uint8_t f = want_fg ? oct_rgb_to_256(efg) : 0;
                     uint8_t b = want_bg ? oct_rgb_to_256(cell->bg) : 0;
-                    if (want_fg && want_bg) oct_pair_guard(OCT_COLOR_256, cell->fg, cell->bg, &f, &b);
+                    if (want_fg && want_bg) oct_pair_guard(OCT_COLOR_256, efg, cell->bg, &f, &b);
                     fcode = f;
                     bcode = b;
                 } else {
-                    uint8_t f = want_fg ? oct_rgb_to_16(cell->fg) : 0;
+                    uint8_t f = want_fg ? oct_rgb_to_16(efg) : 0;
                     uint8_t b = want_bg ? oct_rgb_to_16(cell->bg) : 0;
-                    if (want_fg && want_bg) oct_pair_guard(OCT_COLOR_16, cell->fg, cell->bg, &f, &b);
+                    if (want_fg && want_bg) oct_pair_guard(OCT_COLOR_16, efg, cell->bg, &f, &b);
                     fcode = (uint32_t)oct_fg_16_sgr(f);
                     bcode = (uint32_t)oct_bg_16_sgr(b);
                 }
@@ -770,7 +783,7 @@ int oct_grid_render_ansi(
                     if (!first && oct_buf_push_u8(out, ';') != 0) return -1;
                     first = false;
                     if (mode == OCT_COLOR_TRUE) {
-                        if (oct_buf_printf(out, "38;2;%u;%u;%u", cell->fg[0], cell->fg[1], cell->fg[2]) != 0) return -1;
+                        if (oct_buf_printf(out, "38;2;%u;%u;%u", efg[0], efg[1], efg[2]) != 0) return -1;
                     } else if (mode == OCT_COLOR_256) {
                         if (oct_buf_printf(out, "38;5;%u", (unsigned)fcode) != 0) return -1;
                     } else {
@@ -806,7 +819,7 @@ int oct_grid_render_ansi(
         }
 
         if (oct_buf_append(out, "\x1b[0m", 4) != 0) return -1;
-        if (trailing_newline || r + 1 < g->rows) {
+        if (trailing_newline) {
             if (oct_buf_push_u8(out, '\n') != 0) return -1;
         }
     }
@@ -873,28 +886,34 @@ int oct_grid_render_ansi_diff(
                 began = true;
             }
             if (cursor_r != r || cursor_c != c) {
+                /* Always use absolute CUP to avoid column drift on wide/octant/emoji glyphs */
                 if (oct_buf_printf(out, "\x1b[%zu;%zuH", r + 1, c + 1) != 0) return -1;
             }
 
             uint8_t style = cell->flags & STYLE_MASK;
-            bool want_fg = (mode != OCT_COLOR_MONO) && ((cell->flags & OCT_CELL_HAS_FG) != 0);
+            bool plain_space = (cell->cp == ' ' && cell->comb_len == 0 &&
+                                (style & (OCT_CELL_UNDERLINE | OCT_CELL_STRIKE | OCT_CELL_INVERSE)) == 0);
             bool want_bg = (mode != OCT_COLOR_MONO) && ((cell->flags & OCT_CELL_HAS_BG) != 0);
+            /* Always give background spaces fg=bg so terminals never merge them into adjacent RTL BiDi runs */
+            bool want_fg = (mode != OCT_COLOR_MONO) &&
+                           (plain_space ? want_bg : ((cell->flags & OCT_CELL_HAS_FG) != 0));
+            const uint8_t *efg = plain_space ? cell->bg : cell->fg;
 
             uint32_t fcode = 0, bcode = 0;
             if (want_fg || want_bg) {
                 if (mode == OCT_COLOR_TRUE) {
-                    fcode = ((uint32_t)cell->fg[0] << 16) | ((uint32_t)cell->fg[1] << 8) | cell->fg[2];
+                    fcode = ((uint32_t)efg[0] << 16) | ((uint32_t)efg[1] << 8) | efg[2];
                     bcode = ((uint32_t)cell->bg[0] << 16) | ((uint32_t)cell->bg[1] << 8) | cell->bg[2];
                 } else if (mode == OCT_COLOR_256) {
-                    uint8_t f = want_fg ? oct_rgb_to_256(cell->fg) : 0;
+                    uint8_t f = want_fg ? oct_rgb_to_256(efg) : 0;
                     uint8_t b = want_bg ? oct_rgb_to_256(cell->bg) : 0;
-                    if (want_fg && want_bg) oct_pair_guard(OCT_COLOR_256, cell->fg, cell->bg, &f, &b);
+                    if (want_fg && want_bg) oct_pair_guard(OCT_COLOR_256, efg, cell->bg, &f, &b);
                     fcode = f;
                     bcode = b;
                 } else {
-                    uint8_t f = want_fg ? oct_rgb_to_16(cell->fg) : 0;
+                    uint8_t f = want_fg ? oct_rgb_to_16(efg) : 0;
                     uint8_t b = want_bg ? oct_rgb_to_16(cell->bg) : 0;
-                    if (want_fg && want_bg) oct_pair_guard(OCT_COLOR_16, cell->fg, cell->bg, &f, &b);
+                    if (want_fg && want_bg) oct_pair_guard(OCT_COLOR_16, efg, cell->bg, &f, &b);
                     fcode = (uint32_t)oct_fg_16_sgr(f);
                     bcode = (uint32_t)oct_bg_16_sgr(b);
                 }
@@ -925,7 +944,7 @@ int oct_grid_render_ansi_diff(
                     if (!first && oct_buf_push_u8(out, ';') != 0) return -1;
                     first = false;
                     if (mode == OCT_COLOR_TRUE) {
-                        if (oct_buf_printf(out, "38;2;%u;%u;%u", cell->fg[0], cell->fg[1], cell->fg[2]) != 0) return -1;
+                        if (oct_buf_printf(out, "38;2;%u;%u;%u", efg[0], efg[1], efg[2]) != 0) return -1;
                     } else if (mode == OCT_COLOR_256) {
                         if (oct_buf_printf(out, "38;5;%u", (unsigned)fcode) != 0) return -1;
                     } else {

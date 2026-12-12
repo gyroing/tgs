@@ -23,6 +23,7 @@ struct item {
 	float cbefore, cafter;	/* cross axis margins + edges */
 	float grow, shrink;
 	int frozen;
+	int from_content;
 	int auto_ms, auto_me, auto_cs, auto_ce;	/* auto margins */
 	int bl;			/* baseline aligned: 1 first, 2 last */
 	float asc;		/* its margin box top to that baseline */
@@ -163,7 +164,8 @@ static void base_size(struct item *it, int row, float W, float H,
 	int content = 0;
 
 	if (!fb->kw) {
-		sz = len_val(fb, row ? W : (H >= 0 ? H : 0));
+		if (row || H >= 0 || (!fb->u.len.pct && !fb->u.len.calc))
+			sz = len_val(fb, row ? W : (H >= 0 ? H : 0));
 		if (!row && (fb->u.len.pct || fb->u.len.calc))
 			box_pct_seen();
 	}
@@ -192,6 +194,7 @@ static void base_size(struct item *it, int row, float W, float H,
 	}
 	if (sz < 0)
 		sz = 0;
+	it->from_content = content;
 	it->base = sz;
 	/*
 	 * automatic minimum size (4.5): the content size suggestion, the
@@ -406,8 +409,8 @@ float layout_flex(struct box *f, float cbh)
 		box_edges(c, W);
 		it->grow = (float)c->style->v[P_FLEX_GROW].u.num;
 		it->shrink = (float)c->style->v[P_FLEX_SHRINK].u.num;
-		/* a column's items only flex in a definite height */
-		if (!row && it->grow > 0)
+		/* a wrapping column's line breaks depend on definite height */
+		if (!row && it->grow > 0 && wrap)
 			box_pct_seen();
 		if (row) {
 			it->mbefore = c->m[3] + c->b[3] + c->p[3];
@@ -457,6 +460,57 @@ float layout_flex(struct box *f, float cbh)
 			break;
 		{
 			float avail = main_avail >= 1e29f ? used : main_avail;
+
+			/* CSS Flexbox 1 §9.9.1: intrinsic main size for auto-height flex columns */
+			if (!row && main_avail >= 1e29f && nlines == 1 && end == n) {
+				float max_frac = 0;
+				int k;
+
+				for (k = start; k < end; k++) {
+					struct item *it = &v[k];
+					struct box *kb = it->b;
+					float cw, spec, ch;
+
+					if (it->grow <= 0 || it->from_content || it->base >= it->mx)
+						continue;
+					cw = column_width(it, st, W);
+					spec = box_spec_h(kb, P_HEIGHT, H);
+					if (spec >= 0)
+						ch = spec;
+					else if (kb->type == B_REPLACED && box_has_ratio(kb))
+						ch = box_ratio_h(kb, cw);
+					else if (kb->type == B_REPLACED)
+						ch = kb->ih > 0 ? kb->ih : 0;
+					else
+						ch = box_content_height(kb, cw);
+					if (ch < it->mn)
+						ch = it->mn;
+					if (ch > it->mx)
+						ch = it->mx;
+					if (ch > it->base) {
+						float g = it->grow >= 0.01f ? it->grow : 0.01f;
+						float frac = (ch - it->base) / g;
+						if (frac > max_frac)
+							max_frac = frac;
+					}
+				}
+				if (max_frac > 0) {
+					float intr = mgap * (float)(end - start - 1);
+					for (k = start; k < end; k++) {
+						struct item *it = &v[k];
+						float m = it->hypo;
+						if (it->grow > 0) {
+							float g_sz = it->base + max_frac * it->grow;
+							if (g_sz < it->mn) g_sz = it->mn;
+							if (g_sz > it->mx) g_sz = it->mx;
+							if (g_sz > m) m = g_sz;
+						}
+						intr += m + it->mbefore + it->mafter;
+					}
+					if (intr > avail)
+						avail = intr;
+				}
+			}
 
 			/* a column of auto height: its content's, within
 			 * its min and max (body { min-height: 100vh }: the

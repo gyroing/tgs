@@ -269,13 +269,56 @@ struct text_off_ent {
 static struct text_off_ent text_off_stack[TEXT_OFF_MAX];
 static int text_off_depth;
 
+struct text_tf_ent {
+	float sx, sy, tx, ty, alpha;
+	float clip[4];
+};
+#define TEXT_TF_MAX 16
+static struct text_tf_ent text_tf_stack[TEXT_TF_MAX];
+static int text_tf_depth;
+
+static void text_tf_push(float sx, float sy, float tx, float ty, float alpha, const float clip[4])
+{
+	if (text_tf_depth >= TEXT_TF_MAX)
+		return;
+	struct text_tf_ent *e = &text_tf_stack[text_tf_depth];
+	if (text_tf_depth > 0) {
+		const struct text_tf_ent *p = &text_tf_stack[text_tf_depth - 1];
+		e->sx = p->sx * sx;
+		e->sy = p->sy * sy;
+		e->tx = p->sx * tx + p->tx;
+		e->ty = p->sy * ty + p->ty;
+		e->alpha = p->alpha * alpha;
+		e->clip[0] = fmaxf(p->clip[0], p->sx * clip[0] + p->tx);
+		e->clip[1] = fmaxf(p->clip[1], p->sy * clip[1] + p->ty);
+		e->clip[2] = fminf(p->clip[2], p->sx * clip[2] + p->tx);
+		e->clip[3] = fminf(p->clip[3], p->sy * clip[3] + p->ty);
+	} else {
+		e->sx = sx;
+		e->sy = sy;
+		e->tx = tx;
+		e->ty = ty;
+		e->alpha = alpha;
+		memcpy(e->clip, clip, sizeof(e->clip));
+	}
+	text_tf_depth++;
+}
+
+static void text_tf_pop(void)
+{
+	if (text_tf_depth > 0)
+		text_tf_depth--;
+}
+
 void soie_set_text_sink(soie_text_sink_fn fn, void *data, int skip_raster)
 {
 	text_sink = fn;
 	text_sink_data = data;
 	text_sink_skip_raster = fn ? skip_raster : 0;
-	if (!fn)
+	if (!fn) {
 		text_off_depth = 0;
+		text_tf_depth = 0;
+	}
 }
 
 int soie_text_sink_active(void)
@@ -310,17 +353,27 @@ void soie_push_text_offset(float dx, float dy, const float clip[4])
 void paint_emit_occluder(struct canvas *c, float x0, float y0, float x1, float y1)
 {
 	struct soie_text_span occ;
-	float ox, oy;
 
 	if (!text_sink || !text_sink_skip_raster || !c || !c->is_viewport ||
 	    c->cover || text_mask_pass || c->alpha < 0.95f)
 		return;
-	ox = c->ox - (float)paint_view_sx;
-	oy = c->oy - (float)paint_view_sy;
-	x0 = fmaxf(x0 - (float)paint_view_sx, (float)c->cx0 + ox);
-	y0 = fmaxf(y0 - (float)paint_view_sy, (float)c->cy0 + oy);
-	x1 = fminf(x1 - (float)paint_view_sx, (float)c->cx1 + ox);
-	y1 = fminf(y1 - (float)paint_view_sy, (float)c->cy1 + oy);
+	x0 = fmaxf(x0, (float)c->cx0 + c->ox);
+	y0 = fmaxf(y0, (float)c->cy0 + c->oy);
+	x1 = fminf(x1, (float)c->cx1 + c->ox);
+	y1 = fminf(y1, (float)c->cy1 + c->oy);
+	if (text_tf_depth > 0) {
+		const struct text_tf_ent *tf = &text_tf_stack[text_tf_depth - 1];
+		if (c->alpha * tf->alpha < 0.95f)
+			return;
+		x0 = fmaxf(tf->clip[0], tf->sx * x0 + tf->tx);
+		y0 = fmaxf(tf->clip[1], tf->sy * y0 + tf->ty);
+		x1 = fminf(tf->clip[2], tf->sx * x1 + tf->tx);
+		y1 = fminf(tf->clip[3], tf->sy * y1 + tf->ty);
+	}
+	x0 -= (float)paint_view_sx;
+	y0 -= (float)paint_view_sy;
+	x1 -= (float)paint_view_sx;
+	y1 -= (float)paint_view_sy;
 	if (text_off_depth > 0) {
 		const struct text_off_ent *te = &text_off_stack[text_off_depth - 1];
 		x0 = fmaxf(te->clip[0], x0 + te->dx);
@@ -717,13 +770,23 @@ static void draw_text(struct canvas *c, const struct style *st,
 	}
 	/* nor glyphs of thousands of pixels (an SVG's text under a huge
 	 * scale: gigabytes of bitmaps) */
+	if (!rgba[3] && text_sink && text_sink_skip_raster && c->is_viewport && !text_mask_pass) {
+		/* Gradient-clipped text (background-clip: text + color: transparent) */
+		const char *bc = st->v[P_BACKGROUND_CLIP].u.str;
+		if (bc && strstr(bc, "text")) {
+			int dk = paint_doc && paint_doc->u.doc->styles ?
+				style_dark(paint_doc->u.doc->styles, st) : 0;
+			rgba[0] = dk ? 196 : 36;
+			rgba[1] = dk ? 216 : 92;
+			rgba[2] = dk ? 255 : 210;
+			rgba[3] = 255;
+		}
+	}
 	if (!rgba[3] || kw(st, P_VISIBILITY, "hidden") || em > 2000)
 		return;
 	if (text_sink && c->is_viewport && !text_mask_pass && len > 0) {
 		struct soie_text_span sp;
 		struct fontm fm;
-		float dx = c->ox - (float)paint_view_sx;
-		float dy = c->oy - (float)paint_view_sy;
 		int dlines = (int)st->v[P_TEXT_DECORATION_LINE].u.num;
 		int is_rtl = kw(st, P_DIRECTION, "rtl");
 		int fi = -1;
@@ -752,18 +815,38 @@ static void draw_text(struct canvas *c, const struct style *st,
 			sp.font_index = faces[fi].index;
 		}
 
+		float px = x, py = base;
+		float pw = paint_frag_w_override > 0 ? paint_frag_w_override : text_width(st, s, len);
+		float pasc = fm.ascent, pdesc = fm.descent, pem = em;
+		float pc0 = (float)c->cx0 + c->ox, pc1 = (float)c->cy0 + c->oy;
+		float pc2 = (float)c->cx1 + c->ox, pc3 = (float)c->cy1 + c->oy;
+		float eff_alpha = c->alpha;
+		if (text_tf_depth > 0) {
+			const struct text_tf_ent *tf = &text_tf_stack[text_tf_depth - 1];
+			px = tf->sx * px + tf->tx;
+			py = tf->sy * py + tf->ty;
+			pw *= tf->sx;
+			pasc *= tf->sy;
+			pdesc *= tf->sy;
+			pem *= tf->sy;
+			pc0 = fmaxf(tf->clip[0], tf->sx * pc0 + tf->tx);
+			pc1 = fmaxf(tf->clip[1], tf->sy * pc1 + tf->ty);
+			pc2 = fminf(tf->clip[2], tf->sx * pc2 + tf->tx);
+			pc3 = fminf(tf->clip[3], tf->sy * pc3 + tf->ty);
+			eff_alpha *= tf->alpha;
+		}
 		sp.utf8 = s;
 		sp.len = len;
-		sp.x = x - (float)paint_view_sx;
-		sp.y = base - (float)paint_view_sy;
-		sp.w = paint_frag_w_override > 0 ? paint_frag_w_override : text_width(st, s, len);
-		sp.ascent = fm.ascent;
-		sp.descent = fm.descent;
-		sp.em = em;
-		sp.clip[0] = (float)c->cx0 + dx;
-		sp.clip[1] = (float)c->cy0 + dy;
-		sp.clip[2] = (float)c->cx1 + dx;
-		sp.clip[3] = (float)c->cy1 + dy;
+		sp.x = px - (float)paint_view_sx;
+		sp.y = py - (float)paint_view_sy;
+		sp.w = pw;
+		sp.ascent = pasc;
+		sp.descent = pdesc;
+		sp.em = pem;
+		sp.clip[0] = pc0 - (float)paint_view_sx;
+		sp.clip[1] = pc1 - (float)paint_view_sy;
+		sp.clip[2] = pc2 - (float)paint_view_sx;
+		sp.clip[3] = pc3 - (float)paint_view_sy;
 		if (text_off_depth > 0) {
 			const struct text_off_ent *te = &text_off_stack[text_off_depth - 1];
 			sp.x += te->dx;
@@ -776,7 +859,7 @@ static void draw_text(struct canvas *c, const struct style *st,
 		sp.rgba[0] = rgba[0];
 		sp.rgba[1] = rgba[1];
 		sp.rgba[2] = rgba[2];
-		sp.rgba[3] = (unsigned char)((float)rgba[3] * c->alpha + 0.5f);
+		sp.rgba[3] = (unsigned char)((float)rgba[3] * eff_alpha + 0.5f);
 		if (sp.rgba[3] < 16)
 			return;
 		sp.flags = paint_text_extra_flags;
@@ -1337,8 +1420,12 @@ static void paint_background(struct canvas *c, const struct box *b,
 		return;
 	/* background-clip: text: all of it through the shape of the
 	 * box's text */
-	if (clip && strstr(clip, "text") && im && strcmp(im, "none"))
+	if (clip && strstr(clip, "text") && im && strcmp(im, "none")) {
+		/* Terminal text-sink: avoid rasterizing gradient text mask */
+		if (text_sink && text_sink_skip_raster && c->is_viewport && !text_mask_pass)
+			return;
 		tk = text_mask_push(c, b, &tsave);
+	}
 	snap(c, &x, &y, &w, &h);
 	style_rgba(b->style, P_BACKGROUND_COLOR, rgba);
 	radii(b, w, h, r);
@@ -2667,6 +2754,17 @@ static int paint_transformed(struct canvas *c, struct box *b, const float *m)
 	det = m[0] * m[3] - m[1] * m[2];
 	if (fabsf(det) < 1e-6f)
 		return 1;	/* scale(0): nothing shows */
+	/* Identity transform fast bypass (e.g. Tailwind default transform vars) */
+	if (fabsf(m[0] - 1.0f) < 1e-4f && fabsf(m[3] - 1.0f) < 1e-4f &&
+	    fabsf(m[1]) < 1e-4f && fabsf(m[2]) < 1e-4f &&
+	    fabsf(m[4]) < 0.5f && fabsf(m[5]) < 0.5f)
+		return 0;
+	/* page = O + M (p - O): where the origin stays put */
+	transform_origin(b, w, h, &ox, &oy);
+	ox += x;
+	oy += y;
+	tx = ox + m[4] - (m[0] * ox + m[2] * oy);
+	ty = oy + m[5] - (m[1] * ox + m[3] * oy);
 	memset(&t, 0, sizeof(t));
 	t.ox = floorf(r[0]);
 	t.oy = floorf(r[1]);
@@ -2683,15 +2781,24 @@ static int paint_transformed(struct canvas *c, struct box *b, const float *m)
 	t.cy1 = t.h;
 	t.alpha = 1;
 	t.bgr = c->bgr;
-	tf_now = b;
-	paint_context(&t, b);
-	tf_now = outer;
-	/* page = O + M (p - O): where the origin stays put */
-	transform_origin(b, w, h, &ox, &oy);
-	ox += x;
-	oy += y;
-	tx = ox + m[4] - (m[0] * ox + m[2] * oy);
-	ty = oy + m[5] - (m[1] * ox + m[3] * oy);
+	{
+		int tf_pushed = 0;
+		if (c->is_viewport && text_sink && text_sink_skip_raster && !text_mask_pass &&
+		    fabsf(m[1]) < 0.08f && fabsf(m[2]) < 0.08f && m[0] > 0.25f && m[3] > 0.25f) {
+			float cclip[4] = {
+				(float)c->cx0 + c->ox, (float)c->cy0 + c->oy,
+				(float)c->cx1 + c->ox, (float)c->cy1 + c->oy
+			};
+			t.is_viewport = 1;
+			text_tf_push(m[0], m[3], tx, ty, c->alpha, cclip);
+			tf_pushed = 1;
+		}
+		tf_now = b;
+		paint_context(&t, b);
+		tf_now = outer;
+		if (tf_pushed)
+			text_tf_pop();
+	}
 	inv[0] = m[3] / det;
 	inv[1] = -m[1] / det;
 	inv[2] = -m[2] / det;

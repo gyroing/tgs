@@ -226,7 +226,7 @@ static float app_effective_zoom(const TSoieApp *app) {
 		if (pinch < 0.25f) pinch = 0.25f;
 		if (pinch > 5.0f)  pinch = 5.0f;
 		z *= pinch;
-	}
+	} /* No auto-shrink zoom on narrow terminals */
 	if (z < 0.2f) z = 0.2f;
 	if (z > 6.0f) z = 6.0f;
 	return z;
@@ -802,8 +802,7 @@ static int app_tab_new(TSoieApp *app, const char *url, bool is_private, bool swi
 	float ez = app_effective_zoom(app);
 	app->tr.page_zoom = ez;
 	term_renderer_sync_soie_metrics(&app->tr);
-	shell_zoom(sh, ez);
-	shell_resize(sh, pw, ph);
+	shell_set_viewport(sh, pw, ph, ez);
 
 	int idx = app->ntabs++;
 	TSoieTab *t = &app->tabs[idx];
@@ -855,8 +854,7 @@ static void app_tab_switch(TSoieApp *app, int idx) {
 		int pw = (int)app->term_cols * app->tr.cell_px_w;
 		int ph = (int)prows * app->tr.cell_px_h;
 		shell_visible(t->sh, 1);
-		shell_zoom(t->sh, app_effective_zoom(app));
-		shell_resize(t->sh, pw, ph);
+		shell_set_viewport(t->sh, pw, ph, app_effective_zoom(app));
 		const char *u = shell_url(t->sh);
 		if (u && u[0]) snprintf(t->url, sizeof(t->url), "%s", u);
 		oct_ed_doc_set_text(&app->url_bar.doc, t->url, strlen(t->url));
@@ -906,6 +904,13 @@ static int app_resize(TSoieApp *app, bool is_pinch) {
 	oct_ed_term_get_size(&c, &r);
 	if (c < 20) c = 20;
 	if (r < 5) r = 5;
+	if (c > 512) c = 512;
+	if (r > 256) r = 256;
+
+	OctCellGrid ng;
+	memset(&ng, 0, sizeof(ng));
+	if (oct_grid_init(&ng, c, r) != 0)
+		return -1;
 
 	if (app->base_cols == 0)
 		app->base_cols = c;
@@ -915,8 +920,7 @@ static int app_resize(TSoieApp *app, bool is_pinch) {
 
 	oct_grid_free(&app->grid);
 	oct_grid_free(&app->prev_grid);
-	if (oct_grid_init(&app->grid, c, r) != 0)
-		return -1;
+	app->grid = ng;
 
 	size_t prows = app_page_rows(app);
 	int pw = 0, ph = 0;
@@ -929,8 +933,7 @@ static int app_resize(TSoieApp *app, bool is_pinch) {
 	app_sync_ua_viewport(app);
 	shell *sh = app_cur_sh(app);
 	if (sh) {
-		shell_zoom(sh, ez);
-		shell_resize(sh, pw, ph);
+		shell_set_viewport(sh, pw, ph, ez);
 	}
 
 	if (is_pinch) {
@@ -1244,8 +1247,12 @@ static void app_draw_chrome(TSoieApp *app) {
 	}
 }
 
+static long g_last_render_ms = 0;
+
 static void app_render(TSoieApp *app) {
+	long long rt0 = now_ms();
 	shell *sh = app_cur_sh(app);
+	bool did_full_paint = false;
 	if (app->need_paint && sh) {
 		size_t prows = app_page_rows(app);
 		int pw = 0, ph = 0;
@@ -1262,12 +1269,24 @@ static void app_render(TSoieApp *app) {
 			if (app->dirty_rect_only && app->prev_grid.cells &&
 			    app->overlay == OVERLAY_NONE &&
 			    app->dirty_rect[2] > 0 && app->dirty_rect[3] > 0) {
-				int dx = app->dirty_rect[0], dy = app->dirty_rect[1];
-				int dw = app->dirty_rect[2], dh = app->dirty_rect[3];
+				/* Snap dirty rect to exact cell bounds */
+			int cw = app->tr.cell_px_w > 0 ? app->tr.cell_px_w : 4;
+			int ch = app->tr.cell_px_h > 0 ? app->tr.cell_px_h : 8;
+			int dx = (app->dirty_rect[0] / cw) * cw;
+			int dy = (app->dirty_rect[1] / ch) * ch;
+			int x1 = ((app->dirty_rect[0] + app->dirty_rect[2] + cw - 1) / cw) * cw;
+			int y1 = ((app->dirty_rect[1] + app->dirty_rect[3] + ch - 1) / ch) * ch;
+			if (dx < 0) dx = 0;
+			if (dy < 0) dy = 0;
+			if (x1 > pw) x1 = pw;
+			if (y1 > ph) y1 = ph;
+			int dw = x1 - dx, dh = y1 - dy;
+			if (dw > 0 && dh > 0) {
 				term_renderer_begin_paint(&app->tr);
 				shell_paint_rect(sh, app->tr.rgba_buf, pw * 4, dx, dy, dw, dh);
 				term_renderer_composite_rect(&app->tr, &app->grid, 0, 1,
 				                             app->term_cols, prows, dx, dy, dw, dh);
+			}
 			} else {
 				shell_set_skip_iframe_text(sh, 1);
 				term_renderer_begin_paint(&app->tr);
@@ -1286,26 +1305,38 @@ static void app_render(TSoieApp *app) {
 
 	app_draw_chrome(app);
 
-	OctByteBuf frame;
-	oct_buf_init(&frame);
+	static OctByteBuf s_frame = {0};
+	static int use_sync_out = -1;
+	if (use_sync_out < 0) {
+		const char *tm = getenv("TERM");
+		use_sync_out = (tm && (!strcmp(tm, "linux") || !strcmp(tm, "fbterm") ||
+		                       !strcmp(tm, "dumb") || !strcmp(tm, "vt100"))) ? 0 : 1;
+	}
+	s_frame.len = 0;
 	if (app->need_clear_tty) {
+		/* Atomic clear happens inside oct_grid_render_ansi */
 		oct_grid_free(&app->prev_grid);
-		oct_buf_append(&frame, "\x1b[2J", 4);
 		app->need_clear_tty = false;
 	}
-	if (oct_grid_render_ansi_diff(&app->grid, &app->prev_grid, app->color_mode, true, &frame) == 0 && frame.len > 0) {
+	if (oct_grid_render_ansi_diff(&app->grid, &app->prev_grid, app->color_mode,
+	                              use_sync_out != 0, &s_frame) == 0 && s_frame.len > 0) {
 		size_t sent = 0;
-		while (sent < frame.len) {
-			ssize_t n = write(STDOUT_FILENO, frame.data + sent, frame.len - sent);
+		while (sent < s_frame.len) {
+			ssize_t n = write(STDOUT_FILENO, s_frame.data + sent, s_frame.len - sent);
 			if (n <= 0) {
 				if (n < 0 && errno == EINTR) continue;
+				if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+					struct pollfd wp = { STDOUT_FILENO, POLLOUT, 0 };
+					(void)poll(&wp, 1, 50);
+					continue;
+				}
 				break;
 			}
 			sent += (size_t)n;
 		}
 	}
-	oct_buf_free(&frame);
 	app->need_present = false;
+	g_last_render_ms = (long)(now_ms() - rt0);
 }
 
 /* ---------------------------------------------------------------------------
@@ -1755,7 +1786,19 @@ static void app_handle_mouse(TSoieApp *app, const OctEdKey *k) {
 		}
 		if (col >= app->tab_pill_x + app->tab_pill_w + 1) {
 			app->overlay = OVERLAY_NONE;
+			bool was_url = (app->focus == FOCUS_URL);
 			app->focus = FOCUS_URL;
+			if (!was_url) {
+				const char *cur_url = sh ? shell_url(sh) : "";
+				if (cur_url && cur_url[0])
+					oct_ed_doc_set_text(&app->url_bar.doc, cur_url, strlen(cur_url));
+			}
+			/* Move cursor to the end of the URL on mouse click */
+			app->url_bar.doc.has_sel = false;
+			OctEdKey endk;
+			memset(&endk, 0, sizeof(endk));
+			endk.kind = OCT_KEY_END;
+			oct_ed_widget_handle_key(&app->url_bar, &endk);
 			app->need_present = true;
 			return;
 		}
@@ -2302,12 +2345,13 @@ static void app_handle_key(TSoieApp *app, const OctEdKey *k) {
 				mapped[mlen] = '\0';
 			}
 			shell_key(sh, mapped, mapped, mods);
+			shell_key_up(sh, mapped, mods);
 			app->need_paint = true;
 			return;
 		}
-		if (k->kind == OCT_KEY_BACKSPACE) { shell_key(sh, "Backspace", "", mods); app->need_paint = true; return; }
-		if (k->kind == OCT_KEY_DELETE)    { shell_key(sh, "Delete", "", mods); app->need_paint = true; return; }
-		if (k->kind == OCT_KEY_ENTER)     { shell_key(sh, "Enter", "\n", mods); app->need_paint = true; return; }
+		if (k->kind == OCT_KEY_BACKSPACE) { shell_key(sh, "Backspace", "", mods); shell_key_up(sh, "Backspace", mods); app->need_paint = true; return; }
+		if (k->kind == OCT_KEY_DELETE)    { shell_key(sh, "Delete", "", mods); shell_key_up(sh, "Delete", mods); app->need_paint = true; return; }
+		if (k->kind == OCT_KEY_ENTER)     { shell_key(sh, "Enter", "\n", mods); shell_key_up(sh, "Enter", mods); app->need_paint = true; return; }
 		if (k->kind == OCT_KEY_LEFT)      { shell_key(sh, "ArrowLeft", "", mods); app->need_paint = true; return; }
 		if (k->kind == OCT_KEY_RIGHT)     { shell_key(sh, "ArrowRight", "", mods); app->need_paint = true; return; }
 		if (k->kind == OCT_KEY_UP)        { shell_key(sh, "ArrowUp", "", mods); app->need_paint = true; return; }
@@ -2375,7 +2419,7 @@ static void app_handle_key(TSoieApp *app, const OctEdKey *k) {
 					term_renderer_sync_soie_metrics(&app->tr);
 					app_sync_ua_viewport(app);
 					shell_zoom(sh, ez);
-					shell_relayout(sh);
+					if (app->tr.text_mode != TERM_TEXT_NATIVE) shell_relayout(sh);
 					char msg[64];
 					snprintf(msg, sizeof(msg), "Zoom: %.0f%%", (double)(ez * 100.0f));
 					app_status(app, msg);
@@ -2389,7 +2433,7 @@ static void app_handle_key(TSoieApp *app, const OctEdKey *k) {
 					term_renderer_sync_soie_metrics(&app->tr);
 					app_sync_ua_viewport(app);
 					shell_zoom(sh, ez);
-					shell_relayout(sh);
+					if (app->tr.text_mode != TERM_TEXT_NATIVE) shell_relayout(sh);
 					char msg[64];
 					snprintf(msg, sizeof(msg), "Zoom: %.0f%%", (double)(ez * 100.0f));
 					app_status(app, msg);
@@ -2403,7 +2447,7 @@ static void app_handle_key(TSoieApp *app, const OctEdKey *k) {
 					term_renderer_sync_soie_metrics(&app->tr);
 					app_sync_ua_viewport(app);
 					shell_zoom(sh, 1.0f);
-					shell_relayout(sh);
+					if (app->tr.text_mode != TERM_TEXT_NATIVE) shell_relayout(sh);
 					app_status(app, "Zoom & Font reset: 100%");
 					app->dirty_rect_only = false;
 					app->need_paint = true;
@@ -2416,7 +2460,7 @@ static void app_handle_key(TSoieApp *app, const OctEdKey *k) {
 						term_renderer_sync_soie_metrics(&app->tr);
 						app_sync_ua_viewport(app);
 						shell_zoom(sh, ez);
-						shell_relayout(sh);
+					if (app->tr.text_mode != TERM_TEXT_NATIVE) shell_relayout(sh);
 						char msg[64];
 						snprintf(msg, sizeof(msg), "Zoom (Native): %.0f%%", (double)(ez * 100.0f));
 						app_status(app, msg);
@@ -2440,7 +2484,7 @@ static void app_handle_key(TSoieApp *app, const OctEdKey *k) {
 						term_renderer_sync_soie_metrics(&app->tr);
 						app_sync_ua_viewport(app);
 						shell_zoom(sh, ez);
-						shell_relayout(sh);
+					if (app->tr.text_mode != TERM_TEXT_NATIVE) shell_relayout(sh);
 						char msg[64];
 						snprintf(msg, sizeof(msg), "Zoom (Native): %.0f%%", (double)(ez * 100.0f));
 						app_status(app, msg);
@@ -2565,6 +2609,7 @@ int main(int argc, char **argv) {
 	TSoieApp app;
 	memset(&app, 0, sizeof(app));
 	g_app = &app;
+	setenv("SOIE_TERM_FIT", "1", 1);
 	oct_buf_init(&app.paste_buf);
 	term_renderer_init(&app.tr);
 	app.tr.cell_px_w = cell_w;
@@ -2669,7 +2714,7 @@ int main(int argc, char **argv) {
 				if (max_burst < wheel_step * 2) max_burst = wheel_step * 2;
 				int drained = 0;
 
-				while (app.running && drained < 64) {
+				while (app.running && drained < 256) {
 					if (drained > 0 && poll(&ipfd, 1, 0) <= 0)
 						break;
 					OctEdKey k = oct_ed_read_key(0);
@@ -2708,19 +2753,34 @@ int main(int argc, char **argv) {
 
 		long sz_ms = (now_ts.tv_sec - last_sz_chk.tv_sec) * 1000L +
 		             (now_ts.tv_nsec - last_sz_chk.tv_nsec) / 1000000L;
+		static bool resize_pending = false;
+		static size_t pend_c = 0, pend_r = 0;
+		static long long resize_at = 0;
 		if (oct_ed_term_consume_winch() || sz_ms >= 250) {
 			size_t cur_c = app.term_cols, cur_r = app.term_rows;
 			oct_ed_term_get_size(&cur_c, &cur_r);
 			last_sz_chk = now_ts;
 			if (cur_c != app.term_cols || cur_r != app.term_rows) {
-				app_resize(&app, true);
+				if (!resize_pending || cur_c != pend_c || cur_r != pend_r) {
+					resize_pending = true;
+					pend_c = cur_c;
+					pend_r = cur_r;
+					resize_at = now_ms();
+				}
+			} else {
+				resize_pending = false;
+			}
+		}
+		if (resize_pending && (now_ms() - resize_at) >= 30) {
+			resize_pending = false;
+			if (app_resize(&app, true) == 0) {
 				app.dirty_rect_only = false;
 				input_dirty = true;
 			}
 		}
 
 		/* 2. Immediate paint for user interaction before heavy JS tick */
-		if (input_dirty && (app.need_paint || app.need_present)) {
+		if (!resize_pending && input_dirty && (app.need_paint || app.need_present)) {
 			app.dirty_rect_only = false;
 			app_render(&app);
 			clock_gettime(CLOCK_MONOTONIC, &last_paint_ts);
@@ -2777,14 +2837,19 @@ int main(int argc, char **argv) {
 		clock_gettime(CLOCK_MONOTONIC, &now_ts);
 		long since_paint_ms = (now_ts.tv_sec - last_paint_ts.tv_sec) * 1000L +
 		                      (now_ts.tv_nsec - last_paint_ts.tv_nsec) / 1000000L;
-		if (app.need_paint && (input_dirty || since_paint_ms >= 30)) {
+		long min_frame_ms = 30;
+		if (g_last_render_ms > 35) {
+			min_frame_ms = g_last_render_ms + 16;
+			if (min_frame_ms > 100) min_frame_ms = 100;
+		}
+		if (!resize_pending && app.need_paint && (input_dirty || since_paint_ms >= min_frame_ms)) {
 			app_render(&app);
 			clock_gettime(CLOCK_MONOTONIC, &last_paint_ts);
 			input_dirty = false;
-		} else if (app.need_present) {
+		} else if (!resize_pending && app.need_present) {
 			app_render(&app);
-		} else if (app.need_paint) {
-			int rem = (int)(30 - since_paint_ms);
+		} else if (!resize_pending && app.need_paint) {
+			int rem = (int)(min_frame_ms - since_paint_ms);
 			if (rem > 0 && (wait_ms < 0 || rem < wait_ms))
 				wait_ms = rem;
 		}
@@ -2793,6 +2858,11 @@ int main(int argc, char **argv) {
 			wait_ms = 10;
 		if (wait_ms < 0 || wait_ms > 80)
 			wait_ms = 80;
+		if (resize_pending) {
+			long rrem = 30 - (long)(now_ms() - resize_at);
+			if (rrem < 5) rrem = 5;
+			if (wait_ms > (int)rrem) wait_ms = (int)rrem;
+		}
 
 		struct pollfd pfds[2];
 		pfds[0].fd = STDIN_FILENO;

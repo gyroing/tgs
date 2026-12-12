@@ -399,6 +399,7 @@ static void trim_end(struct ls *s)
 static int text_starts_rtl(const struct box *b, int first, int n)
 {
 	int i;
+	int rtl_cnt = 0, ltr_cnt = 0, first_strong = 0;
 
 	for (i = first; i < first + n; i++) {
 		const struct frag *f = &b->frags[i];
@@ -412,8 +413,10 @@ static int text_starts_rtl(const struct box *b, int first, int n)
 			unsigned long cp;
 
 			if (c < 0x80) {
-				if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))
-					return 0;
+				if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
+					if (!first_strong) first_strong = -1;
+					ltr_cnt++;
+				}
 				pos++;
 				continue;
 			}
@@ -434,20 +437,26 @@ static int text_starts_rtl(const struct box *b, int first, int n)
 			    (cp >= 0x0750ul && cp <= 0x077Ful) ||
 			    (cp >= 0x08A0ul && cp <= 0x08FFul) ||
 			    (cp >= 0xFB50ul && cp <= 0xFDFFul) ||
-			    (cp >= 0xFE70ul && cp <= 0xFEFFul))
-				return 1;
-			if ((cp >= 0x00C0ul && cp <= 0x052Ful))
-				return 0;
+			    (cp >= 0xFE70ul && cp <= 0xFEFFul)) {
+				if (!first_strong) first_strong = 1;
+				rtl_cnt++;
+			} else if (cp >= 0x00C0ul && cp <= 0x052Ful) {
+				if (!first_strong) first_strong = -1;
+				ltr_cnt++;
+			}
 		}
 	}
-	return 0;
+	if (first_strong == 1)
+		return 1;
+	return rtl_cnt > 0 && rtl_cnt > ltr_cnt;
 }
 
 static void align(struct ls *s, struct line *l, int last)
 {
 	const struct style *st = s->b->style;
 	int explicit_rtl = kw(st, P_DIRECTION, "rtl");
-	int auto_rtl = !explicit_rtl && text_starts_rtl(s->b, l->first, l->n);
+	/* Paragraph-level auto-RTL: check first strong char from paragraph start (UAX #9 P2/P3) */
+	int auto_rtl = !explicit_rtl && text_starts_rtl(s->b, 0, l->first + l->n);
 	int is_rtl = explicit_rtl || auto_rtl;
 	int native_cells = fonts_cell_min_adv() > 0;
 	float extra = s->lr - s->pen, off = 0;

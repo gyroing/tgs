@@ -4678,6 +4678,44 @@ int oct_img_render_rgba_rect_to_grid(
 
                 uint8_t px8[8][3];
                 if (bx == 2u && by == 2u) {
+                    /* Ultra-fast exact solid 4x8 opaque cell check */
+                    const uint8_t *first_row = rgba + base_y * stride + base_x * 4u;
+                    if (first_row[3] == 255u) {
+                        uint32_t v0;
+                        memcpy(&v0, first_row, 4u);
+                        bool solid4x8 = true;
+                        for (size_t sy = 0; sy < 8u; sy++) {
+                            const uint8_t *rp = rgba + (base_y + sy) * stride + base_x * 4u;
+                            uint32_t p0, p1, p2, p3;
+                            memcpy(&p0, rp, 4u);
+                            memcpy(&p1, rp + 4u, 4u);
+                            memcpy(&p2, rp + 8u, 4u);
+                            memcpy(&p3, rp + 12u, 4u);
+                            if ((p0 ^ v0) | (p1 ^ v0) | (p2 ^ v0) | (p3 ^ v0)) {
+                                solid4x8 = false;
+                                break;
+                            }
+                        }
+                        if (solid4x8) {
+                            OctCell cell;
+                            memset(&cell, 0, sizeof(cell));
+                            if (want_color) {
+                                cell.cp = OCTANT_TABLE[0x00u];
+                                cell.bg[0] = first_row[0];
+                                cell.bg[1] = first_row[1];
+                                cell.bg[2] = first_row[2];
+                                cell.flags = OCT_CELL_HAS_BG;
+                            } else {
+                                uint32_t luma = 77u * first_row[0] + 150u * first_row[1] + 29u * first_row[2];
+                                cell.cp = (luma >= 32768u) ? OCTANT_TABLE[0xFFu] : OCTANT_TABLE[0x00u];
+                                memcpy(cell.fg, MONO_FG, 3);
+                                memcpy(cell.bg, MONO_BG, 3);
+                                cell.flags = OCT_CELL_HAS_FG | OCT_CELL_HAS_BG;
+                            }
+                            oct_grid_put_cell(dst_grid, (size_t)gc, (size_t)gr, &cell);
+                            continue;
+                        }
+                    }
                     /* Ultra-fast specialized 4x8 cell (2x2 box filter, pure shifts) */
                     for (size_t dy = 0; dy < 4u; dy++) {
                         const uint8_t *row0 = rgba + (base_y + dy * 2u) * stride + base_x * 4u;
@@ -4744,10 +4782,31 @@ int oct_img_render_rgba_rect_to_grid(
                         uint32_t luma = 77u * px8[k][0] + 150u * px8[k][1] + 29u * px8[k][2];
                         if (luma >= 32768u) mask |= (uint8_t)(1u << k);
                     }
-                } else if (exact_mode) {
-                    ui_cluster_octant_exact((const uint8_t (*)[3])px8, &mask, fg_c, bg_c);
                 } else {
-                    ui_cluster_octant_fast((const uint8_t (*)[3])px8, &mask, fg_c, bg_c);
+                    /* Near-solid fast path: skip clustering on flat/low-noise blocks */
+                    uint8_t rmin = px8[0][0], rmax = rmin;
+                    uint8_t gmin = px8[0][1], gmax = gmin;
+                    uint8_t bmin = px8[0][2], bmax = bmin;
+                    uint32_t sr = rmin, sg = gmin, sb = bmin;
+                    for (int k = 1; k < 8; k++) {
+                        uint8_t r8 = px8[k][0], g8 = px8[k][1], b8 = px8[k][2];
+                        sr += r8; sg += g8; sb += b8;
+                        if (r8 < rmin) rmin = r8; else if (r8 > rmax) rmax = r8;
+                        if (g8 < gmin) gmin = g8; else if (g8 > gmax) gmax = g8;
+                        if (b8 < bmin) bmin = b8; else if (b8 > bmax) bmax = b8;
+                    }
+                    if ((unsigned)(rmax - rmin) <= 2u &&
+                        (unsigned)(gmax - gmin) <= 2u &&
+                        (unsigned)(bmax - bmin) <= 2u) {
+                        mask = 0x00u;
+                        bg_c[0] = (uint8_t)((sr + 4u) >> 3);
+                        bg_c[1] = (uint8_t)((sg + 4u) >> 3);
+                        bg_c[2] = (uint8_t)((sb + 4u) >> 3);
+                    } else if (exact_mode) {
+                        ui_cluster_octant_exact((const uint8_t (*)[3])px8, &mask, fg_c, bg_c);
+                    } else {
+                        ui_cluster_octant_fast((const uint8_t (*)[3])px8, &mask, fg_c, bg_c);
+                    }
                 }
 
                 OctCell cell;
@@ -4765,6 +4824,42 @@ int oct_img_render_rgba_rect_to_grid(
             }
         }
         return 0;
+    }
+
+    /* Crop sub-rect for full-frame pipelines (CLAHE/Bayer/FS-err/Lab-KM) so
+     * video updates never overwrite native text or re-dither the whole screen. */
+    if (c0 > 0 || r0 > 0 || c1 < cols || r1 < rows) {
+        size_t x0 = (c0 * w) / cols;
+        size_t x1 = (c1 * w + cols - 1u) / cols;
+        size_t y0 = (r0 * h) / rows;
+        size_t y1 = (r1 * h + rows - 1u) / rows;
+        if (x1 > w) x1 = w;
+        if (y1 > h) y1 = h;
+        if (x0 >= x1 || y0 >= y1) return 0;
+        size_t sub_w = x1 - x0;
+        size_t sub_h = y1 - y0;
+        static uint8_t *s_sub_buf = NULL;
+        static size_t s_sub_cap = 0;
+        size_t need = sub_w * sub_h * 4u;
+        if (need > s_sub_cap) {
+            uint8_t *nb = (uint8_t *)realloc(s_sub_buf, need);
+            if (nb) { s_sub_buf = nb; s_sub_cap = need; }
+        }
+        if (s_sub_buf && s_sub_cap >= need) {
+            size_t src_stride = w * 4u;
+            size_t dst_stride = sub_w * 4u;
+            for (size_t yy = 0; yy < sub_h; yy++) {
+                memcpy(s_sub_buf + yy * dst_stride,
+                       rgba + (y0 + yy) * src_stride + x0 * 4u,
+                       dst_stride);
+            }
+            OctImgOptions sub_opt = *opt;
+            sub_opt.cols = c1 - c0;
+            sub_opt.rows = r1 - r0;
+            return oct_img_render_rgba_to_grid(s_sub_buf, sub_w, sub_h, css_bg, &sub_opt,
+                                                 dst_grid, dst_col + (int)c0, dst_row + (int)r0,
+                                                 NULL, NULL);
+        }
     }
 
     return oct_img_render_rgba_to_grid(rgba, w, h, css_bg, opt, dst_grid, dst_col, dst_row, NULL, NULL);

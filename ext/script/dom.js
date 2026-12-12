@@ -73,6 +73,80 @@ function list(a) {
 	return a;
 }
 
+/* Live HTMLCollection (DOM 4.2.10): re-queries when document gen changes */
+function liveList(fn) {
+	let gen = -1, arr = [];
+	const sync = () => {
+		const cg = api.gen();
+		if (cg !== gen) {
+			gen = cg;
+			arr = fn();
+		}
+		return arr;
+	};
+	const base = Object.create(typeof HTMLCollection === 'function' ?
+		HTMLCollection.prototype : Array.prototype);
+	return new Proxy(base, {
+		get(t, p, recv) {
+			if (p === 'length')
+				return sync().length;
+			if (p === Symbol.iterator)
+				return () => sync()[Symbol.iterator]();
+			if (p === 'item')
+				return (i) => sync()[i >>> 0] || null;
+			if (p === 'namedItem')
+				return (name) => {
+					const s = String(name);
+					for (const el of sync())
+						if (api.getAttr(el, 'id') === s || api.getAttr(el, 'name') === s)
+							return el;
+					return null;
+				};
+			if (p === 'forEach')
+				return (cb, th) => sync().forEach(cb, th);
+			if (typeof p === 'string') {
+				const idx = +p;
+				if (idx >= 0 && String(idx >>> 0) === p)
+					return sync()[idx];
+			}
+			const v = Reflect.get(t, p, recv);
+			if (v !== undefined)
+				return v;
+			if (typeof p === 'string' && p) {
+				for (const el of sync())
+					if (api.getAttr(el, 'id') === p || api.getAttr(el, 'name') === p)
+						return el;
+			}
+			return undefined;
+		},
+		has(t, p) {
+			if (typeof p === 'string') {
+				const idx = +p;
+				if (idx >= 0 && String(idx >>> 0) === p)
+					return idx < sync().length;
+			}
+			return p in t;
+		},
+		ownKeys() {
+			const n = sync().length, k = [];
+			for (let i = 0; i < n; i++)
+				k.push(String(i));
+			return k;
+		},
+		getOwnPropertyDescriptor(t, p) {
+			if (typeof p === 'string') {
+				const idx = +p;
+				if (idx >= 0 && String(idx >>> 0) === p) {
+					const a = sync();
+					if (idx < a.length)
+						return { configurable: true, enumerable: true, writable: false, value: a[idx] };
+				}
+			}
+			return Reflect.getOwnPropertyDescriptor(t, p);
+		},
+	});
+}
+
 /* Events */
 
 class Event {
@@ -1331,24 +1405,24 @@ const parentNode = {
 	},
 	querySelector(sel) { return query(this, sel, 1)[0] || null; },
 	querySelectorAll(sel) { return list(query(this, sel, 0)); },
-	getElementsByTagName(name) {
+	getElementsByTagName(name) {return liveList(() => {
 		name = String(name);
-		return list(query(this, name === '*' ? '*' :
+		return (query(this, name === '*' ? '*' :
 			escapeIdent(name), 0));
-	},
-	getElementsByTagNameNS(ns, name) {
+	}); },
+	getElementsByTagNameNS(ns, name) {return liveList(() => {
 		const all = query(this, '*', 0);
 		name = String(name);
-		return list(name === '*' ? all :
+		return (name === '*' ? all :
 			all.filter((e) => e.localName === name));
-	},
-	getElementsByClassName(names) {
+	}); },
+	getElementsByClassName(names) {return liveList(() => {
 		const c = String(names).trim().split(/\s+/).filter(Boolean);
 		if (!c.length)
-			return list([]);
-		return list(query(this, c.map((x) => '.' + escapeIdent(x))
+			return ([]);
+		return (query(this, c.map((x) => '.' + escapeIdent(x))
 			.join(''), 0));
-	},
+	}); },
 };
 
 function mixin(cls, m) {
@@ -2415,14 +2489,55 @@ class HTMLElement extends Element {
 	get innerText() { return textOf(this); }
 	set innerText(v) { this.textContent = v; }
 	get outerText() { return textOf(this); }
-	get offsetParent() { return document.body; }
+	get offsetParent() {
+		if (!this.isConnected || this === document.body ||
+		    this === document.documentElement)
+			return null;
+		if (!api.rect(this))
+			return null;
+		if (api.style(this, 'position') === 'fixed')
+			return null;
+		for (let p = api.up(this); p; p = api.up(p)) {
+			if (p === this)
+				break;
+			if (p instanceof ShadowRoot)
+				continue;
+			if (api.type(p) !== S_EL)
+				break;
+			if (p === document.body || p === document.documentElement)
+				return document.body;
+			const pos = api.style(p, 'position');
+			if (pos && pos !== 'static')
+				return p;
+			const tag = api.name(p);
+			if (tag === 'td' || tag === 'th' || tag === 'table')
+				return p;
+		}
+		return null;
+	}
 	get offsetTop() {
 		const r = api.rect(this);
-		return r ? Math.round(r[1]) : 0;
+		if (!r)
+			return 0;
+		const p = this.offsetParent;
+		if (p && p !== document.body) {
+			const pr = api.rect(p);
+			if (pr)
+				return Math.round(r[1] - pr[1]);
+		}
+		return Math.round(r[1]);
 	}
 	get offsetLeft() {
 		const r = api.rect(this);
-		return r ? Math.round(r[0]) : 0;
+		if (!r)
+			return 0;
+		const p = this.offsetParent;
+		if (p && p !== document.body) {
+			const pr = api.rect(p);
+			if (pr)
+				return Math.round(r[0] - pr[0]);
+		}
+		return Math.round(r[0]);
 	}
 	get offsetWidth() {
 		const r = api.rect(this);
@@ -5063,12 +5178,14 @@ const customs = new Map();
 /* The elements below n that may be custom: a selector of the defined
  * names (and customized built-ins), not a wrapper for every element */
 let customSel = '';
+const customEsc = [];
 function customsIn(n) {
 	if (!customs.size)
 		return [];
+	if (!api.first(n) && !api.shadows(n).length)
+		return [];
 	if (!customSel)
-		customSel = [...customs.keys()].map(escapeIdent).join(', ') +
-			', [is]';
+		customSel = customEsc.join(', ') + ', [is]';
 	return deepQuery(n, customSel);
 }
 /* query() in shadow trees too */
@@ -5087,6 +5204,7 @@ const customElements = {
 			throw new DOMException(name + ' already defined',
 				'NotSupportedError');
 		customs.set(name, cls);
+		customEsc.push(escapeIdent(name));
 		customSel = '';
 		let o = [];
 		try {
@@ -5596,10 +5714,12 @@ class TreeWalker {
 			return 1;
 		return typeof f === 'function' ? f(n) : f.acceptNode(n);
 	}
-	_following(n) {
-		const f = api.first(n);
-		if (f)
-			return f;
+	_following(n, skipChildren) {
+		if (!skipChildren) {
+			const f = api.first(n);
+			if (f)
+				return f;
+		}
 		for (; n && n !== this.root; n = api.parent(n)) {
 			const s = api.next(n);
 			if (s)
@@ -5609,9 +5729,13 @@ class TreeWalker {
 	}
 	nextNode() {
 		let n = this.currentNode;
-		while ((n = this._following(n)))
-			if (this._ok(n) === 1)
+		let skip = false;
+		while ((n = this._following(n, skip))) {
+			const r = this._ok(n);
+			if (r === 1)
 				return (this.currentNode = n);
+			skip = (r === 2);
+		}
 		return null;
 	}
 	previousNode() {

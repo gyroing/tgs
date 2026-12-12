@@ -8,6 +8,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 #include <math.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include "layout.h"
@@ -1598,17 +1599,41 @@ float box_ratio_h(const struct box *b, float w)
 
 /* The height of b's content laid out at width w, its height property
  * left out (a flex item's content size suggestion) */
+/* Per-pass O(1) memoization for box_content_height (eliminates O(3^N) nested flex blowup) */
+#define NCHCACHE 8192
+static struct {
+	unsigned pass;
+	const struct box *b;
+	float w, h;
+} ch_cache[NCHCACHE];
+
 float box_content_height(struct box *b, float w)
 {
 	struct box *save = g.measured;
+	float ww = w < 0 ? 0 : w;
+	unsigned idx = (unsigned)(((uintptr_t)b >> 4) ^ ((uintptr_t)b >> 13)) & (NCHCACHE - 1);
 
 	if (b->type == B_REPLACED)
 		return b->ih > 0 ? b->ih : 0;
-	g.measured = b;
-	b->lok = 0;
-	layout_alone(b, 0, 0, w < 0 ? 0 : w, -1, -1);
-	g.measured = save;
-	b->lok = 0;	/* not its real layout */
+	if (!g.trial && ch_cache[idx].pass == g.pass &&
+	    ch_cache[idx].b == b && fabsf(ch_cache[idx].w - ww) < 0.01f)
+		return ch_cache[idx].h;
+	if (spec_height(b, P_HEIGHT, -1) < 0) {
+		/* Auto/intrinsic height: reuse and keep b->lok cached for the real layout pass */
+		layout_alone(b, 0, 0, ww, -1, -1);
+	} else {
+		g.measured = b;
+		b->lok = 0;
+		layout_alone(b, 0, 0, ww, -1, -1);
+		g.measured = save;
+		b->lok = 0;	/* not its real layout */
+	}
+	if (!g.trial) {
+		ch_cache[idx].pass = g.pass;
+		ch_cache[idx].b = b;
+		ch_cache[idx].w = ww;
+		ch_cache[idx].h = b->h;
+	}
 	return b->h;
 }
 
@@ -1887,9 +1912,17 @@ static void layout_abs(struct box *b)
 		x = cx + l + b->m[3];
 	else if (r > -1e29f)
 		x = cx + cw - r - b->m[1] - w - e;
-	else
-		x = sx + b->m[3] + static_offset(b->salign[0], b->sw, w + e +
+	else {
+		/* Safe static-position alignment: never push abs box above/left of CB */
+		float sox = static_offset(b->salign[0], b->sw, w + e +
 			b->m[1] + b->m[3], b->sw >= 0);
+		float min_x = cx > 0 ? cx : 0;
+		if (sox < 0 && sx + b->m[3] + sox < min_x) {
+			sox = min_x - (sx + b->m[3]);
+			if (sox > 0) sox = 0;
+		}
+		x = sx + b->m[3] + sox;
+	}
 	x += b->b[3] + b->p[3];
 	y = t > -1e29f ? cy + t + b->m[0] : sy + b->m[0];
 	y += b->b[0] + b->p[0];
@@ -1908,24 +1941,33 @@ static void layout_abs(struct box *b)
 	}
 	h = b->h + vedges(b);
 	if (t > -1e29f && bt > -1e29f) {
-		/* the same for top, bottom and the height (10.6.4) */
+		/* Safe vertical centering: never push overflowing modal/dialog above top */
 		int mt = is_auto(st, P_MARGIN_TOP);
 		int mb = is_auto(st, P_MARGIN_BOTTOM);
 		float rest = ch - t - bt - h - b->m[0] - b->m[2];
 
 		if (mt && mb)
-			rest /= 2;
+			rest = rest > 0 ? rest / 2 : 0;
 		if (mt && rest) {
 			b->m[0] += rest;
 			translate(b, 0, rest);
 		}
 	}
-	if (t <= -1e29f && bt > -1e29f)
-		translate(b, 0, cy + ch - bt - b->m[2] - h + b->b[0] + b->p[0] -
-			b->y);
-	else if (t <= -1e29f && b->sw >= 0)
-		translate(b, 0, static_offset(b->salign[1], b->sh, h +
-			b->m[0] + b->m[2], 1));
+	if (t <= -1e29f && bt > -1e29f) {
+		float dy = cy + ch - bt - b->m[2] - h + b->b[0] + b->p[0] - b->y;
+		translate(b, 0, dy);
+	} else if (t <= -1e29f && b->sw >= 0) {
+		float soy = static_offset(b->salign[1], b->sh, h +
+			b->m[0] + b->m[2], 1);
+		float top_edge = b->y - b->b[0] - b->p[0];
+		float min_y = cy > 0 ? cy : 0;
+		if (soy < 0 && top_edge + soy < min_y) {
+			soy = min_y - top_edge;
+			if (soy > 0) soy = 0;
+		}
+		if (soy)
+			translate(b, 0, soy);
+	}
 	{
 		float tx, ty;
 

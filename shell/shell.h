@@ -97,6 +97,7 @@ void shell_private(shell *s);
 void shell_forget_logins(int private);
 /* The size of the page view. */
 void shell_resize(shell *s, int w, int h);
+void shell_set_viewport(shell *s, int w, int h, float zoom);
 /* Force full layout reflow (e.g. after font scale or text mode change). */
 void shell_relayout(shell *s);
 /* The page's zoom: device px a CSS px, 1 by default, 0.1 to 10; a
