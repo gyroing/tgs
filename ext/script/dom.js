@@ -402,7 +402,7 @@ class MessageEvent extends Event {
 		this.data = init.data === undefined ? null : init.data;
 		this.origin = init.origin || '';
 		this.source = init.source || null;
-		this.ports = [];
+		this.ports = init.ports ? Array.from(init.ports) : [];
 	}
 }
 
@@ -447,21 +447,411 @@ class EventTarget {
 	}
 }
 
-/* MessageChannel: a message is a task of its own on the other port,
- * once that one is started (onmessage, addEventListener or start()) */
+/* Cross-frame WindowProxy and MessagePort transfer state */
+const natives = new WeakSet();
+const localPorts = new Map();
+const winProxies = new Map();
+const _finfo = (!api.worker && api.frameInfo) ? api.frameInfo() : null;
+const myWinId = _finfo ? (_finfo[0] || 0) : 0;
+const parentWinId = _finfo ? (_finfo[1] || 0) : 0;
+const topWinId = _finfo ? (_finfo[2] || 0) : 0;
+const initialWindowName = _finfo ? (_finfo[3] || '') : '';
+const docReferrer = _finfo ? (_finfo[4] || '') : '';
+
+function parsePostArgs(targetOrigin, transfer) {
+	if (targetOrigin && typeof targetOrigin === 'object') {
+		return [
+			targetOrigin.targetOrigin === undefined ? '/' :
+				String(targetOrigin.targetOrigin),
+			targetOrigin.transfer || null,
+		];
+	}
+	return [
+		targetOrigin === undefined ? '*' : String(targetOrigin),
+		transfer || null,
+	];
+}
+
+function extractTransferPorts(transfer) {
+	const ids = [];
+	if (!transfer || typeof transfer[Symbol.iterator] !== 'function')
+		return ids;
+	for (const item of transfer) {
+		if (!(item instanceof MessagePort) || item._closed)
+			continue;
+		if (item._xid) {
+			const id = item._xid;
+			localPorts.delete(id);
+			item._xid = 0;
+			item._closed = true;
+			item._queue = [];
+			ids.push(id);
+		} else if (item._other && api.portPair) {
+			const pair = api.portPair();
+			if (!pair)
+				continue;
+			const peer = item._other;
+			const [id1, id2] = pair;
+			peer._other = null;
+			peer._xid = id1;
+			localPorts.set(id1, peer);
+			const pending = item._queue.splice(0);
+			item._other = null;
+			item._xid = 0;
+			item._closed = true;
+			ids.push(id2);
+			for (const qm of pending) {
+				const subIds = extractTransferPorts(qm.ports);
+				api.portPost(id1, qm.data, subIds);
+			}
+		}
+	}
+	return ids;
+}
+
+function crossOriginError(prop) {
+	return new DOMException('Blocked a frame from accessing a ' +
+		'cross-origin frame.' + (prop !== undefined ?
+		' [' + String(prop) + ']' : ''), 'SecurityError');
+}
+
+const proxyNoop = function () {};
+natives.add(proxyNoop);
+const XORIGIN_KEYS = ['window', 'self', 'location', 'close', 'closed',
+	'focus', 'blur', 'frames', 'length', 'top', 'opener', 'parent',
+	'postMessage'];
+
+function windowProxyFor(winId) {
+	if (!winId)
+		return null;
+	if (winId === myWinId)
+		return g;
+	let proxy = winProxies.get(winId);
+	if (proxy)
+		return proxy;
+	const postMessage = function postMessage(data, targetOrigin, transfer) {
+		const [to, xfer] = parsePostArgs(targetOrigin, transfer);
+		const pids = extractTransferPorts(xfer);
+		if (api.framePost)
+			api.framePost(winId, data, to, pids);
+	};
+	natives.add(postMessage);
+	const locStub = Object.create(null);
+	Object.defineProperties(locStub, {
+		href: {
+			get() { throw crossOriginError('location.href'); },
+			set() {},
+			configurable: true,
+		},
+		replace: { value: proxyNoop, configurable: true },
+		assign: { value: proxyNoop, configurable: true },
+		toString: {
+			value() { throw crossOriginError('location.toString'); },
+			configurable: true,
+		},
+	});
+	const getVal = (p) => {
+		if (p === 'window' || p === 'self' || p === 'frames')
+			return proxy;
+		if (p === 'postMessage')
+			return postMessage;
+		if (p === 'closed')
+			return api.frameClosed ? api.frameClosed(winId) : false;
+		if (p === 'length')
+			return api.frameCount ? api.frameCount(winId) : 0;
+		if (p === 'parent') {
+			const pid = api.frameLookup ?
+				api.frameLookup(winId, '__parent__', -1) : 0;
+			return pid ? windowProxyFor(pid) : proxy;
+		}
+		if (p === 'top') {
+			const tid = api.frameLookup ?
+				api.frameLookup(winId, '__top__', -1) : 0;
+			return tid ? windowProxyFor(tid) : proxy;
+		}
+		if (p === 'opener')
+			return null;
+		if (p === 'location')
+			return locStub;
+		if (p === 'focus' || p === 'blur' || p === 'close')
+			return proxyNoop;
+		return undefined;
+	};
+	const target = Object.create(null);
+	proxy = new Proxy(target, {
+		get(t, p) {
+			if (XORIGIN_KEYS.includes(p))
+				return getVal(p);
+			if (p === Symbol.toStringTag)
+				return 'Window';
+			if (p === 'then' || typeof p === 'symbol')
+				return undefined;
+			if (typeof p === 'string' && api.frameLookup) {
+				if (/^\d+$/.test(p)) {
+					const cid = api.frameLookup(winId, null, +p);
+					return cid ? windowProxyFor(cid) : undefined;
+				}
+				const cid = api.frameLookup(winId, p, -1);
+				if (cid)
+					return windowProxyFor(cid);
+			}
+			throw crossOriginError(p);
+		},
+		set(t, p) {
+			if (p === 'location')
+				return true;
+			throw crossOriginError(p);
+		},
+		has(t, p) {
+			if (XORIGIN_KEYS.includes(p))
+				return true;
+			if (typeof p === 'string' && api.frameLookup) {
+				if (/^\d+$/.test(p))
+					return !!api.frameLookup(winId, null, +p);
+				return !!api.frameLookup(winId, p, -1);
+			}
+			return false;
+		},
+		ownKeys() {
+			const k = XORIGIN_KEYS.slice();
+			const n = api.frameCount ? api.frameCount(winId) : 0;
+			for (let i = 0; i < n; i++)
+				k.push(String(i));
+			return k;
+		},
+		getOwnPropertyDescriptor(t, p) {
+			if (XORIGIN_KEYS.includes(p))
+				return { configurable: true, enumerable: false,
+					writable: p === 'location', value: getVal(p) };
+			if (typeof p === 'string' && /^\d+$/.test(p) && api.frameLookup) {
+				const cid = api.frameLookup(winId, null, +p);
+				if (cid)
+					return { configurable: true, enumerable: true,
+						writable: false, value: windowProxyFor(cid) };
+			}
+			return undefined;
+		},
+	});
+	winProxies.set(winId, proxy);
+	return proxy;
+}
+
+/* Same-origin blank / about:blank / javascript: iframes (used by
+ * reCAPTCHA/BotGuard sandboxes for clean built-ins and document access) */
+const blankFrames = new WeakMap();
+function isBlankIframe(el) {
+	if (api.getAttr(el, 'srcdoc') !== null)
+		return false;
+	const raw = api.getAttr(el, 'src');
+	if (raw === null)
+		return true;
+	const s = raw.trim().toLowerCase();
+	return s === '' || s === 'about:blank' ||
+		s.startsWith('about:blank?') || s.startsWith('about:blank#') ||
+		s.startsWith('javascript:');
+}
+
+function runBlankScript(doc, el) {
+	if (!doc || !doc._view || el._blankRan)
+		return;
+	if (api.type(el) !== S_EL || api.name(el) !== 'script')
+		return;
+	el._blankRan = true;
+	if (api.getAttr(el, 'src') !== null)
+		return;
+	const code = textOf(el);
+	if (!code)
+		return;
+	const win = doc._view;
+	try {
+		const fn = new FunctionNative('window', 'self', 'document', 'parent',
+			'top', 'frames', 'frameElement', 'location', code);
+		fn.call(win, win, win, doc, g, g.top, win, win.frameElement,
+			win.location);
+	} catch (e) {
+		report(e);
+	}
+}
+
+function flushBlankDoc(doc) {
+	const html = doc._blankBuf || '';
+	doc._blankBuf = '';
+	if (!html)
+		return;
+	const parsed = api.newDocument(html);
+	for (let k; (k = api.first(doc)); )
+		api.remove(k);
+	for (let k; (k = api.first(parsed)); ) {
+		api.adopt(doc, k);
+		api.insert(doc, k, null);
+	}
+	for (const sc of query(doc, 'script', 0))
+		runBlankScript(doc, sc);
+}
+
+function blankFrameFor(el) {
+	let bf = blankFrames.get(el);
+	if (bf)
+		return bf;
+	const doc = api.newDocument('<!DOCTYPE html><html><head></head><body></body></html>');
+	const evTarget = new EventTarget();
+	const own = Object.create(null);
+	const loc = {
+		get href() { return 'about:blank'; },
+		set href(v) { el.src = String(v); },
+		assign(v) { el.src = String(v); },
+		replace(v) { el.src = String(v); },
+		reload() {},
+		toString() { return 'about:blank'; },
+		get origin() { return location.origin; },
+		get protocol() { return 'about:'; },
+		get host() { return ''; },
+		get hostname() { return ''; },
+		get port() { return ''; },
+		get pathname() { return 'blank'; },
+		get search() { return ''; },
+		get hash() { return ''; },
+		get ancestorOrigins() { return list([location.origin]); },
+	};
+	const postMessage = function postMessage(data, targetOrigin, transfer) {
+		const [to, xfer] = parsePostArgs(targetOrigin, transfer);
+		if (to !== '*' && to !== '/' && to !== location.origin) {
+			try {
+				if (new URL(to).origin !== location.origin)
+					return;
+			} catch (e) {
+				return;
+			}
+		}
+		const ports = [];
+		if (xfer && typeof xfer[Symbol.iterator] === 'function') {
+			for (const item of xfer)
+				if (item instanceof MessagePort)
+					ports.push(item);
+		}
+		addTimer(() => dispatch(evTarget, new MessageEvent('message', {
+			data, origin: location.origin, source: g, ports,
+		})), 0, [], false);
+	};
+	natives.add(postMessage);
+	const addEL = EventTarget.prototype.addEventListener.bind(evTarget);
+	const remEL = EventTarget.prototype.removeEventListener.bind(evTarget);
+	const dispEL = EventTarget.prototype.dispatchEvent.bind(evTarget);
+	const evalFn = function (x) {
+		return typeof x === 'string' ? (0, evalNative)(x) : x;
+	};
+	natives.add(evalFn);
+	let win;
+	const resolveProp = (t, p) => {
+		if (p === 'window' || p === 'self' || p === 'frames' ||
+		    p === 'globalThis')
+			return win;
+		if (p === 'document')
+			return doc;
+		if (p === 'parent')
+			return g;
+		if (p === 'top')
+			return g.top;
+		if (p === 'opener')
+			return null;
+		if (p === 'frameElement')
+			return el;
+		if (p === 'closed')
+			return !el.isConnected;
+		if (p === 'length')
+			return 0;
+		if (p === 'name')
+			return el.getAttribute('name') || '';
+		if (p === 'location')
+			return loc;
+		if (p === 'origin')
+			return location.origin;
+		if (p === 'postMessage')
+			return postMessage;
+		if (p === 'addEventListener')
+			return addEL;
+		if (p === 'removeEventListener')
+			return remEL;
+		if (p === 'dispatchEvent')
+			return dispEL;
+		if (p === 'eval')
+			return evalFn;
+		if (p === 'Function')
+			return FunctionNative;
+		if (p === Symbol.toStringTag)
+			return 'Window';
+		if (Object.prototype.hasOwnProperty.call(t, p))
+			return t[p];
+		return g[p];
+	};
+	win = new Proxy(own, {
+		get(t, p) { return resolveProp(t, p); },
+		set(t, p, v) {
+			if (p === 'location') {
+				el.src = String(v);
+				return true;
+			}
+			if (p === 'name') {
+				el.setAttribute('name', String(v));
+				return true;
+			}
+			if (typeof p === 'string' && p.startsWith('on')) {
+				(evTarget[HANDLERS] || (evTarget[HANDLERS] =
+					Object.create(null)))[p.slice(2)] =
+					typeof v === 'function' ? v : null;
+				return true;
+			}
+			t[p] = v;
+			return true;
+		},
+		has(t, p) {
+			return p in t || p in g || XORIGIN_KEYS.includes(p);
+		},
+		deleteProperty(t, p) {
+			delete t[p];
+			return true;
+		},
+	});
+	doc._view = win;
+	doc._blankOpen = false;
+	doc._blankBuf = '';
+	bf = { win, doc };
+	blankFrames.set(el, bf);
+	return bf;
+}
+
+/* MessageChannel: supports both same-context ports and cross-frame transfer */
 class MessagePort extends EventTarget {
 	constructor() {
 		super();
 		this._other = null;
+		this._xid = 0;
+		this._closed = false;
 		this._started = false;
 		this._queue = [];
 		this._sched = false;
 	}
-	postMessage(data) {
+	postMessage(data, transfer) {
+		if (this._closed)
+			return;
+		const xfer = transfer && !Array.isArray(transfer) &&
+			typeof transfer === 'object' && 'transfer' in transfer ?
+			transfer.transfer : transfer;
+		if (this._xid) {
+			const pids = extractTransferPorts(xfer);
+			api.portPost(this._xid, data, pids);
+			return;
+		}
 		const to = this._other;
 		if (!to)
 			return;
-		to._queue.push(data);
+		const ports = [];
+		if (xfer && typeof xfer[Symbol.iterator] === 'function') {
+			for (const item of xfer)
+				if (item instanceof MessagePort)
+					ports.push(item);
+		}
+		to._queue.push({ data, ports });
 		to._flush();
 	}
 	_flush() {
@@ -470,9 +860,14 @@ class MessagePort extends EventTarget {
 		this._sched = true;
 		addTimer(() => {
 			this._sched = false;
-			const data = this._queue.shift();
+			if (!this._queue.length)
+				return;
+			const item = this._queue.shift();
 			this._flush();
-			dispatch(this, new MessageEvent('message', { data }));
+			dispatch(this, new MessageEvent('message', {
+				data: item.data,
+				ports: item.ports || [],
+			}));
 		}, 0, [], false);
 	}
 	start() {
@@ -480,6 +875,13 @@ class MessagePort extends EventTarget {
 		this._flush();
 	}
 	close() {
+		this._closed = true;
+		if (this._xid) {
+			localPorts.delete(this._xid);
+			if (api.portClose)
+				api.portClose(this._xid);
+			this._xid = 0;
+		}
 		if (this._other)
 			this._other._other = null;
 		this._other = null;
@@ -503,6 +905,40 @@ class MessageChannel {
 		this.port2._other = this.port1;
 	}
 }
+
+/* Cross-frame message delivery from C (script.c post_message) */
+api.frameMessage = function (portId, sourceWin, sourceEl, origin, data, portIds) {
+	if (api.names)
+		api.names();
+	const ports = [];
+	if (portIds && portIds.length) {
+		for (const pid of portIds) {
+			const p = new MessagePort();
+			p._xid = pid;
+			localPorts.set(pid, p);
+			ports.push(p);
+		}
+	}
+	if (portId) {
+		const port = localPorts.get(portId);
+		if (!port || port._closed)
+			return;
+		port._queue.push({ data, ports });
+		port._flush();
+		return;
+	}
+	let src = null;
+	if (sourceEl && api.type(sourceEl) === S_EL && api.name(sourceEl) === 'iframe')
+		src = sourceEl.contentWindow;
+	if (!src && sourceWin)
+		src = windowProxyFor(sourceWin);
+	dispatch(g, new MessageEvent('message', {
+		data,
+		origin: origin || '',
+		source: src,
+		ports,
+	}));
+};
 
 /* Window events whose handlers are <body> attributes */
 const BODY_WINDOW = /^(load|unload|beforeunload|resize|scroll|error|message|popstate|hashchange|focus|blur|online|offline|pageshow|pagehide|storage)$/;
@@ -1073,8 +1509,28 @@ function insert(parent, node, ref) {
 		disconnected(node);
 	if (customs.size)
 		connected(nodes);
-	for (const n of nodes)
+	const rootDoc = rootOf(parent);
+	for (const n of nodes) {
 		linkLoad(n, false);
+		if (api.type(n) === S_EL && api.name(n) === 'iframe') {
+			if (api.names)
+				api.names();
+			if (n.isConnected && isBlankIframe(n)) {
+				const ifr = n;
+				addTimer(() => {
+					if (ifr.isConnected && isBlankIframe(ifr))
+						dispatch(ifr, new Event('load'));
+				}, 0, [], false);
+			}
+		}
+		if (rootDoc && rootDoc._view && api.type(n) === S_EL) {
+			if (api.name(n) === 'script')
+				runBlankScript(rootDoc, n);
+			else
+				for (const sc of query(n, 'script', 0))
+					runBlankScript(rootDoc, sc);
+		}
+	}
 	return node;
 }
 
@@ -3263,8 +3719,23 @@ reflect(HTMLTableCellElement, ['colSpan', 'rowSpan'], 'int');
 html('HTMLTableColElement', ['col', 'colgroup']);
 html('HTMLTableCaptionElement', ['caption']);
 html('HTMLIFrameElement', ['iframe'], (B) => class extends B {
-	get contentWindow() { return null; }
-	get contentDocument() { return null; }
+	get contentWindow() {
+		if (!this.isConnected)
+			return null;
+		if (isBlankIframe(this))
+			return blankFrameFor(this).win;
+		if (!api.frameWin)
+			return null;
+		const id = api.frameWin(this);
+		return id ? windowProxyFor(id) : null;
+	}
+	get contentDocument() {
+		if (!this.isConnected)
+			return null;
+		if (isBlankIframe(this))
+			return blankFrameFor(this).doc;
+		return null;
+	}
 });
 reflect(HTMLIFrameElement, ['src'], 'url');
 reflect(HTMLIFrameElement, ['name', 'width', 'height', 'allow',
@@ -5527,7 +5998,7 @@ class Document extends Node {
 	get location() { return location; }
 	set location(v) { location.href = v; }
 	get domain() { return location.hostname; }
-	get referrer() { return ''; }
+	get referrer() { return docReferrer; }
 	get cookie() { return api.cookie(); }
 	set cookie(v) { api.cookie(String(v)); }
 	get readyState() { return readyState; }
@@ -5545,7 +6016,7 @@ class Document extends Node {
 				return k;
 		return null;
 	}
-	get defaultView() { return this === document ? g : null; }
+	get defaultView() { return this === document ? g : (this._view || null); }
 	get all() { return htmlAll; }
 	/* a focused node of a shadow tree: its host */
 	get activeElement() {
@@ -5657,10 +6128,29 @@ class Document extends Node {
 		api.adopt(this, n);
 		return n;
 	}
-	write(...s) { api.write(s.join('')); }
-	writeln(...s) { api.write(s.join('') + '\n'); }
-	open() { return this; }
-	close() {}
+	write(...s) {
+		if (this._view) {
+			this._blankBuf = (this._blankBuf || '') + s.join('');
+			if (!this._blankOpen)
+				flushBlankDoc(this);
+			return;
+		}
+		api.write(s.join(''));
+	}
+	writeln(...s) { this.write(s.join('') + '\n'); }
+	open() {
+		if (this._view) {
+			this._blankOpen = true;
+			this._blankBuf = '';
+		}
+		return this;
+	}
+	close() {
+		if (this._view && this._blankOpen) {
+			this._blankOpen = false;
+			flushBlankDoc(this);
+		}
+	}
 	/* in a shadow tree: its host */
 	elementFromPoint(x, y) {
 		const n = api.hit(+x || 0, +y || 0);
@@ -5847,7 +6337,14 @@ const location = {
 	replace(v) { navigate(String(v), true); },
 	reload() { api.navigate(href, true); },
 	toString() { return href; },
-	get ancestorOrigins() { return list([]); },
+	get ancestorOrigins() {
+		if (parentWinId && docReferrer) {
+			try {
+				return list([new URL(docReferrer).origin]);
+			} catch (e) {}
+		}
+		return list([]);
+	},
 };
 for (const k of ['protocol', 'host', 'hostname', 'port', 'pathname',
 	'search', 'hash', 'origin'])
@@ -8098,6 +8595,54 @@ crypto.subtle = subtle;
  * page fetches the worker's script, as browsers do.
  */
 const workerObjs = new Map();
+class WebSocket extends EventTarget {
+	static get CONNECTING() { return 0; }
+	static get OPEN() { return 1; }
+	static get CLOSING() { return 2; }
+	static get CLOSED() { return 3; }
+	constructor(url, protocols) {
+		super();
+		this.url = String(url || '');
+		this.protocol = '';
+		this.extensions = '';
+		this.binaryType = 'blob';
+		this.bufferedAmount = 0;
+		this.readyState = 0;
+		this.onopen = null;
+		this.onmessage = null;
+		this.onerror = null;
+		this.onclose = null;
+		this._closedByApp = false;
+		addTimer(() => {
+			if (this._closedByApp) return;
+			this.readyState = 1;
+			const ev = new Event('open');
+			if (typeof this.onopen === 'function') this.onopen(ev);
+			dispatch(this, ev);
+		}, 0, [], false);
+	}
+	get CONNECTING() { return 0; }
+	get OPEN() { return 1; }
+	get CLOSING() { return 2; }
+	get CLOSED() { return 3; }
+	send(_data) {
+		if (this.readyState !== 1) return;
+	}
+	close(code, reason) {
+		if (this.readyState === 3) return;
+		this._closedByApp = true;
+		this.readyState = 3;
+		const ev = new Event('close');
+		ev.code = code || 1000;
+		ev.reason = reason ? String(reason) : '';
+		ev.wasClean = true;
+		addTimer(() => {
+			if (typeof this.onclose === 'function') this.onclose(ev);
+			dispatch(this, ev);
+		}, 0, [], false);
+	}
+}
+
 class Worker extends EventTarget {
 	constructor(url, opts = {}) {
 		super();
@@ -8636,8 +9181,11 @@ const cookieStore = {
 
 /* Globals */
 const globals = {
-	window: g, self: g, top: g, parent: g, frames: g, opener: null,
-	frameElement: null, closed: false, length: 0, name: '',
+	window: g, self: g,
+	top: topWinId && topWinId !== myWinId ? windowProxyFor(topWinId) : g,
+	parent: parentWinId ? windowProxyFor(parentWinId) : g,
+	frames: g, opener: null,
+	frameElement: null, closed: false, length: 0, name: initialWindowName,
 	status: '', origin: '', isSecureContext: true, crossOriginIsolated: false,
 	location, history, navigator, screen, performance, console, CSS,
 	crypto, CryptoKey,
@@ -8665,7 +9213,7 @@ const globals = {
 	TreeWalker, NodeIterator: TreeWalker, Range,
 	NodeList: Array, HTMLCollection: Array, URL, URLSearchParams,
 	TextEncoder, TextDecoder, Blob, File, FileReader, DataTransfer, DragEvent, ClipboardEvent, FormData, Headers, Request,
-	ReadableStream, Worker,
+	ReadableStream, WebSocket, Worker,
 	Response, fetch, XMLHttpRequest, XMLHttpRequestEventTarget,
 	XMLHttpRequestUpload, AbortController, AbortSignal,
 	Storage, MutationObserver, MutationRecord, IntersectionObserver,
@@ -8719,9 +9267,24 @@ const globals = {
 		return null;
 	},
 	close: () => {},
-	postMessage: (data) => {
+	postMessage: (data, targetOrigin, transfer) => {
+		const [to, xfer] = parsePostArgs(targetOrigin, transfer);
+		if (to !== '*' && to !== '/' && to !== location.origin) {
+			try {
+				if (new URL(to).origin !== location.origin)
+					return;
+			} catch (e) {
+				return;
+			}
+		}
+		const ports = [];
+		if (xfer && typeof xfer[Symbol.iterator] === 'function') {
+			for (const item of xfer)
+				if (item instanceof MessagePort)
+					ports.push(item);
+		}
 		addTimer(() => dispatch(g, new MessageEvent('message',
-			{ data, origin: location.origin, source: g })), 0, [], false);
+			{ data, origin: location.origin, source: g, ports })), 0, [], false);
 	},
 	getSelection: () => selection,
 	scrollTo: (x, y) => {
@@ -8767,7 +9330,6 @@ for (const k of ['addEventListener', 'removeEventListener', 'dispatchEvent'])
  * globals once they are set (getters are not called) answers as a
  * native one; the page's own functions show their source.
  */
-const natives = new WeakSet();
 function nativeLook() {
 	const seen = new Set(), todo = [g];
 	const fnString = Function.prototype.toString;
@@ -8855,20 +9417,43 @@ for (const k of Object.keys(globals))
  * script and each event: a proxy there would make every unknown name
  * undefined, where scripts expect a ReferenceError.
  */
+Object.defineProperty(g, 'length', {
+	get: () => api.frameCount ? api.frameCount(0) : 0,
+	configurable: true,
+});
 const namedProps = Object.create(Object.getPrototypeOf(Window.prototype));
 Object.setPrototypeOf(Window.prototype, namedProps);
 let namedGen = -1;
+let namedFrames = 0;
 api.names = function () {
 	const gen = api.gen();
 	if (gen === namedGen)
 		return;
 	namedGen = gen;
 	document.forms;		/* the forms' controls by name: form.q */
+	const fcnt = api.frameCount ? api.frameCount(0) : 0;
+	for (let i = namedFrames; i < fcnt; i++) {
+		const idx = i;
+		Object.defineProperty(namedProps, String(idx), {
+			get() {
+				const cid = api.frameLookup ?
+					api.frameLookup(0, null, idx) : 0;
+				return cid ? windowProxyFor(cid) : undefined;
+			},
+			configurable: true,
+		});
+	}
+	if (fcnt > namedFrames)
+		namedFrames = fcnt;
 	for (const n of api.ids()) {
 		if (n in g)
 			continue;
 		Object.defineProperty(namedProps, n, {
 			get() {
+				const ifr = document.querySelector('iframe[name="' +
+					CSS.escape(n) + '"]');
+				if (ifr)
+					return ifr.contentWindow;
 				return document.getElementById(n) ||
 					document.querySelector('form[name="' +
 					CSS.escape(n) + '"], img[name="' +

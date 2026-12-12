@@ -242,6 +242,24 @@ typedef struct {
 	int (*read_file)(void *data, soie_node *el, char *name, size_t name_sz,
 		char *mime, size_t mime_sz, void **bytes, size_t *len,
 		long long *mtime_ms);
+	/* Cross-frame WindowProxy, postMessage, and MessagePort transfer hooks.
+	 * All are optional (may be NULL when host does not manage iframes). */
+	unsigned int (*frame_info)(void *data, unsigned int *parent_win,
+		unsigned int *top_win, char *name, size_t name_sz,
+		char *referrer, size_t ref_sz);
+	unsigned int (*frame_win)(void *data, soie_node *iframe_el);
+	unsigned int (*frame_lookup)(void *data, unsigned int win_id,
+		const char *key, int index);
+	int (*frame_count)(void *data, unsigned int win_id);
+	int (*frame_closed)(void *data, unsigned int win_id);
+	int (*frame_post)(void *data, unsigned int target_win,
+		const char *target_origin, const void *bytes, size_t len,
+		const unsigned int *ports, int nports);
+	int (*port_pair)(void *data, unsigned int *id1, unsigned int *id2);
+	int (*port_post)(void *data, unsigned int port_id,
+		const void *bytes, size_t len,
+		const unsigned int *ports, int nports);
+	void (*port_close)(void *data, unsigned int port_id);
 } soie_script_host;
 
 #define SOIE_MOD_SHIFT 1
@@ -274,6 +292,11 @@ struct soie_ext_script {
 	int (*event)(void *ctx, soie_node *target, const soie_event *ev);
 	/* Run due timers and jobs; ms until the next timer, -1: none. */
 	int (*tick)(void *ctx);
+	/* Deliver a cross-frame or transferred MessagePort message. */
+	void (*post_message)(void *ctx, unsigned int port_id,
+		unsigned int source_win, soie_node *source_el,
+		const char *origin, const void *bytes, size_t len,
+		const unsigned int *ports, int nports);
 };
 
 /*
@@ -295,6 +318,12 @@ int soie_script_event(soie_node *doc, soie_node *target,
 	const soie_event *ev);
 /* Timers: run the due ones; ms until the next one, -1 when none. */
 int soie_script_tick(soie_node *doc);
+/* Deliver a cross-frame or MessagePort message to doc's script context. */
+void soie_script_post_message(soie_node *doc, unsigned int port_id,
+	unsigned int source_win, soie_node *source_el, const char *origin,
+	const void *bytes, size_t len, const unsigned int *ports, int nports);
+/* Nonzero while doc has a running script context. */
+int soie_script_active(const soie_node *doc);
 /* Stop scripts (soie_node_free() on the document does it too). */
 void soie_script_stop(soie_node *doc);
 

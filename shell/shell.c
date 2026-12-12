@@ -13,6 +13,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <ctype.h>
 #include <string.h>
 #include <strings.h>
 #include <poll.h>
@@ -89,14 +90,37 @@ struct poprow {
  * its own, without scripts, that the page's shell ticks, paints into
  * px and gives the input to; the engine shows px in the iframe's box.
  */
-#define FRAMES_MAX 16	/* iframes loaded in a page */
+#define FRAMES_MAX 32	/* iframes loaded in a page */
 #define FRAMES_DEPTH 3	/* iframes in iframes */
 /* What a sandbox attribute allows (none: all) */
 enum { SB_TOP = 1, SB_POPUPS = 2, SB_FORMS = 4, SB_SCRIPTS = 8, SB_ALL = 15 };
+
+/* Queued cross-frame postMessage or transferred MessagePort message */
+struct xmsg {
+	struct xmsg *next;
+	unsigned int port_id;	/* 0: window message; >0: target MessagePort id */
+	unsigned int source_win;
+	char *origin;
+	char *target_origin;
+	unsigned char *data;
+	size_t len;
+	unsigned int *ports;
+	int nports;
+};
+
+/* Cross-context MessagePort endpoint table entry */
+struct xport {
+	unsigned int id;
+	unsigned int peer_id;
+	unsigned int owner_win;	/* 0: closed / owner shell freed */
+};
+
 struct frame {
 	soie_node *doc, *el;	/* the iframe, in that page */
 	struct shell *kid;	/* its page; NULL: none (yet) */
+	unsigned int win_id;	/* stable WindowProxy id across loads */
 	int tried;		/* loaded from src, or found nothing to load */
+	int loaded;		/* load event fired on el for current kid */
 	char *src;		/* its src, or srcdoc's text, when loaded */
 	int srcdoc;
 	int box[4];		/* its content box at the last paint, x y w h
@@ -104,6 +128,7 @@ struct frame {
 	unsigned char *px;	/* the kid's pixels, w x h */
 	int w, h;
 	int stale;		/* px is to paint again */
+	struct xmsg *inbox, *inbox_tail;
 };
 
 struct shell {
@@ -252,9 +277,12 @@ struct shell {
 	int frame_guard;	/* its parent's guard: SOIE_REQ_NO_* */
 	struct frame frames[FRAMES_MAX];
 	int nframes;
+	unsigned long frames_gen;	/* document gen at last DOM iframe scan */
 	struct frame *kfocus;
 	int fdirty;		/* fdmg is to paint: page px x0 y0 x1 y1 */
 	int fdmg[4];
+	unsigned int win_id;	/* unique window id for cross-frame messaging */
+	struct xmsg *msg_inbox, *msg_tail;
 	int mx, my;		/* the pointer, last seen: for the wheel */
 };
 
@@ -291,9 +319,33 @@ static pthread_t main_thread;	/* the shells': scripts' background
 				 * requests come from others */
 static struct shell *shells;
 static unsigned gens;		/* the last load's gen */
+static unsigned int next_win_id;
+static unsigned int next_port_id;
+static struct xport *xports;
+static size_t nxports, capxports;
 
 static int page_changed(struct shell *s);
 static void frames_free(struct shell *s);
+static int has_node(soie_node *root, const soie_node *want);
+static void xmsg_free_list(struct xmsg *m);
+static void xports_drop_owner(unsigned int win_id);
+static void deliver_messages(struct shell *s);
+static unsigned int js_frame_info(void *data, unsigned int *parent_win,
+	unsigned int *top_win, char *name, size_t name_sz,
+	char *referrer, size_t ref_sz);
+static unsigned int js_frame_win(void *data, soie_node *iframe_el);
+static unsigned int js_frame_lookup(void *data, unsigned int win_id,
+	const char *key, int index);
+static int js_frame_count(void *data, unsigned int win_id);
+static int js_frame_closed(void *data, unsigned int win_id);
+static int js_frame_post(void *data, unsigned int target_win,
+	const char *target_origin, const void *bytes, size_t len,
+	const unsigned int *ports, int nports);
+static int js_port_pair(void *data, unsigned int *id1, unsigned int *id2);
+static int js_port_post(void *data, unsigned int port_id,
+	const void *bytes, size_t len,
+	const unsigned int *ports, int nports);
+static void js_port_close(void *data, unsigned int port_id);
 static const unsigned char *frame_px(void *data, soie_node *el,
 	const float *box, int bgra, int *w, int *h);
 static const char *site_of(struct shell *s);
@@ -1494,6 +1546,12 @@ static void doc_arrived(struct shell *s, struct job *j)
 	else
 		debug(1, "page failed, %s: %s", r->error, j->url);
 	debug_page(j->ok ? r->url : j->url);
+	/* Keep pre-load messages queued for an iframe's initial navigation;
+	 * drop stale messages on top-level or subsequent navigations. */
+	if (!s->parent || s->page.doc) {
+		xmsg_free_list(s->msg_inbox);
+		s->msg_inbox = s->msg_tail = NULL;
+	}
 	frames_free(s);
 	drop_resources(s);
 	s->focus = NULL;
@@ -2244,15 +2302,197 @@ static struct frame *frame_of(struct shell *s, const soie_node *el)
 	return NULL;
 }
 
+static void xmsg_free(struct xmsg *m)
+{
+	if (!m)
+		return;
+	free(m->origin);
+	free(m->target_origin);
+	free(m->data);
+	free(m->ports);
+	free(m);
+}
+
+static void xmsg_free_list(struct xmsg *m)
+{
+	struct xmsg *next;
+
+	for (; m; m = next) {
+		next = m->next;
+		xmsg_free(m);
+	}
+}
+
+static void xmsg_push(struct xmsg **head, struct xmsg **tail, struct xmsg *m)
+{
+	m->next = NULL;
+	if (*tail)
+		(*tail)->next = m;
+	else
+		*head = m;
+	*tail = m;
+}
+
+static struct xport *xport_find(unsigned int id)
+{
+	size_t i;
+
+	if (!id)
+		return NULL;
+	for (i = 0; i < nxports; i++)
+		if (xports[i].id == id)
+			return &xports[i];
+	return NULL;
+}
+
+static void xports_compact(void)
+{
+	size_t i, out = 0;
+
+	for (i = 0; i < nxports; i++) {
+		struct xport *p = &xports[i];
+		struct xport *peer = p->peer_id ? xport_find(p->peer_id) : NULL;
+
+		if (!p->owner_win && (!peer || !peer->owner_win))
+			p->id = 0;
+	}
+	for (i = 0; i < nxports; i++) {
+		if (!xports[i].id)
+			continue;
+		if (out != i)
+			xports[out] = xports[i];
+		out++;
+	}
+	nxports = out;
+}
+
+static void xports_drop_owner(unsigned int win_id)
+{
+	size_t i;
+
+	if (!win_id)
+		return;
+	for (i = 0; i < nxports; i++)
+		if (xports[i].owner_win == win_id)
+			xports[i].owner_win = 0;
+	xports_compact();
+}
+
+static void shell_url_origin(const char *url, char *out, size_t size)
+{
+	static const char *const special[] = { "http", "80", "https", "443",
+		"ws", "80", "wss", "443", "ftp", "21", "file", "", NULL };
+	const char *h, *e, *p, *port;
+	size_t n, i, k;
+	int s;
+
+	snprintf(out, size, "null");
+	if (!url || !*url)
+		return;
+	if (!strncasecmp(url, "blob:", 5))
+		url += 5;
+	n = strcspn(url, ":/?#");
+	if (url[n] != ':' || strncmp(url + n, "://", 3))
+		return;
+	for (s = 0; special[s] && (strlen(special[s]) != n ||
+	     strncasecmp(url, special[s], n)); s += 2)
+		;
+	if (!special[s])
+		return;
+	h = url + n + 3;
+	e = h + strcspn(h, "/?#\\");
+	for (p = h; p < e; p++)
+		if (*p == '@')
+			h = p + 1;
+	for (p = e; p > h && p[-1] != ':' && p[-1] != ']'; p--)
+		;
+	port = p > h && p[-1] == ':' ? p : NULL;
+	k = (size_t)((port ? port - 1 : e) - h);
+	if (n + 3 + (size_t)(e - h) + 1 > size)
+		return;
+	for (i = 0; i < n; i++)
+		out[i] = (char)tolower((unsigned char)url[i]);
+	memcpy(out + n, "://", 3);
+	for (i = 0; i < k; i++)
+		out[n + 3 + i] = (char)tolower((unsigned char)h[i]);
+	out[n + 3 + k] = 0;
+	if (port && e > port && ((size_t)(e - port) != strlen(special[s + 1])
+	    || strncmp(port, special[s + 1], (size_t)(e - port))))
+		snprintf(out + n + 3 + k, size - n - 3 - k, ":%.*s",
+			(int)(e - port), port);
+}
+
+static struct shell *shell_by_win(unsigned int wid)
+{
+	struct shell *s;
+
+	if (!wid)
+		return NULL;
+	for (s = shells; s; s = s->next)
+		if (s->win_id == wid)
+			return s;
+	return NULL;
+}
+
+static struct frame *frame_by_win(unsigned int wid, struct shell **parent_out)
+{
+	struct shell *s;
+	int i;
+
+	if (!wid)
+		return NULL;
+	for (s = shells; s; s = s->next) {
+		for (i = 0; i < s->nframes; i++) {
+			if (s->frames[i].win_id == wid &&
+			    s->frames[i].doc == s->page.doc) {
+				if (parent_out)
+					*parent_out = s;
+				return &s->frames[i];
+			}
+		}
+	}
+	return NULL;
+}
+
+static struct frame *frame_ensure(struct shell *s, soie_node *el)
+{
+	struct frame *f;
+
+	if (!s || !el || soie_node_document(el) != s->page.doc ||
+	    s->depth >= FRAMES_DEPTH)
+		return NULL;
+	if ((f = frame_of(s, el)))
+		return f;
+	if (s->nframes >= FRAMES_MAX)
+		return NULL;
+	f = &s->frames[s->nframes++];
+	memset(f, 0, sizeof(*f));
+	f->doc = s->page.doc;
+	f->el = el;
+	f->win_id = ++next_win_id;
+	fetch_wake();
+	return f;
+}
+
 static void frame_drop(struct frame *f)
 {
 	shell_free(f->kid);
 	f->kid = NULL;
+	f->loaded = 0;
 	free(f->px);
 	f->px = NULL;
 	f->w = f->h = 0;
 	free(f->src);
 	f->src = NULL;
+}
+
+static void frame_release(struct frame *f)
+{
+	frame_drop(f);
+	xmsg_free_list(f->inbox);
+	f->inbox = f->inbox_tail = NULL;
+	xports_drop_owner(f->win_id);
+	f->win_id = 0;
 }
 
 /* The page changed or went: its frames go with it */
@@ -2261,9 +2501,10 @@ static void frames_free(struct shell *s)
 	int i;
 
 	for (i = 0; i < s->nframes; i++)
-		frame_drop(&s->frames[i]);
+		frame_release(&s->frames[i]);
 	memset(s->frames, 0, sizeof(s->frames));
 	s->nframes = 0;
+	s->frames_gen = 0;
 	s->kfocus = NULL;
 	s->fdirty = 0;
 }
@@ -2273,23 +2514,22 @@ static const unsigned char *frame_px(void *data, soie_node *el,
 	const float *box, int bgra, int *w, int *h)
 {
 	struct shell *s = data;
-	struct frame *f = frame_of(s, el);
+	struct frame *f = frame_ensure(s, el);
+	int nw, nh;
 
-	if (!f) {
-		if (soie_node_document(el) != s->page.doc ||
-		    s->nframes >= FRAMES_MAX || s->depth >= FRAMES_DEPTH)
-			return NULL;
-		f = &s->frames[s->nframes++];
-		memset(f, 0, sizeof(*f));
-		f->doc = s->page.doc;
-		f->el = el;
-		/* loaded at the next tick: the loop is woken for it */
+	if (!f)
+		return NULL;
+	nw = (int)roundf(box[2]);
+	nh = (int)roundf(box[3]);
+	if (nw != f->box[2] || nh != f->box[3] ||
+	    (!f->px && nw > 0 && nh > 0)) {
+		f->stale = 1;
 		fetch_wake();
 	}
 	f->box[0] = (int)roundf(box[0]);
 	f->box[1] = (int)roundf(box[1]);
-	f->box[2] = (int)roundf(box[2]);
-	f->box[3] = (int)roundf(box[3]);
+	f->box[2] = nw;
+	f->box[3] = nh;
 	if (!f->px || !bgra != !s->bgra)
 		return NULL;
 	*w = f->w;
@@ -2326,8 +2566,16 @@ static void noop_text_sink(void *data, const struct soie_text_span *sp)
 
 static void frame_paint(struct shell *s, struct frame *f)
 {
-	int w = f->kid->view_w, h = f->kid->view_h;
+	int w, h;
 
+	if (!f->kid)
+		return;
+	w = f->kid->view_w;
+	h = f->kid->view_h;
+	if (f->box[2] <= 0 || f->box[3] <= 0) {
+		f->stale = 0;
+		return;
+	}
 	if (w <= 0 || h <= 0)
 		return;
 	if (w != f->w || h != f->h) {
@@ -2401,8 +2649,7 @@ static void frame_open(void *data, const char *url)
 		t->ui.open(t->ui_data, url);
 }
 
-/* Load the page of f: its srcdoc, else its src. Nothing to load (no
- * src, about:blank) leaves the box empty, as is the page under it. */
+/* Load the page of f: its srcdoc, else its src (including about:blank). */
 static void frame_start(struct shell *s, struct frame *f)
 {
 	const char *sd = soie_element_get_attr(f->el, "srcdoc");
@@ -2412,11 +2659,16 @@ static void frame_start(struct shell *s, struct frame *f)
 	struct shell *k;
 
 	f->tried = 1;
+	f->loaded = 0;
 	free(f->src);
 	f->src = strdup(sd ? sd : src ? src : "");
 	f->srcdoc = sd != NULL;
 	if (!sd) {
-		if (!src || !*src || !(abs = soie_url_resolve(s->page.url, src)))
+		if (!src || !*src ||
+		    (!strncasecmp(src, "about:blank", 11) && strchr("#?", src[11])) ||
+		    !strncasecmp(src, "javascript:", 11))
+			return;
+		if (!(abs = soie_url_resolve(s->page.url, src)))
 			return;
 		if ((strncasecmp(abs, "http://", 7) &&
 		     strncasecmp(abs, "https://", 8) &&
@@ -2431,10 +2683,19 @@ static void frame_start(struct shell *s, struct frame *f)
 	{
 		int sb = sandbox_of(f->el) & (s->parent ? s->sandbox : SB_ALL);
 		memset(&ui, 0, sizeof(ui));
-		k = shell_new(&ui, s, (s->scripts && s->depth == 0 && (sb & SB_SCRIPTS)) ? 1 : 0);
+		k = shell_new(&ui, s, (s->scripts && s->depth < FRAMES_DEPTH && (sb & SB_SCRIPTS)) ? 1 : 0);
 		k->parent = s;
 		k->depth = s->depth + 1;
 		k->sandbox = sb;
+		if (f->win_id)
+			k->win_id = f->win_id;
+		else
+			f->win_id = k->win_id;
+		if (f->inbox) {
+			k->msg_inbox = f->inbox;
+			k->msg_tail = f->inbox_tail;
+			f->inbox = f->inbox_tail = NULL;
+		}
 	}
 	if (top_of(s)->ui.open && (k->sandbox & SB_POPUPS))
 		k->ui.open = frame_open;
@@ -2472,12 +2733,412 @@ static int frame_moved(struct frame *f)
 		strcmp(now, f->src));
 }
 
-/* Tick the frames: loaded when first painted, sized as their boxes,
- * painted when they changed. Returns ms until the next tick, -1 none. */
+/* Discover connected <iframe> elements (including hidden/0x0/offscreen
+ * ones such as reCAPTCHA anchor/bframe) and drop detached ones. */
+static void frames_scan_tree(struct shell *s, soie_node *root)
+{
+	soie_node *n, *sr;
+
+	for (n = soie_node_first_child(root); n; ) {
+		if (soie_node_get_type(n) == SOIE_ELEMENT) {
+			if (!strcmp(soie_element_name(n), "iframe")) {
+				const char *isd = soie_element_get_attr(n, "srcdoc");
+				const char *isrc = soie_element_get_attr(n, "src");
+				if (isd || (isrc && *isrc &&
+				    !(!strncasecmp(isrc, "about:blank", 11) && strchr("#?", isrc[11])) &&
+				    strncasecmp(isrc, "javascript:", 11)))
+					frame_ensure(s, n);
+			}
+			if ((sr = soie_shadow_root(n)))
+				frames_scan_tree(s, sr);
+		}
+		if (soie_node_first_child(n)) {
+			n = soie_node_first_child(n);
+			continue;
+		}
+		while (n && n != root && !soie_node_next_sibling(n))
+			n = soie_node_parent(n);
+		n = n && n != root ? soie_node_next_sibling(n) : NULL;
+	}
+}
+
+static void frames_discover(struct shell *s)
+{
+	unsigned long gen;
+	int i;
+
+	if (!s || !s->page.doc || s->depth >= FRAMES_DEPTH)
+		return;
+	gen = soie_document_generation(s->page.doc);
+	if (gen == s->frames_gen)
+		return;
+	s->frames_gen = gen;
+	for (i = 0; i < s->nframes; i++) {
+		if (s->frames[i].doc != s->page.doc ||
+		    !has_node(s->page.doc, s->frames[i].el)) {
+			if (s->kfocus == &s->frames[i])
+				s->kfocus = NULL;
+			frame_release(&s->frames[i]);
+			if (i + 1 < s->nframes) {
+				memmove(&s->frames[i], &s->frames[i + 1],
+					(size_t)(s->nframes - i - 1) * sizeof(s->frames[0]));
+				if (s->kfocus && s->kfocus > &s->frames[i])
+					s->kfocus--;
+			}
+			s->nframes--;
+			i--;
+		}
+	}
+	frames_scan_tree(s, s->page.doc);
+}
+
+/* Count or locate connected <iframe> elements in tree order */
+struct iframe_find {
+	int want_index;
+	const char *want_name;
+	int count;
+	soie_node *found;
+};
+
+static void iframes_walk(soie_node *root, struct iframe_find *q)
+{
+	soie_node *n, *sr;
+
+	for (n = soie_node_first_child(root); n && !q->found; ) {
+		if (soie_node_get_type(n) == SOIE_ELEMENT) {
+			if (!strcmp(soie_element_name(n), "iframe")) {
+				if (q->want_index >= 0 && q->count == q->want_index) {
+					q->found = n;
+					return;
+				}
+				if (q->want_name) {
+					const char *nm = soie_element_get_attr(n, "name");
+					const char *id = soie_element_get_attr(n, "id");
+					if ((nm && !strcmp(nm, q->want_name)) ||
+					    (id && !strcmp(id, q->want_name))) {
+						q->found = n;
+						return;
+					}
+				}
+				q->count++;
+			}
+			if ((sr = soie_shadow_root(n)))
+				iframes_walk(sr, q);
+		}
+		if (q->found)
+			return;
+		if (soie_node_first_child(n)) {
+			n = soie_node_first_child(n);
+			continue;
+		}
+		while (n && n != root && !soie_node_next_sibling(n))
+			n = soie_node_parent(n);
+		n = n && n != root ? soie_node_next_sibling(n) : NULL;
+	}
+}
+
+static int enqueue_win_msg(unsigned int target_win, struct xmsg *m)
+{
+	struct shell *dst = shell_by_win(target_win);
+	struct frame *f;
+
+	if (dst) {
+		xmsg_push(&dst->msg_inbox, &dst->msg_tail, m);
+		fetch_wake();
+		return 1;
+	}
+	if ((f = frame_by_win(target_win, NULL))) {
+		xmsg_push(&f->inbox, &f->inbox_tail, m);
+		fetch_wake();
+		return 1;
+	}
+	xmsg_free(m);
+	return 0;
+}
+
+static struct xmsg *xmsg_build(unsigned int port_id, unsigned int source_win,
+	const char *origin, const char *target_origin, const void *bytes,
+	size_t len, const unsigned int *ports, int nports)
+{
+	struct xmsg *m = calloc(1, sizeof(*m));
+
+	if (!m)
+		abort();
+	m->port_id = port_id;
+	m->source_win = source_win;
+	m->origin = strdup(origin ? origin : "");
+	m->target_origin = target_origin ? strdup(target_origin) : NULL;
+	if (bytes && len > 0) {
+		m->data = malloc(len);
+		if (!m->data)
+			abort();
+		memcpy(m->data, bytes, len);
+		m->len = len;
+	}
+	if (ports && nports > 0) {
+		m->ports = malloc((size_t)nports * sizeof(unsigned int));
+		if (!m->ports)
+			abort();
+		memcpy(m->ports, ports, (size_t)nports * sizeof(unsigned int));
+		m->nports = nports;
+	}
+	return m;
+}
+
+static void xports_reassign(const unsigned int *ports, int nports,
+	unsigned int new_owner)
+{
+	int i;
+
+	for (i = 0; i < nports; i++) {
+		struct xport *xp = xport_find(ports[i]);
+		if (xp)
+			xp->owner_win = new_owner;
+	}
+}
+
+static unsigned int js_frame_info(void *data, unsigned int *parent_win,
+	unsigned int *top_win, char *name, size_t name_sz,
+	char *referrer, size_t ref_sz)
+{
+	struct shell *s = data;
+
+	if (parent_win)
+		*parent_win = s->parent ? s->parent->win_id : 0;
+	if (top_win)
+		*top_win = top_of(s)->win_id;
+	if (name && name_sz) {
+		name[0] = '\0';
+		if (s->parent) {
+			int i;
+			for (i = 0; i < s->parent->nframes; i++) {
+				if (s->parent->frames[i].kid == s) {
+					const char *nm = soie_element_get_attr(
+						s->parent->frames[i].el, "name");
+					if (nm)
+						snprintf(name, name_sz, "%s", nm);
+					break;
+				}
+			}
+		}
+	}
+	if (referrer && ref_sz) {
+		referrer[0] = '\0';
+		if (s->parent)
+			snprintf(referrer, ref_sz, "%s", s->parent->page.url);
+	}
+	return s->win_id;
+}
+
+static unsigned int js_frame_win(void *data, soie_node *iframe_el)
+{
+	struct shell *s = data;
+	struct frame *f;
+
+	if (!s || !iframe_el || !s->page.doc ||
+	    soie_node_get_type(iframe_el) != SOIE_ELEMENT ||
+	    strcmp(soie_element_name(iframe_el), "iframe") ||
+	    !has_node(s->page.doc, iframe_el))
+		return 0;
+	f = frame_ensure(s, iframe_el);
+	return f ? f->win_id : 0;
+}
+
+static unsigned int js_frame_lookup(void *data, unsigned int win_id,
+	const char *key, int index)
+{
+	struct shell *s = win_id ? shell_by_win(win_id) : (struct shell *)data;
+	struct iframe_find q;
+	struct frame *f;
+
+	if (!s) {
+		struct shell *parent = NULL;
+		if (key && (!strcmp(key, "__parent__") || !strcmp(key, "__top__")) &&
+		    frame_by_win(win_id, &parent) && parent)
+			return !strcmp(key, "__parent__") ? parent->win_id :
+				top_of(parent)->win_id;
+		return 0;
+	}
+	if (key && !strcmp(key, "__parent__"))
+		return s->parent ? s->parent->win_id : s->win_id;
+	if (key && !strcmp(key, "__top__"))
+		return top_of(s)->win_id;
+	if (!s->page.doc)
+		return 0;
+	memset(&q, 0, sizeof(q));
+	q.want_index = index;
+	q.want_name = (index < 0 && key && *key) ? key : NULL;
+	iframes_walk(s->page.doc, &q);
+	if (!q.found)
+		return 0;
+	f = frame_ensure(s, q.found);
+	return f ? f->win_id : 0;
+}
+
+static int js_frame_count(void *data, unsigned int win_id)
+{
+	struct shell *s = win_id ? shell_by_win(win_id) : (struct shell *)data;
+	struct iframe_find q;
+
+	if (!s || !s->page.doc)
+		return 0;
+	memset(&q, 0, sizeof(q));
+	q.want_index = -1;
+	iframes_walk(s->page.doc, &q);
+	return q.count;
+}
+
+static int js_frame_closed(void *data, unsigned int win_id)
+{
+	(void)data;
+	if (!win_id)
+		return 1;
+	return (shell_by_win(win_id) || frame_by_win(win_id, NULL)) ? 0 : 1;
+}
+
+static int js_frame_post(void *data, unsigned int target_win,
+	const char *target_origin, const void *bytes, size_t len,
+	const unsigned int *ports, int nports)
+{
+	struct shell *s = data;
+	char origin[300];
+	struct xmsg *m;
+
+	if (!s || !target_win)
+		return 0;
+	if (!shell_by_win(target_win) && !frame_by_win(target_win, NULL))
+		return 0;
+	shell_url_origin(s->page.url, origin, sizeof(origin));
+	xports_reassign(ports, nports, target_win);
+	m = xmsg_build(0, s->win_id, origin,
+		target_origin && *target_origin ? target_origin : "*",
+		bytes, len, ports, nports);
+	return enqueue_win_msg(target_win, m);
+}
+
+static int js_port_pair(void *data, unsigned int *id1, unsigned int *id2)
+{
+	struct shell *s = data;
+	unsigned int a, b;
+
+	if (!s || !id1 || !id2)
+		return 0;
+	if (nxports + 2 > capxports) {
+		size_t ncap = capxports ? capxports * 2 : 32;
+		struct xport *np = realloc(xports, ncap * sizeof(*np));
+		if (!np)
+			return 0;
+		xports = np;
+		capxports = ncap;
+	}
+	a = ++next_port_id;
+	b = ++next_port_id;
+	xports[nxports].id = a;
+	xports[nxports].peer_id = b;
+	xports[nxports].owner_win = s->win_id;
+	nxports++;
+	xports[nxports].id = b;
+	xports[nxports].peer_id = a;
+	xports[nxports].owner_win = s->win_id;
+	nxports++;
+	*id1 = a;
+	*id2 = b;
+	return 1;
+}
+
+static int js_port_post(void *data, unsigned int port_id,
+	const void *bytes, size_t len,
+	const unsigned int *ports, int nports)
+{
+	struct shell *s = data;
+	struct xport *xp = xport_find(port_id), *peer;
+	unsigned int dst_win;
+	struct xmsg *m;
+
+	if (!s || !xp || !xp->peer_id)
+		return 0;
+	peer = xport_find(xp->peer_id);
+	if (!peer || !peer->owner_win)
+		return 0;
+	dst_win = peer->owner_win;
+	xports_reassign(ports, nports, dst_win);
+	m = xmsg_build(peer->id, s->win_id, "", NULL, bytes, len,
+		ports, nports);
+	return enqueue_win_msg(dst_win, m);
+}
+
+static void js_port_close(void *data, unsigned int port_id)
+{
+	struct xport *xp = xport_find(port_id);
+
+	(void)data;
+	if (!xp)
+		return;
+	xp->owner_win = 0;
+	xports_compact();
+}
+
+static int target_origin_ok(const struct shell *s, const struct xmsg *m)
+{
+	char my_origin[300], want_origin[300];
+
+	if (!m->target_origin || !*m->target_origin ||
+	    !strcmp(m->target_origin, "*"))
+		return 1;
+	shell_url_origin(s->page.url, my_origin, sizeof(my_origin));
+	if (!strcmp(m->target_origin, "/"))
+		return strcmp(my_origin, "null") != 0 &&
+			m->origin && !strcmp(my_origin, m->origin);
+	shell_url_origin(m->target_origin, want_origin, sizeof(want_origin));
+	return strcmp(want_origin, "null") != 0 &&
+		!strcmp(my_origin, want_origin);
+}
+
+static void deliver_messages(struct shell *s)
+{
+	struct xmsg *q, *m, *next;
+
+	if (!s || !s->msg_inbox || !s->page.doc || s->page.loading != L_NONE ||
+	    !soie_script_active(s->page.doc))
+		return;
+	q = s->msg_inbox;
+	s->msg_inbox = s->msg_tail = NULL;
+	for (m = q; m; m = next) {
+		soie_node *src_el = NULL;
+		int i;
+
+		next = m->next;
+		if (!s->page.doc || !soie_script_active(s->page.doc)) {
+			xmsg_free(m);
+			continue;
+		}
+		if (m->port_id == 0 && !target_origin_ok(s, m)) {
+			xmsg_free(m);
+			continue;
+		}
+		if (m->port_id == 0 && m->source_win) {
+			for (i = 0; i < s->nframes; i++) {
+				if (s->frames[i].doc == s->page.doc &&
+				    s->frames[i].win_id == m->source_win) {
+					src_el = s->frames[i].el;
+					break;
+				}
+			}
+		}
+		soie_script_post_message(s->page.doc, m->port_id, m->source_win,
+			src_el, m->origin, m->data, m->len, m->ports, m->nports);
+		xmsg_free(m);
+	}
+}
+
+/* Tick the frames: discover DOM iframes (even hidden/0x0), size them,
+ * tick them, fire load on parent <iframe>, and paint visible boxes. */
 static int frames_tick(struct shell *s, int *repaint)
 {
+	soie_node *doc0 = s->page.doc;
 	int i, t = -1;
 
+	frames_discover(s);
 	for (i = 0; i < s->nframes; i++) {
 		struct frame *f = &s->frames[i];
 		int r = 0, m;
@@ -2502,6 +3163,20 @@ static int frames_tick(struct shell *s, int *repaint)
 			f->stale = 1;
 		}
 		m = shell_tick(f->kid, &r);
+		if (!f->loaded && f->kid->page.doc &&
+		    f->kid->page.loading == L_NONE) {
+			f->loaded = 1;
+			if (s->page.doc && soie_script_active(s->page.doc)) {
+				fire(s, f->el, "load", 0, 0, NULL, 0);
+				if (after_scripts(s))
+					*repaint = 1;
+				t = 0;
+				if (s->page.doc != doc0)
+					break;
+				if (i >= s->nframes || !f->kid)
+					continue;
+			}
+		}
 		if (r)
 			f->stale = 1;
 		if (f->stale)
@@ -5353,7 +6028,10 @@ int shell_tick(struct shell *s, int *repaint)
 	int r = 0, mt = s->page.doc ? soie_media_tick_rect(s->page.doc, &r,
 		s->page.dirty) : -1;
 	double t0 = now_s(), t1;
-	int t = s->page.doc ? soie_script_tick(s->page.doc) : -1, m;
+	int t, m;
+
+	deliver_messages(s);
+	t = s->page.doc ? soie_script_tick(s->page.doc) : -1;
 	soie_node *d = s->page.doc;
 	int l = s->page.loading, n = res_pending(s, -1);
 
@@ -5418,6 +6096,9 @@ int shell_tick(struct shell *s, int *repaint)
 	m = frames_tick(s, repaint);
 	if (m >= 0 && (t < 0 || m < t))
 		t = m;
+	if (s->msg_inbox && s->page.doc && s->page.loading == L_NONE &&
+	    soie_script_active(s->page.doc))
+		t = 0;
 	if (s->page.doc && !s->page.done && s->page.loading == L_NONE &&
 	    !res_pending(s, -1)) {
 		int i, failed = 0;
@@ -5984,6 +6665,16 @@ struct shell *shell_new(const struct shell_ui *ui, void *data, int js)
 	s->host.viewport = js_viewport;
 	s->host.scroll = js_scroll;
 	s->host.url = js_url;
+	s->host.frame_info = js_frame_info;
+	s->host.frame_win = js_frame_win;
+	s->host.frame_lookup = js_frame_lookup;
+	s->host.frame_count = js_frame_count;
+	s->host.frame_closed = js_frame_closed;
+	s->host.frame_post = js_frame_post;
+	s->host.port_pair = js_port_pair;
+	s->host.port_post = js_port_post;
+	s->host.port_close = js_port_close;
+	s->win_id = ++next_win_id;
 	s->scripts = js;
 	s->hist.cur = -1;
 	s->view_w = 1024;
@@ -6015,6 +6706,9 @@ void shell_free(struct shell *s)
 		if (x->s == s)
 			x->s = NULL;
 	frames_free(s);
+	xmsg_free_list(s->msg_inbox);
+	s->msg_inbox = s->msg_tail = NULL;
+	xports_drop_owner(s->win_id);
 	/* soie_node_free() stops their scripts */
 	if (s->page.doc)
 		soie_node_free(s->page.doc);
@@ -6453,6 +7147,8 @@ void shell_collect_iframe_texts(struct shell *s)
 		int w, h;
 
 		if (f->doc != s->page.doc || !f->kid || !f->kid->page.doc)
+			continue;
+		if (f->box[2] <= 0 || f->box[3] <= 0)
 			continue;
 		w = f->kid->view_w;
 		h = f->kid->view_h;

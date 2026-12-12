@@ -2673,6 +2673,15 @@ int main(int argc, char **argv) {
 	}
 	shell_scheme("tgs", tgs_scheme_handler, &app);
 	shell_downloads(dl_on_progress, dl_on_done, &app);
+	{
+		const struct shell_settings *st = shell_settings();
+		if (st) {
+			if (st->zoom >= 10 && st->zoom <= 500)
+				app.user_zoom = (float)st->zoom / 100.0f;
+			if (start_url == SHELL_HOME && st->home[0])
+				start_url = st->home;
+		}
+	}
 	app.dark_mode = (force_dark >= 0) ? (force_dark != 0) : (shell_settings_dark() != 0);
 
 	if (oct_ed_term_enter_raw() != 0) {

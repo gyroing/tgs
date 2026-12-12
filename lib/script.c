@@ -325,6 +325,28 @@ int soie_script_tick(soie_node *doc)
 	return s->ext->tick(s->ctx);
 }
 
+void soie_script_post_message(soie_node *doc, unsigned int port_id,
+	unsigned int source_win, soie_node *source_el, const char *origin,
+	const void *bytes, size_t len, const unsigned int *ports, int nports)
+{
+	struct script *s;
+	void (*fn)(void *, unsigned int, unsigned int, soie_node *,
+		const char *, const void *, size_t, const unsigned int *, int);
+
+	if (!doc || doc->type != SOIE_DOCUMENT || !(s = doc->u.doc->script))
+		return;
+	fn = SOIE_EXT_HOOK(s->ext, struct soie_ext_script, post_message);
+	if (!fn)
+		return;
+	fn(s->ctx, port_id, source_win, source_el, origin, bytes, len,
+		ports, nports);
+}
+
+int soie_script_active(const soie_node *doc)
+{
+	return doc && doc->type == SOIE_DOCUMENT && doc->u.doc->script != NULL;
+}
+
 void soie_script_stop(soie_node *doc)
 {
 	struct script *s = doc->u.doc->script;
