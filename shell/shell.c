@@ -22,6 +22,7 @@
 #include <pthread.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdint.h>
 #include <sys/stat.h>
 #include <png.h>
@@ -30,6 +31,7 @@
 #endif
 #include <soie/soie.h>
 #include "net.h"
+#include "ws.h"
 #include "fetch.h"
 #include "shell.h"
 #include "settings.h"
@@ -346,6 +348,12 @@ static int js_port_post(void *data, unsigned int port_id,
 	const void *bytes, size_t len,
 	const unsigned int *ports, int nports);
 static void js_port_close(void *data, unsigned int port_id);
+static unsigned int js_ws_open(void *data, const char *url,
+	const char *protocols);
+static int js_ws_send(void *data, unsigned int ws_id, const void *bytes,
+	size_t len, int binary);
+static void js_ws_close(void *data, unsigned int ws_id, int code,
+	const char *reason);
 static const unsigned char *frame_px(void *data, soie_node *el,
 	const float *box, int bgra, int *w, int *h);
 static const char *site_of(struct shell *s);
@@ -1552,6 +1560,7 @@ static void doc_arrived(struct shell *s, struct job *j)
 		xmsg_free_list(s->msg_inbox);
 		s->msg_inbox = s->msg_tail = NULL;
 	}
+	ws_close_owner(s->win_id);
 	frames_free(s);
 	drop_resources(s);
 	s->focus = NULL;
@@ -3078,6 +3087,35 @@ static void js_port_close(void *data, unsigned int port_id)
 	xports_compact();
 }
 
+static unsigned int js_ws_open(void *data, const char *url,
+	const char *protocols)
+{
+	struct shell *s = data;
+	char origin[300];
+	const char *fp;
+
+	if (!s || !url || !*url)
+		return 0;
+	shell_url_origin(s->page.url, origin, sizeof(origin));
+	fp = top_of(s)->page.url;
+	return ws_open(s->win_id, url, origin, fp && *fp ? fp : s->page.url,
+		protocols, s->host.flags);
+}
+
+static int js_ws_send(void *data, unsigned int ws_id, const void *bytes,
+	size_t len, int binary)
+{
+	(void)data;
+	return ws_send(ws_id, bytes, len, binary);
+}
+
+static void js_ws_close(void *data, unsigned int ws_id, int code,
+	const char *reason)
+{
+	(void)data;
+	ws_close(ws_id, code, reason);
+}
+
 static int target_origin_ok(const struct shell *s, const struct xmsg *m)
 {
 	char my_origin[300], want_origin[300];
@@ -3128,6 +3166,23 @@ static void deliver_messages(struct shell *s)
 		soie_script_post_message(s->page.doc, m->port_id, m->source_win,
 			src_el, m->origin, m->data, m->len, m->ports, m->nports);
 		xmsg_free(m);
+	}
+}
+
+static void deliver_ws_events(struct shell *s)
+{
+	struct ws_event *q, *ev, *next;
+
+	if (!s || !s->page.doc || s->page.loading != L_NONE ||
+	    !soie_script_active(s->page.doc))
+		return;
+	q = ws_take_events(s->win_id);
+	for (ev = q; ev; ev = next) {
+		next = ev->next;
+		if (s->page.doc && soie_script_active(s->page.doc))
+			soie_script_ws_event(s->page.doc, ev->ws_id, ev->kind,
+				ev->code, ev->was_clean, ev->data, ev->len);
+		ws_event_free(ev);
 	}
 }
 
@@ -6031,6 +6086,7 @@ int shell_tick(struct shell *s, int *repaint)
 	int t, m;
 
 	deliver_messages(s);
+	deliver_ws_events(s);
 	t = s->page.doc ? soie_script_tick(s->page.doc) : -1;
 	soie_node *d = s->page.doc;
 	int l = s->page.loading, n = res_pending(s, -1);
@@ -6096,7 +6152,8 @@ int shell_tick(struct shell *s, int *repaint)
 	m = frames_tick(s, repaint);
 	if (m >= 0 && (t < 0 || m < t))
 		t = m;
-	if (s->msg_inbox && s->page.doc && s->page.loading == L_NONE &&
+	if ((s->msg_inbox || ws_has_events(s->win_id)) &&
+	    s->page.doc && s->page.loading == L_NONE &&
 	    soie_script_active(s->page.doc))
 		t = 0;
 	if (s->page.doc && !s->page.done && s->page.loading == L_NONE &&
@@ -6625,6 +6682,7 @@ int shell_init(void)
 
 	if (fetch_fd >= 0)
 		return fetch_fd;
+	signal(SIGPIPE, SIG_IGN);
 	debug_init();
 	main_thread = pthread_self();
 	dir = ext_dir(buf, sizeof(buf));
@@ -6674,6 +6732,9 @@ struct shell *shell_new(const struct shell_ui *ui, void *data, int js)
 	s->host.port_pair = js_port_pair;
 	s->host.port_post = js_port_post;
 	s->host.port_close = js_port_close;
+	s->host.ws_open = js_ws_open;
+	s->host.ws_send = js_ws_send;
+	s->host.ws_close = js_ws_close;
 	s->win_id = ++next_win_id;
 	s->scripts = js;
 	s->hist.cur = -1;
@@ -6705,6 +6766,7 @@ void shell_free(struct shell *s)
 	for (x = downloads; x; x = x->next)
 		if (x->s == s)
 			x->s = NULL;
+	ws_close_owner(s->win_id);
 	frames_free(s);
 	xmsg_free_list(s->msg_inbox);
 	s->msg_inbox = s->msg_tail = NULL;

@@ -260,7 +260,22 @@ typedef struct {
 		const void *bytes, size_t len,
 		const unsigned int *ports, int nports);
 	void (*port_close)(void *data, unsigned int port_id);
+	/* WebSocket (RFC 6455 ws:// and wss://) hooks. Optional (may be NULL). */
+	unsigned int (*ws_open)(void *data, const char *url,
+		const char *protocols);
+	int (*ws_send)(void *data, unsigned int ws_id, const void *bytes,
+		size_t len, int binary);
+	void (*ws_close)(void *data, unsigned int ws_id, int code,
+		const char *reason);
 } soie_script_host;
+
+enum {
+	SOIE_WS_OPEN = 1,
+	SOIE_WS_TEXT = 2,
+	SOIE_WS_BINARY = 3,
+	SOIE_WS_ERROR = 4,
+	SOIE_WS_CLOSE = 5
+};
 
 #define SOIE_MOD_SHIFT 1
 #define SOIE_MOD_CTRL 2
@@ -297,6 +312,9 @@ struct soie_ext_script {
 		unsigned int source_win, soie_node *source_el,
 		const char *origin, const void *bytes, size_t len,
 		const unsigned int *ports, int nports);
+	/* Deliver a WebSocket event (SOIE_WS_*). */
+	void (*ws_event)(void *ctx, unsigned int ws_id, int kind, int code,
+		int was_clean, const void *bytes, size_t len);
 };
 
 /*
@@ -322,6 +340,9 @@ int soie_script_tick(soie_node *doc);
 void soie_script_post_message(soie_node *doc, unsigned int port_id,
 	unsigned int source_win, soie_node *source_el, const char *origin,
 	const void *bytes, size_t len, const unsigned int *ports, int nports);
+/* Deliver a WebSocket event (SOIE_WS_*) to doc's script context. */
+void soie_script_ws_event(soie_node *doc, unsigned int ws_id, int kind,
+	int code, int was_clean, const void *bytes, size_t len);
 /* Nonzero while doc has a running script context. */
 int soie_script_active(const soie_node *doc);
 /* Stop scripts (soie_node_free() on the document does it too). */

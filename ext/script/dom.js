@@ -374,6 +374,14 @@ class ErrorEvent extends Event {
 		this.colno = 0;
 	}
 }
+class CloseEvent extends Event {
+	constructor(type, init = {}) {
+		super(type, init);
+		this.wasClean = !!init.wasClean;
+		this.code = init.code === undefined ? 0 : (init.code >>> 0) & 0xffff;
+		this.reason = init.reason === undefined ? '' : String(init.reason);
+	}
+}
 /* Not fired yet (no rejection tracking): there for pages that test
  * it, core-js replaces the native Promise when it is missing */
 class PromiseRejectionEvent extends Event {
@@ -8594,54 +8602,140 @@ crypto.subtle = subtle;
  * without a document; messages copied (QuickJS's serialization). The
  * page fetches the worker's script, as browsers do.
  */
-const workerObjs = new Map();
+const wsObjs = new Map();
+const WS_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 class WebSocket extends EventTarget {
-	static get CONNECTING() { return 0; }
-	static get OPEN() { return 1; }
-	static get CLOSING() { return 2; }
-	static get CLOSED() { return 3; }
-	constructor(url, protocols) {
+	constructor(url, protocols = []) {
 		super();
-		this.url = String(url || '');
-		this.protocol = '';
-		this.extensions = '';
-		this.binaryType = 'blob';
-		this.bufferedAmount = 0;
-		this.readyState = 0;
-		this.onopen = null;
-		this.onmessage = null;
-		this.onerror = null;
-		this.onclose = null;
-		this._closedByApp = false;
-		addTimer(() => {
-			if (this._closedByApp) return;
-			this.readyState = 1;
-			const ev = new Event('open');
-			if (typeof this.onopen === 'function') this.onopen(ev);
-			dispatch(this, ev);
-		}, 0, [], false);
+		if (arguments.length < 1)
+			throw new TypeError("Failed to construct 'WebSocket': 1 argument required.");
+		const rawUrl = String(url);
+		let u;
+		try {
+			u = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rawUrl) ?
+				new URL(rawUrl) : new URL(rawUrl, href);
+		} catch (e) {
+			throw new DOMException("The URL '" + rawUrl + "' is invalid.",
+				'SyntaxError');
+		}
+		if (u.protocol === 'http:')
+			u = new URL('ws:' + u.href.slice(5));
+		else if (u.protocol === 'https:')
+			u = new URL('wss:' + u.href.slice(6));
+		if (u.protocol !== 'ws:' && u.protocol !== 'wss:')
+			throw new DOMException("The URL's scheme must be either 'ws' or 'wss'.",
+				'SyntaxError');
+		if (u.hash)
+			throw new DOMException("The URL contains a fragment identifier.",
+				'SyntaxError');
+		const pList = typeof protocols === 'string' ? [protocols] :
+			(protocols == null ? [] : [...protocols].map(String));
+		const seen = new Set();
+		for (const p of pList) {
+			if (!WS_TOKEN_RE.test(p) || seen.has(p))
+				throw new DOMException("The subprotocol '" + p + "' is invalid.",
+					'SyntaxError');
+			seen.add(p);
+		}
+		this._url = u.href;
+		this._origin = u.origin;
+		this._protocol = '';
+		this._extensions = '';
+		this._binaryType = 'blob';
+		this._bufferedAmount = 0;
+		this._readyState = 0;
+		this._id = api.wsOpen ? api.wsOpen(this._url, pList.join(', ')) : 0;
+		if (this._id) {
+			wsObjs.set(this._id, this);
+		} else {
+			addTimer(() => {
+				if (this._readyState === 3) return;
+				this._readyState = 3;
+				dispatch(this, new Event('error'));
+				dispatch(this, new CloseEvent('close', {
+					code: 1006, reason: '', wasClean: false,
+				}));
+			}, 0, [], false);
+		}
 	}
-	get CONNECTING() { return 0; }
-	get OPEN() { return 1; }
-	get CLOSING() { return 2; }
-	get CLOSED() { return 3; }
-	send(_data) {
-		if (this.readyState !== 1) return;
+	get url() { return this._url; }
+	get readyState() { return this._readyState; }
+	get bufferedAmount() { return this._bufferedAmount; }
+	get extensions() { return this._extensions; }
+	get protocol() { return this._protocol; }
+	get binaryType() { return this._binaryType; }
+	set binaryType(v) {
+		if (v === 'blob' || v === 'arraybuffer')
+			this._binaryType = v;
+	}
+	send(data) {
+		if (this._readyState === 0)
+			throw new DOMException('Still in CONNECTING state.', 'InvalidStateError');
+		if (this._readyState !== 1 || !this._id || !api.wsSend)
+			return;
+		if (data instanceof Blob)
+			api.wsSend(this._id, data._b, true);
+		else if (data instanceof ArrayBuffer || ArrayBuffer.isView(data))
+			api.wsSend(this._id, data, true);
+		else
+			api.wsSend(this._id, String(data), false);
 	}
 	close(code, reason) {
-		if (this.readyState === 3) return;
-		this._closedByApp = true;
-		this.readyState = 3;
-		const ev = new Event('close');
-		ev.code = code || 1000;
-		ev.reason = reason ? String(reason) : '';
-		ev.wasClean = true;
-		addTimer(() => {
-			if (typeof this.onclose === 'function') this.onclose(ev);
-			dispatch(this, ev);
-		}, 0, [], false);
+		let c = 0, r = '';
+		if (code !== undefined) {
+			c = Number(code) | 0;
+			if (c !== 1000 && (c < 3000 || c > 4999))
+				throw new DOMException('The code must be either 1000, or between 3000 and 4999.', 'InvalidAccessError');
+		}
+		if (reason !== undefined) {
+			r = String(reason);
+			if (new TextEncoder().encode(r).length > 123)
+				throw new DOMException('The message must not be greater than 123 bytes.', 'SyntaxError');
+		}
+		if (this._readyState === 2 || this._readyState === 3)
+			return;
+		this._readyState = 2;
+		if (this._id && api.wsClose)
+			api.wsClose(this._id, c, r);
 	}
 }
+for (const [k, v] of [['CONNECTING', 0], ['OPEN', 1], ['CLOSING', 2], ['CLOSED', 3]]) {
+	Object.defineProperty(WebSocket, k, { value: v, enumerable: true });
+	Object.defineProperty(WebSocket.prototype, k, { value: v, enumerable: true });
+}
+api.wsEvent = function (id, kind, code, wasClean, data) {
+	const ws = wsObjs.get(id);
+	if (!ws) return;
+	if (kind === 1) {
+		if (ws._readyState !== 0) return;
+		ws._readyState = 1;
+		ws._protocol = String(data || '');
+		dispatch(ws, new Event('open'));
+	} else if (kind === 2) {
+		if (ws._readyState !== 1) return;
+		dispatch(ws, new MessageEvent('message', {
+			data: String(data || ''), origin: ws._origin,
+		}));
+	} else if (kind === 3) {
+		if (ws._readyState !== 1) return;
+		const payload = ws._binaryType === 'arraybuffer' ? data : new Blob([data]);
+		dispatch(ws, new MessageEvent('message', {
+			data: payload, origin: ws._origin,
+		}));
+	} else if (kind === 4) {
+		dispatch(ws, new Event('error'));
+	} else if (kind === 5) {
+		wsObjs.delete(id);
+		ws._id = 0;
+		if (ws._readyState === 3) return;
+		ws._readyState = 3;
+		dispatch(ws, new CloseEvent('close', {
+			code: code || 1006, reason: String(data || ''), wasClean: !!wasClean,
+		}));
+	}
+};
+
+const workerObjs = new Map();
 
 class Worker extends EventTarget {
 	constructor(url, opts = {}) {
@@ -8689,6 +8783,7 @@ function handlerProps(proto, events) {
 			configurable: true,
 		});
 }
+handlerProps(WebSocket.prototype, ['open', 'message', 'error', 'close']);
 handlerProps(Worker.prototype, ['message', 'error', 'messageerror']);
 /* script.c: worker id's message or error for the page; id 0, the
  * page's message in a worker */
@@ -9199,7 +9294,7 @@ const globals = {
 	sessionStorage: newStorage(false),
 	EventTarget, Event, CustomEvent, UIEvent, MouseEvent, PointerEvent,
 	WheelEvent, KeyboardEvent, FocusEvent, InputEvent, SubmitEvent,
-	ProgressEvent, AnimationEvent, TransitionEvent, ErrorEvent,
+	ProgressEvent, AnimationEvent, TransitionEvent, ErrorEvent, CloseEvent,
 	PopStateEvent, HashChangeEvent,
 	PromiseRejectionEvent, MessageEvent, Node, CharacterData, Text, CDATASection, Comment,
 	ProcessingInstruction,
@@ -9386,7 +9481,7 @@ if (api.worker) {
 	for (const k of ['navigator', 'performance', 'console', 'crypto',
 		'CryptoKey',
 		'isSecureContext', 'crossOriginIsolated', 'origin',
-		'EventTarget', 'Event', 'CustomEvent', 'ErrorEvent',
+		'EventTarget', 'Event', 'CustomEvent', 'ErrorEvent', 'CloseEvent',
 		'MessageEvent', 'ProgressEvent', 'DOMException',
 		'MessageChannel', 'MessagePort', 'URL', 'URLSearchParams',
 		'TextEncoder', 'TextDecoder', 'Blob', 'File', 'FormData',

@@ -342,6 +342,20 @@ void soie_script_post_message(soie_node *doc, unsigned int port_id,
 		ports, nports);
 }
 
+void soie_script_ws_event(soie_node *doc, unsigned int ws_id, int kind,
+	int code, int was_clean, const void *bytes, size_t len)
+{
+	struct script *s;
+	void (*fn)(void *, unsigned int, int, int, int, const void *, size_t);
+
+	if (!doc || doc->type != SOIE_DOCUMENT || !(s = doc->u.doc->script))
+		return;
+	fn = SOIE_EXT_HOOK(s->ext, struct soie_ext_script, ws_event);
+	if (!fn)
+		return;
+	fn(s->ctx, ws_id, kind, code, was_clean, bytes, len);
+}
+
 int soie_script_active(const soie_node *doc)
 {
 	return doc && doc->type == SOIE_DOCUMENT && doc->u.doc->script != NULL;

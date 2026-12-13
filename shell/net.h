@@ -92,4 +92,17 @@ int net_shown(const char *headers);
 int net_framable(const char *headers, const char *url,
 	const char *const *anc, int n);
 
+/* Raw TCP/TLS stream for upgraded protocols (WebSocket ws:// and wss://). */
+struct net_conn;
+struct net_conn *net_conn_open(const char *host, const char *port, int tls,
+	int flags, char *err, size_t err_sz);
+int net_conn_fd(const struct net_conn *c);
+int net_conn_pending(const struct net_conn *c);
+int net_conn_write(struct net_conn *c, const void *buf, size_t n);
+/* Returns >0 bytes read, 0 on EOF, -1 on error, -2 on timeout. */
+long net_conn_read(struct net_conn *c, void *buf, size_t n, int timeout_ms);
+void net_conn_close(struct net_conn *c);
+int net_is_blocked(const char *url, const char *first_party, int flags);
+const char *net_user_agent(const char *host);
+
 #endif

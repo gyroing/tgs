@@ -2280,3 +2280,172 @@ void response_free(struct response *r)
 	r->body = NULL;
 	r->headers = NULL;
 }
+
+/* Raw TCP/TLS stream wrapper for upgraded protocols (WebSocket) */
+struct net_conn {
+	struct conn c;
+};
+
+struct net_conn *net_conn_open(const char *host, const char *port, int tls,
+	int flags, char *err, size_t err_sz)
+{
+	struct net_conn *nc;
+	struct response r;
+	int max = level_max(flags);
+
+	if (err && err_sz)
+		err[0] = '\0';
+	if (!host || !*host || !port || !*port) {
+		if (err && err_sz)
+			snprintf(err, err_sz, "bad host or port");
+		return NULL;
+	}
+	nc = calloc(1, sizeof(*nc));
+	if (!nc)
+		return NULL;
+	nc->c.fd = -1;
+	memset(&r, 0, sizeof(r));
+	nc->c.fd = dial(host, port, max, &nc->c.level, &r);
+	if (nc->c.fd < 0) {
+		if (err && err_sz)
+			snprintf(err, err_sz, "%s", *r.error ? r.error : "could not connect");
+		free(nc);
+		return NULL;
+	}
+#ifdef SO_NOSIGPIPE
+	{
+		int one = 1;
+		setsockopt(nc->c.fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+	}
+#endif
+	if (tls && tls_start(&nc->c, host, &r)) {
+		if (err && err_sz)
+			snprintf(err, err_sz, "%s", *r.error ? r.error : "TLS handshake failed");
+		conn_close(&nc->c);
+		free(nc);
+		return NULL;
+	}
+	return nc;
+}
+
+int net_conn_fd(const struct net_conn *c)
+{
+	return c ? c->c.fd : -1;
+}
+
+int net_conn_pending(const struct net_conn *c)
+{
+#ifndef SOIE_NO_TLS
+	if (c && c->c.tls && gnutls_record_check_pending(c->c.tls) > 0)
+		return 1;
+#else
+	(void)c;
+#endif
+	return 0;
+}
+
+int net_conn_write(struct net_conn *c, const void *buf, size_t n)
+{
+	const char *s = (const char *)buf;
+
+	if (!c || c->c.fd < 0)
+		return -1;
+	while (n) {
+		ssize_t k;
+#ifndef SOIE_NO_TLS
+		if (c->c.tls) {
+			k = gnutls_record_send(c->c.tls, s, n);
+			if (k == GNUTLS_E_AGAIN || k == GNUTLS_E_INTERRUPTED)
+				continue;
+		} else
+#endif
+		{
+#ifdef MSG_NOSIGNAL
+			k = send(c->c.fd, s, n, MSG_NOSIGNAL);
+#else
+			k = write(c->c.fd, s, n);
+#endif
+			if (k < 0 && errno == EINTR)
+				continue;
+		}
+		if (k <= 0)
+			return -1;
+		s += k;
+		n -= (size_t)k;
+	}
+	return 0;
+}
+
+long net_conn_read(struct net_conn *c, void *buf, size_t n, int timeout_ms)
+{
+	struct pollfd p;
+	ssize_t k;
+
+	if (!c || c->c.fd < 0 || !buf || !n)
+		return -1;
+	for (;;) {
+		if (!net_conn_pending(c)) {
+			int pr;
+
+			p.fd = c->c.fd;
+			p.events = POLLIN;
+			p.revents = 0;
+			pr = poll(&p, 1, timeout_ms);
+			if (pr == 0)
+				return -2;
+			if (pr < 0) {
+				if (errno == EINTR)
+					continue;
+				return -1;
+			}
+		}
+#ifndef SOIE_NO_TLS
+		if (c->c.tls) {
+			k = gnutls_record_recv(c->c.tls, buf, n);
+			if (k == GNUTLS_E_AGAIN || k == GNUTLS_E_INTERRUPTED) {
+				if (timeout_ms == 0)
+					return -2;
+				continue;
+			}
+			if (k == GNUTLS_E_PREMATURE_TERMINATION)
+				return 0;
+			return (long)k;
+		}
+#endif
+		k = read(c->c.fd, buf, n);
+		if (k < 0 && errno == EINTR)
+			continue;
+		if (k < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+			if (timeout_ms == 0)
+				return -2;
+			continue;
+		}
+		return (long)k;
+	}
+}
+
+void net_conn_close(struct net_conn *c)
+{
+	if (!c)
+		return;
+	conn_close(&c->c);
+	free(c);
+}
+
+int net_is_blocked(const char *url, const char *first_party, int flags)
+{
+	soie_request rq;
+
+	if (!__atomic_load_n(&blocking, __ATOMIC_RELAXED))
+		return 0;
+	memset(&rq, 0, sizeof(rq));
+	rq.url = url;
+	rq.first_party = first_party;
+	rq.flags = flags;
+	return soie_ext_blocked(&rq) != 0;
+}
+
+const char *net_user_agent(const char *host)
+{
+	return active_user_agent_for(host);
+}

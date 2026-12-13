@@ -112,6 +112,7 @@ struct sctx {
 	int closing;		/* the worker called close() */
 	JSValue wevent;		/* api.workerEvent(id, type, data) */
 	JSValue fmessage;	/* api.frameMessage(portId, srcWin, srcEl, origin, data, ports) */
+	JSValue wsevent;	/* api.wsEvent(id, kind, code, wasClean, data) */
 };
 
 /* Web Workers (see below): their messages, and a worker */
@@ -3588,6 +3589,79 @@ static int extract_port_ids(JSContext *js, JSValueConst arr,
 	return n;
 }
 
+static JSValue n_ws_open(JSContext *js, JSValueConst this, int argc,
+	JSValueConst *argv)
+{
+	struct sctx *c = ctx_of(js);
+	const char *url, *proto = NULL;
+	unsigned int id;
+
+	(void)this;
+	if (argc < 1 || !c->host->ws_open)
+		return JS_NewInt32(js, 0);
+	if (!(url = JS_ToCString(js, argv[0])))
+		return JS_EXCEPTION;
+	if (argc > 1 && !JS_IsNull(argv[1]) && !JS_IsUndefined(argv[1]))
+		proto = JS_ToCString(js, argv[1]);
+	id = c->host->ws_open(c->host->data, url, proto);
+	JS_FreeCString(js, url);
+	if (proto)
+		JS_FreeCString(js, proto);
+	return JS_NewFloat64(js, (double)id);
+}
+
+static JSValue n_ws_send(JSContext *js, JSValueConst this, int argc,
+	JSValueConst *argv)
+{
+	struct sctx *c = ctx_of(js);
+	double id = 0;
+	int bin, ok = 0;
+
+	(void)this;
+	if (argc < 3 || !c->host->ws_send || JS_ToFloat64(js, &id, argv[0]) ||
+	    id <= 0)
+		return JS_FALSE;
+	bin = JS_ToBool(js, argv[2]);
+	if (bin) {
+		size_t len = 0;
+		const uint8_t *b = bytes_of(js, argv[1], &len);
+		if (!b && len > 0)
+			return JS_FALSE;
+		ok = c->host->ws_send(c->host->data, (unsigned int)id,
+			b ? (const void *)b : "", len, 1);
+	} else {
+		size_t len = 0;
+		const char *s = JS_ToCStringLen(js, &len, argv[1]);
+		if (!s)
+			return JS_EXCEPTION;
+		ok = c->host->ws_send(c->host->data, (unsigned int)id, s, len, 0);
+		JS_FreeCString(js, s);
+	}
+	return JS_NewBool(js, ok != 0);
+}
+
+static JSValue n_ws_close(JSContext *js, JSValueConst this, int argc,
+	JSValueConst *argv)
+{
+	struct sctx *c = ctx_of(js);
+	double id = 0;
+	int32_t code = 0;
+	const char *reason = NULL;
+
+	(void)this;
+	if (argc < 1 || !c->host->ws_close || JS_ToFloat64(js, &id, argv[0]) ||
+	    id <= 0)
+		return JS_UNDEFINED;
+	if (argc > 1 && !JS_IsUndefined(argv[1]) && !JS_IsNull(argv[1]))
+		JS_ToInt32(js, &code, argv[1]);
+	if (argc > 2 && !JS_IsUndefined(argv[2]) && !JS_IsNull(argv[2]))
+		reason = JS_ToCString(js, argv[2]);
+	c->host->ws_close(c->host->data, (unsigned int)id, (int)code, reason);
+	if (reason)
+		JS_FreeCString(js, reason);
+	return JS_UNDEFINED;
+}
+
 static JSValue n_frame_info(JSContext *js, JSValueConst this, int argc,
 	JSValueConst *argv)
 {
@@ -4247,6 +4321,9 @@ static const JSCFunctionListEntry natives[] = {
 	JS_CFUNC_DEF("portPair", 0, n_port_pair),
 	JS_CFUNC_DEF("portPost", 3, n_port_post),
 	JS_CFUNC_DEF("portClose", 1, n_port_close),
+	JS_CFUNC_DEF("wsOpen", 2, n_ws_open),
+	JS_CFUNC_DEF("wsSend", 3, n_ws_send),
+	JS_CFUNC_DEF("wsClose", 3, n_ws_close),
 };
 
 /* Modules: specifiers are URLs, fetched through the host. */
@@ -4361,6 +4438,7 @@ static struct sctx *ctx_new(soie_node *doc, const char *url,
 	c->docw = JS_UNDEFINED;
 	c->wevent = JS_UNDEFINED;
 	c->fmessage = JS_UNDEFINED;
+	c->wsevent = JS_UNDEFINED;
 	c->host = host;
 	c->self = self;
 	c->url = strdup(url);
@@ -4497,6 +4575,7 @@ static struct sctx *ctx_new(soie_node *doc, const char *url,
 	c->received = JS_GetPropertyStr(c->js, c->api, "received");
 	c->wevent = JS_GetPropertyStr(c->js, c->api, "workerEvent");
 	c->fmessage = JS_GetPropertyStr(c->js, c->api, "frameMessage");
+	c->wsevent = JS_GetPropertyStr(c->js, c->api, "wsEvent");
 	/* the document object */
 	if (doc) {
 		JSValue set = JS_GetPropertyStr(c->js, c->api, "setDocument");
@@ -4581,6 +4660,7 @@ static void stop(void *ctx)
 	JS_FreeValue(c->js, c->received);
 	JS_FreeValue(c->js, c->wevent);
 	JS_FreeValue(c->js, c->fmessage);
+	JS_FreeValue(c->js, c->wsevent);
 	JS_FreeValue(c->js, c->api);
 	/* requests still out: abandoned, their threads free them */
 	{
@@ -4820,9 +4900,37 @@ static void post_message(void *ctx, unsigned int port_id,
 	c->deadline = 0;
 }
 
+static void ws_event(void *ctx, unsigned int ws_id, int kind, int code,
+	int was_clean, const void *bytes, size_t len)
+{
+	struct sctx *c = ctx;
+	JSValue args[5], v;
+	int i;
+
+	if (!c || !JS_IsFunction(c->js, c->wsevent))
+		return;
+	c->deadline = now_ms() + RUN_MS;
+	args[0] = JS_NewFloat64(c->js, (double)ws_id);
+	args[1] = JS_NewInt32(c->js, kind);
+	args[2] = JS_NewInt32(c->js, code);
+	args[3] = JS_NewBool(c->js, was_clean != 0);
+	if (kind == SOIE_WS_BINARY)
+		args[4] = JS_NewArrayBufferCopy(c->js,
+			bytes ? (const uint8_t *)bytes : (const uint8_t *)"",
+			len);
+	else
+		args[4] = JS_NewStringLen(c->js,
+			bytes ? (const char *)bytes : "", len);
+	v = JS_Call(c->js, c->wsevent, JS_UNDEFINED, 5, args);
+	settle(c, v);
+	for (i = 0; i < 5; i++)
+		JS_FreeValue(c->js, args[i]);
+	c->deadline = 0;
+}
+
 static struct soie_ext_script hooks = {
 	{ SOIE_EXT_ABI, sizeof(hooks), SOIE_EXT_SCRIPT, "quickjs", NULL },
-	start, stop, run, event, tick, post_message
+	start, stop, run, event, tick, post_message, ws_event
 };
 
 int soie_ext_init(void)
