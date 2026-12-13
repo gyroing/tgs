@@ -130,9 +130,9 @@ OCTANT_HEADERS = liboctant/include/octant_common.h liboctant/include/octant_img.
 	liboctant/include/octant_text.h liboctant/include/octant_edit.h
 
 SHELL_OBJS = shell/shell.o shell/net.o shell/ws.o shell/fetch.o shell/debug.o \
-	shell/settings.o shell/auth.o shell/cache.o
+	shell/settings.o shell/auth.o shell/pass.o shell/cache.o
 SHELL_HEADERS = shell/shell.h shell/net.h shell/ws.h shell/fetch.h shell/debug.h \
-	shell/settings.h shell/auth.h shell/cache.h
+	shell/settings.h shell/auth.h shell/pass.h shell/cache.h
 
 # Extensions
 EXTS = ext/cookies.so ext/block.so

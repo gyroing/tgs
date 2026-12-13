@@ -57,21 +57,31 @@ static void term_text_sink_cb(void *data, const struct soie_text_span *sp) {
 				continue;
 			float sx0 = fmaxf(t->x, t->clip[0]);
 			float sx1 = fminf(t->x + (t->w > 0.0f ? t->w : 1.0f), t->clip[2]);
+			if (sx1 <= sx0)
+			continue;
 			if (ox0 <= sx0 + 2.0f && ox1 >= sx1 - 2.0f) {
-				if (mid_y >= oy0 - 1.0f && mid_y <= oy1 + 1.0f) {
-					free(t->utf8);
-					t->utf8 = NULL;
-					t->len = 0;
-				} else if (oy0 > t->clip[1] && oy0 < t->clip[3]) {
-					t->clip[3] = oy0;
-				} else if (oy1 > t->clip[1] && oy1 < t->clip[3]) {
-					t->clip[1] = oy1;
-				}
-			} else if (mid_y >= oy0 && mid_y <= oy1) {
-				if (ox0 <= t->clip[0] + 1.0f && ox1 > t->clip[0] && ox1 < t->clip[2])
-					t->clip[0] = ox1;
-				else if (ox1 >= t->clip[2] - 1.0f && ox0 > t->clip[0] && ox0 < t->clip[2])
-					t->clip[2] = ox0;
+			if (mid_y >= oy0 - 1.0f && mid_y <= oy1 + 1.0f) {
+			free(t->utf8);
+			t->utf8 = NULL;
+			t->len = 0;
+			} else if (oy0 > t->clip[1] && oy0 < t->clip[3]) {
+			t->clip[3] = oy0;
+			} else if (oy1 > t->clip[1] && oy1 < t->clip[3]) {
+			t->clip[1] = oy1;
+			}
+			} else if (mid_y >= oy0 - 1.0f && mid_y <= oy1 + 1.0f) {
+			if (ox0 <= sx0 + 2.0f && ox1 > sx0 && ox1 < sx1) {
+			if (ox1 > t->clip[0])
+			t->clip[0] = ox1;
+			} else if (ox1 >= sx1 - 2.0f && ox0 > sx0 && ox0 < sx1) {
+			if (ox0 < t->clip[2])
+			t->clip[2] = ox0;
+			}
+			if (t->clip[2] <= t->clip[0] + 1.0f) {
+			free(t->utf8);
+			t->utf8 = NULL;
+			t->len = 0;
+			}
 			}
 		}
 		return;
@@ -418,109 +428,124 @@ static void overlay_native_spans(
 		float mid_y = top_y + 0.5f * (sp->ascent + sp->descent);
 		int r = (int)floorf(mid_y / ch);
 
-		int clip_c0 = (int)floorf(sp->clip[0] / cw);
-		int clip_c1 = (int)ceilf(sp->clip[2] / cw);
-		int clip_r0 = (int)floorf(sp->clip[1] / ch);
-		int clip_r1 = (int)ceilf(sp->clip[3] / ch);
+		int css_c0 = (int)floorf(sp->clip[0] / cw);
+		int css_c1 = (int)ceilf(sp->clip[2] / cw);
+		int css_r0 = (int)floorf(sp->clip[1] / ch);
+		int css_r1 = (int)ceilf(sp->clip[3] / ch);
 
-		if (clip_c0 < lim_c0) clip_c0 = lim_c0;
-		if (clip_r0 < lim_r0) clip_r0 = lim_r0;
-		if (clip_c1 > lim_c1) clip_c1 = lim_c1;
-		if (clip_r1 > lim_r1) clip_r1 = lim_r1;
-		if (clip_c0 < 0) clip_c0 = 0;
-		if (clip_r0 < 0) clip_r0 = 0;
-		if (clip_c1 > (int)cols) clip_c1 = (int)cols;
-		if (clip_r1 > (int)rows) clip_r1 = (int)rows;
-		if (r < clip_r0 || r >= clip_r1)
-			continue;
-		if (clip_c0 >= clip_c1)
-			continue;
+		if (css_c0 < 0) css_c0 = 0;
+		if (css_r0 < 0) css_r0 = 0;
+		if (css_c1 > (int)cols) css_c1 = (int)cols;
+		if (css_r1 > (int)rows) css_r1 = (int)rows;
+
+		int dirty_c0 = css_c0 > lim_c0 ? css_c0 : lim_c0;
+		int dirty_c1 = css_c1 < lim_c1 ? css_c1 : lim_c1;
+		int dirty_r0 = css_r0 > lim_r0 ? css_r0 : lim_r0;
+		int dirty_r1 = css_r1 < lim_r1 ? css_r1 : lim_r1;
+		if (dirty_c0 < 0) dirty_c0 = 0;
+		if (dirty_r0 < 0) dirty_r0 = 0;
+		if (dirty_c1 > (int)cols) dirty_c1 = (int)cols;
+		if (dirty_r1 > (int)rows) dirty_r1 = (int)rows;
+
+		if (r < dirty_r0 || r >= dirty_r1)
+		continue;
+		if (css_c0 >= css_c1)
+		continue;
 		if ((sp->w > 0.0f && sp->x + sp->w <= sp->clip[0] + 0.5f) ||
 		    sp->x >= sp->clip[2] - 0.5f)
-			continue;
+		continue;
 
 		OctTextDir dir = oct_text_detect_dir(sp->utf8, sp->len,
-			(sp->flags & SOIE_TEXT_RTL) ? OCT_DIR_RTL : OCT_DIR_AUTO);
+		(sp->flags & SOIE_TEXT_RTL) ? OCT_DIR_RTL : OCT_DIR_AUTO);
 		bool is_rtl = (dir == OCT_DIR_RTL) || ((sp->flags & SOIE_TEXT_RTL) != 0);
 
 		OctByteBuf shaped = {0};
 		OctByteBuf visual = {0};
 		const char *draw_s = sp->utf8;
 		if (tr->shape_dumb_term && (is_rtl || oct_text_has_arabic_script(sp->utf8))) {
-			if (oct_text_reshape_arabic_utf8(sp->utf8, false, true, &shaped) == 0 && shaped.data) {
-				if (is_rtl &&
-				    oct_text_visual_rtl_utf8((const char *)shaped.data, &visual) == 0 && visual.data) {
-					draw_s = (const char *)visual.data;
-				} else {
-					draw_s = (const char *)shaped.data;
-				}
-			}
+		if (oct_text_reshape_arabic_utf8(sp->utf8, false, true, &shaped) == 0 && shaped.data) {
+		if (is_rtl &&
+		    oct_text_visual_rtl_utf8((const char *)shaped.data, &visual) == 0 && visual.data) {
+		draw_s = (const char *)visual.data;
+		} else {
+		draw_s = (const char *)shaped.data;
+		}
+		}
 		}
 
 		size_t slen = strlen(draw_s);
 		int text_cols = (int)oct_text_measure_cells(draw_s, slen);
 		if (text_cols <= 0) {
-			oct_buf_free(&shaped);
-			oct_buf_free(&visual);
-			continue;
+		oct_buf_free(&shaped);
+		oct_buf_free(&visual);
+		continue;
 		}
 
 		int box_c0 = (int)floorf(sp->x / cw + 0.25f);
 		int c_start = box_c0;
 		if ((sp->flags & SOIE_TEXT_ALIGN_RIGHT) || (is_rtl && !(sp->flags & SOIE_TEXT_ALIGN_CENTER))) {
-			int right_anchor = (int)floorf((sp->x + sp->w) / cw + 0.5f);
-			if (right_anchor > clip_c1) right_anchor = clip_c1;
-			c_start = right_anchor - text_cols;
+		int right_anchor = (int)floorf((sp->x + sp->w) / cw + 0.5f);
+		if (right_anchor > css_c1) right_anchor = css_c1;
+		c_start = right_anchor - text_cols;
 		} else if (sp->flags & SOIE_TEXT_ALIGN_CENTER) {
-			int span_cols = (int)floorf(sp->w / cw + 0.5f);
-			if (span_cols > text_cols)
-				c_start = box_c0 + (span_cols - text_cols) / 2;
+		int span_cols = (int)floorf(sp->w / cw + 0.5f);
+		if (span_cols > text_cols)
+		c_start = box_c0 + (span_cols - text_cols) / 2;
 		}
 
-		/* Never chop left side of mostly-visible / right-bounded spans (e.g. RTL/zoom overflow) */
-                if (c_start < clip_c0) {
-                        float vis_w = (sp->x + sp->w) - sp->clip[0];
-                        bool mostly_vis = (sp->w > 0.0f && vis_w >= sp->w * 0.35f &&
-                                           sp->x + sp->w <= sp->clip[2] + cw * 4.0f);
-                        bool fits_clip  = (text_cols <= clip_c1 - clip_c0 &&
-                                           sp->w > 0.0f && vis_w >= sp->w * 0.35f);
-                        if (sp->x >= sp->clip[0] - cw * 1.5f || mostly_vis || fits_clip)
-                                c_start = clip_c0;
-                }
-		if (c_start + text_cols > clip_c1 && sp->x + sp->w <= sp->clip[2] + cw * 1.5f) {
-			int shifted = clip_c1 - text_cols;
-			if (shifted >= clip_c0)
-				c_start = shifted;
+		if (c_start < css_c0) {
+		float vis_w = (sp->x + sp->w) - sp->clip[0];
+		bool mostly_vis = (sp->w > 0.0f && vis_w >= sp->w * 0.35f &&
+		                   sp->x + sp->w <= sp->clip[2] + cw * 4.0f);
+		bool fits_clip  = (text_cols <= css_c1 - css_c0 &&
+		                   sp->w > 0.0f && vis_w >= sp->w * 0.35f);
+		if (sp->x >= sp->clip[0] - cw * 1.5f || mostly_vis || fits_clip)
+		c_start = css_c0;
+		}
+		if (c_start + text_cols > css_c1 && sp->x + sp->w <= sp->clip[2] + cw * 1.5f) {
+		int shifted = css_c1 - text_cols;
+		if (shifted >= css_c0)
+		c_start = shifted;
 		}
 
-		/* Resolve collision with already-drawn spans on the same row */
 		if (used) {
-			if (is_rtl || (sp->flags & SOIE_TEXT_ALIGN_RIGHT)) {
-				while (c_start > clip_c0 && c_start + text_cols - 1 < (int)cols &&
-				       used[(size_t)r * cols + (size_t)(c_start + text_cols - 1)]) {
-					c_start--;
-				}
-			} else {
-				while (c_start < clip_c1 && used[(size_t)r * cols + (size_t)c_start]) {
-					c_start++;
-				}
-			}
+		if (is_rtl || (sp->flags & SOIE_TEXT_ALIGN_RIGHT)) {
+		while (c_start > css_c0) {
+		int s0 = c_start < 0 ? 0 : c_start;
+		int s1 = c_start + text_cols;
+		if (s1 > (int)cols) s1 = (int)cols;
+		bool hit = false;
+		for (int cc = s0; cc < s1; cc++) {
+		if (used[(size_t)r * cols + (size_t)cc]) { hit = true; break; }
+		}
+		if (!hit) break;
+		c_start--;
+		}
+		} else {
+		if (c_start < 0) c_start = 0;
+		while (c_start < css_c1) {
+		int s1 = c_start + text_cols;
+		if (s1 > (int)cols) s1 = (int)cols;
+		bool hit = false;
+		for (int cc = c_start; cc < s1; cc++) {
+		if (used[(size_t)r * cols + (size_t)cc]) { hit = true; break; }
+		}
+		if (!hit) break;
+		c_start++;
+		}
+		}
 		}
 
-		int draw_limit = clip_c1;
-		if (draw_limit > (int)cols)
-			draw_limit = (int)cols;
-
+		int draw_limit = css_c1;
 		uint8_t style_flags = 0;
 		if (sp->flags & SOIE_TEXT_BOLD)      style_flags |= OCT_CELL_BOLD;
 		if (sp->flags & SOIE_TEXT_ITALIC)    style_flags |= OCT_CELL_ITALIC;
 		if (sp->flags & SOIE_TEXT_UNDERLINE) style_flags |= OCT_CELL_UNDERLINE;
 		if (sp->flags & SOIE_TEXT_STRIKE)    style_flags |= OCT_CELL_STRIKE;
 
-		/* Sample background ONCE at the span center so every character in the
-		 * span shares identical SGR FG/BG. This prevents ANSI escape splits
-		 * mid-word that break terminal BiDi/Arabic shaping (e.g. splitting first letter). */
 		int mid_c = c_start + text_cols / 2;
+		if (mid_c < css_c0) mid_c = css_c0;
+		if (mid_c >= css_c1) mid_c = css_c1 - 1;
 		if (mid_c < 0) mid_c = 0;
 		if (mid_c >= (int)cols) mid_c = (int)cols - 1;
 		uint8_t span_bg[3], span_fg[3];
@@ -532,33 +557,40 @@ static void overlay_native_spans(
 		int last_gc = -1, last_gr = -1;
 
 		while (pos < slen && cur_c <= draw_limit) {
-			uint32_t cp = 0;
-			if (oct_utf8_decode_next(draw_s, slen, &pos, &cp) <= 0)
-				break;
-			if (cp == '\n' || cp == '\r')
-				break;
-			if (cp == '\t')
-				cp = ' ';
-			if (cp_is_zero_width(cp)) {
-				bool keep = (cp != 0xFEFFu && cp != 0x200Bu) &&
-				            (!tr->shape_dumb_term || (cp != 0x200Cu && cp != 0x200Du));
-				if (keep && last_gc >= 0 && last_gr >= 0 &&
-				    (size_t)last_gc < grid->cols && (size_t)last_gr < grid->rows) {
-					OctCell *pc = &grid->cells[(size_t)last_gr * grid->cols + (size_t)last_gc];
-					if (pc->comb_len < OCT_CELL_MAX_COMB)
-						pc->comb[pc->comb_len++] = cp;
-				}
-				continue;
-			}
-			if (cur_c >= draw_limit)
-				break;
-			int w = cp_is_wide(cp) ? 2 : 1;
+		uint32_t cp = 0;
+		if (oct_utf8_decode_next(draw_s, slen, &pos, &cp) <= 0)
+		break;
+		if (cp == '\n' || cp == '\r')
+		break;
+		if (cp == '\t')
+		cp = ' ';
+		if (cp_is_zero_width(cp)) {
+		bool keep = (cp != 0xFEFFu && cp != 0x200Bu) &&
+		            (!tr->shape_dumb_term || (cp != 0x200Cu && cp != 0x200Du));
+		if (keep && last_gc >= 0 && last_gr >= 0 &&
+		    (size_t)last_gc < grid->cols && (size_t)last_gr < grid->rows) {
+		OctCell *pc = &grid->cells[(size_t)last_gr * grid->cols + (size_t)last_gc];
+		if (pc->comb_len < OCT_CELL_MAX_COMB)
+		pc->comb[pc->comb_len++] = cp;
+		}
+		continue;
+		}
+		if (cur_c >= draw_limit)
+		break;
+		int w = cp_is_wide(cp) ? 2 : 1;
 
-			if (cur_c >= clip_c0 && cur_c + w <= draw_limit) {
-				int gc = dst_col + cur_c;
-				int gr = dst_row + r;
-				if (gc >= 0 && (size_t)gc < grid->cols &&
-				    gr >= 0 && (size_t)gr < grid->rows) {
+		if (cur_c >= css_c0 && cur_c + w <= draw_limit) {
+		if (used) {
+		used[(size_t)r * cols + (size_t)cur_c] = 1;
+		if (w == 2 && cur_c + 1 < (int)cols)
+		used[(size_t)r * cols + (size_t)(cur_c + 1)] = 1;
+		}
+		int gc = dst_col + cur_c;
+		int gr = dst_row + r;
+		last_gc = -1; last_gr = -1;
+		if (cur_c >= dirty_c0 && cur_c + w <= dirty_c1 &&
+		    gc >= 0 && (size_t)gc < grid->cols &&
+		    gr >= 0 && (size_t)gr < grid->rows) {
 					OctCell cell;
 					memset(&cell, 0, sizeof(cell));
 					cell.cp = cp;
@@ -693,111 +725,152 @@ static void overlay_octant_ttf_spans(
 	double sx = (double)tr->txt_canvas.px_w / (double)tr->buf_w;
 	double sy = (double)tr->txt_canvas.px_h / (double)tr->buf_h;
 	bool any_drawn = false;
+	bool any_in_rect = false;
+
+	int lim_px0 = (int)floor((double)(lim_c0 * tr->cell_px_w) * sx);
+	int lim_py0 = (int)floor((double)(lim_r0 * tr->cell_px_h) * sy);
+	int lim_px1 = (int)ceil((double)(lim_c1 * tr->cell_px_w) * sx);
+	int lim_py1 = (int)ceil((double)(lim_r1 * tr->cell_px_h) * sy);
+	if (lim_px0 < 0) lim_px0 = 0;
+	if (lim_py0 < 0) lim_py0 = 0;
+	if (lim_px1 > (int)tr->txt_canvas.px_w) lim_px1 = (int)tr->txt_canvas.px_w;
+	if (lim_py1 > (int)tr->txt_canvas.px_h) lim_py1 = (int)tr->txt_canvas.px_h;
 
 	for (size_t i = 0; i < tr->spans.count; i++) {
-		const TermTextSpan *sp = &tr->spans.items[i];
-		if (!sp->utf8 || sp->len == 0)
-			continue;
+	const TermTextSpan *sp = &tr->spans.items[i];
+	if (!sp->utf8 || sp->len == 0)
+	continue;
 
-		OctTTFFont *font = resolve_span_oct_font(tr, sp);
-		if (!font || !font->initialized)
-			continue;
+	int css_cx0 = (int)floor((double)sp->clip[0] * sx);
+	int css_cy0 = (int)floor((double)sp->clip[1] * sy);
+	int css_cx1 = (int)ceil((double)sp->clip[2] * sx);
+	int css_cy1 = (int)ceil((double)sp->clip[3] * sy);
+	if (css_cx0 < 0) css_cx0 = 0;
+	if (css_cy0 < 0) css_cy0 = 0;
+	if (css_cx1 > (int)tr->txt_canvas.px_w) css_cx1 = (int)tr->txt_canvas.px_w;
+	if (css_cy1 > (int)tr->txt_canvas.px_h) css_cy1 = (int)tr->txt_canvas.px_h;
+	if (css_cx0 >= css_cx1 || css_cy0 >= css_cy1)
+	continue;
+	if ((sp->w > 0.0f && sp->x + sp->w <= sp->clip[0] + 0.5f) ||
+	    sp->x >= sp->clip[2] - 0.5f)
+	continue;
 
-		int cx0 = (int)floor((double)sp->clip[0] * sx);
-		int cy0 = (int)floor((double)sp->clip[1] * sy);
-		int cx1 = (int)ceil((double)sp->clip[2] * sx);
-		int cy1 = (int)ceil((double)sp->clip[3] * sy);
-		if (cx0 < 0) cx0 = 0;
-		if (cy0 < 0) cy0 = 0;
-		if (cx1 > (int)tr->txt_canvas.px_w) cx1 = (int)tr->txt_canvas.px_w;
-		if (cy1 > (int)tr->txt_canvas.px_h) cy1 = (int)tr->txt_canvas.px_h;
-		if (cx0 >= cx1 || cy0 >= cy1)
-			continue;
-		if ((sp->w > 0.0f && sp->x + sp->w <= sp->clip[0] + 0.5f) ||
-		    sp->x >= sp->clip[2] - 0.5f)
-			continue;
+	int cx0 = css_cx0 > lim_px0 ? css_cx0 : lim_px0;
+	int cy0 = css_cy0 > lim_py0 ? css_cy0 : lim_py0;
+	int cx1 = css_cx1 < lim_px1 ? css_cx1 : lim_px1;
+	int cy1 = css_cy1 < lim_py1 ? css_cy1 : lim_py1;
+	if (cx0 >= cx1 || cy0 >= cy1)
+	continue;
 
-		int fsz = compute_span_octant_px_size(tr, sp, sy);
-		oct_font_set_size(font, fsz);
+	double sp_top = (double)(sp->y - sp->ascent) * sy;
+	double sp_bot = (double)(sp->y + sp->descent) * sy;
+	if (sp_bot < (double)cy0 - 6.0 || sp_top > (double)cy1 + 6.0)
+	continue;
 
-		OctTextDir dir = oct_text_detect_dir(sp->utf8, sp->len,
-			(sp->flags & SOIE_TEXT_RTL) ? OCT_DIR_RTL : OCT_DIR_AUTO);
-		font->text_dir = dir;
+	any_in_rect = true;
 
-		bool bold   = (sp->flags & SOIE_TEXT_BOLD) != 0;
-		bool italic = (sp->flags & SOIE_TEXT_ITALIC) != 0;
-		bool uline  = (sp->flags & SOIE_TEXT_UNDERLINE) != 0;
-		bool strike = (sp->flags & SOIE_TEXT_STRIKE) != 0;
+	OctTTFFont *font = resolve_span_oct_font(tr, sp);
+	if (!font || !font->initialized)
+	continue;
 
-		int asc = (font->ft_face && font->ft_face->size)
-			? (int)(font->ft_face->size->metrics.ascender >> 6)
-			: (fsz * 3 / 4);
+	int fsz = compute_span_octant_px_size(tr, sp, sy);
+	oct_font_set_size(font, fsz);
 
-		double ox = (double)sp->x * sx;
-		if ((sp->flags & SOIE_TEXT_ALIGN_RIGHT) || (dir == OCT_DIR_RTL && !(sp->flags & SOIE_TEXT_ALIGN_CENTER))) {
-			int tw = oct_get_text_width(font, sp->utf8, fsz, bold, italic, uline, strike);
-			double right_px = (double)(sp->x + sp->w) * sx;
-			if (right_px > (double)cx1 && sp->x + sp->w <= sp->clip[2] + 2.0f) right_px = (double)cx1;
-			if (tw > 0)
-				ox = right_px - (double)tw;
-		} else if (sp->flags & SOIE_TEXT_ALIGN_CENTER) {
-			int tw = oct_get_text_width(font, sp->utf8, fsz, bold, italic, uline, strike);
-			double span_px = (double)sp->w * sx;
-			if (tw > 0 && span_px > (double)tw)
-				ox = (double)sp->x * sx + 0.5 * (span_px - (double)tw);
-		}
-		if (ox < (double)cx0 && sp->x >= sp->clip[0] - 2.0f) ox = (double)cx0;
+	OctTextDir dir = oct_text_detect_dir(sp->utf8, sp->len,
+	(sp->flags & SOIE_TEXT_RTL) ? OCT_DIR_RTL : OCT_DIR_AUTO);
+	font->text_dir = dir;
 
-		double oy = (double)sp->y * sy - (double)asc;
-		/* keep negative oy for scrolled-off top lines; by0/py0 clip safely */
+	bool bold   = (sp->flags & SOIE_TEXT_BOLD) != 0;
+	bool italic = (sp->flags & SOIE_TEXT_ITALIC) != 0;
+	bool uline  = (sp->flags & SOIE_TEXT_UNDERLINE) != 0;
+	bool strike = (sp->flags & SOIE_TEXT_STRIKE) != 0;
 
-		uint8_t bg_sample[3], fg_blend[3];
-		int sc = (int)floorf((sp->x + sp->w * 0.5f) / (float)tr->cell_px_w);
-		int sr = (int)floorf(sp->y / (float)tr->cell_px_h);
-		sample_cell_bg_rgb(tr, sc, sr, bg_sample);
-		blend_fg_over_bg(sp->rgba, bg_sample, fg_blend);
+	int asc = (font->ft_face && font->ft_face->size)
+	? (int)(font->ft_face->size->metrics.ascender >> 6)
+	: (fsz * 3 / 4);
 
-		if (has_span_tmp) {
-			/* Clear only the bounding band of this span in span_tmp, then blit clipped pixels */
-			int by0 = (int)floor(oy) - 2;
-			int by1 = by0 + fsz + 8;
-			if (by0 < 0) by0 = 0;
-			if (by1 > (int)span_tmp.px_h) by1 = (int)span_tmp.px_h;
-			if (by1 > by0) {
-				memset(span_tmp.bits + (size_t)by0 * span_tmp.px_w, 0,
-				       (size_t)(by1 - by0) * span_tmp.px_w);
-			}
-			oct_draw_single_line_on_octant(
-				&span_tmp, font, sp->utf8, ox, oy, fsz,
-				bold, italic, uline, strike, fg_blend, NULL
-			);
-			int scx0 = cx0;
-			int scx1 = cx1;
-			int py0 = by0 > cy0 ? by0 : cy0;
-			int py1 = by1 < cy1 ? by1 : cy1;
-			for (int py = py0; py < py1; py++) {
-				size_t row_off = (size_t)py * span_tmp.px_w;
-				for (int px = scx0; px < scx1; px++) {
-					if (span_tmp.bits[row_off + (size_t)px]) {
-						oct_canvas_set_pixel(&tr->txt_canvas, px, py, fg_blend);
-					}
-				}
-			}
-		} else {
-			oct_draw_single_line_on_octant(
-				&tr->txt_canvas, font, sp->utf8, ox, oy, fsz,
-				bold, italic, uline, strike, fg_blend, NULL
-			);
-		}
-		any_drawn = true;
+	int tw = 0;
+	double ox = (double)sp->x * sx;
+	if ((sp->flags & SOIE_TEXT_ALIGN_RIGHT) || (dir == OCT_DIR_RTL && !(sp->flags & SOIE_TEXT_ALIGN_CENTER))) {
+	tw = oct_get_text_width(font, sp->utf8, fsz, bold, italic, uline, strike);
+	double right_px = (double)(sp->x + sp->w) * sx;
+	if (right_px > (double)css_cx1 && sp->x + sp->w <= sp->clip[2] + 2.0f)
+	right_px = (double)css_cx1;
+	if (tw > 0)
+	ox = right_px - (double)tw;
+	} else if (sp->flags & SOIE_TEXT_ALIGN_CENTER) {
+	tw = oct_get_text_width(font, sp->utf8, fsz, bold, italic, uline, strike);
+	double span_px = (double)sp->w * sx;
+	if (tw > 0 && span_px > (double)tw)
+	ox = (double)sp->x * sx + 0.5 * (span_px - (double)tw);
+	}
+	if (ox < (double)css_cx0 && sp->x >= sp->clip[0] - 2.0f)
+	ox = (double)css_cx0;
+
+	double est_w = (tw > 0) ? (double)tw
+	             : (sp->w > 0.0f ? (double)sp->w * sx * 1.35 : (double)sp->len * (double)fsz);
+	if (ox + est_w + (double)fsz < (double)cx0 || ox - (double)fsz > (double)cx1)
+	continue;
+
+	double oy = (double)sp->y * sy - (double)asc;
+
+	float mid_x = fmaxf(sp->clip[0], fminf(sp->clip[2] - 1.0f, sp->x + sp->w * 0.5f));
+	float mid_y = sp->y - sp->ascent * 0.45f;
+	uint8_t bg_sample[3], fg_blend[3];
+	int sc = (int)floorf(mid_x / (float)tr->cell_px_w);
+	int sr = (int)floorf(mid_y / (float)tr->cell_px_h);
+	sample_cell_bg_rgb(tr, sc, sr, bg_sample);
+	blend_fg_over_bg(sp->rgba, bg_sample, fg_blend);
+
+	if (has_span_tmp) {
+	int by0 = (int)floor(oy) - 2;
+	int by1 = (int)ceil(oy + (double)fsz * 1.45) + 8;
+	if (by0 < 0) by0 = 0;
+	if (by1 > (int)span_tmp.px_h) by1 = (int)span_tmp.px_h;
+
+	int bx0 = (int)floor(ox) - fsz;
+	int bx1 = (int)ceil(ox + est_w) + fsz;
+	if (bx0 < 0) bx0 = 0;
+	if (bx1 > (int)span_tmp.px_w) bx1 = (int)span_tmp.px_w;
+
+	if (by1 > by0 && bx1 > bx0) {
+	size_t span_bw = (size_t)(bx1 - bx0);
+	for (int py = by0; py < by1; py++) {
+	memset(span_tmp.bits + (size_t)py * span_tmp.px_w + (size_t)bx0,
+	       0, span_bw);
+	}
+	}
+	oct_draw_single_line_on_octant(
+	&span_tmp, font, sp->utf8, ox, oy, fsz,
+	bold, italic, uline, strike, fg_blend, NULL
+	);
+	int scx0 = cx0 > bx0 ? cx0 : bx0;
+	int scx1 = cx1 < bx1 ? cx1 : bx1;
+	int py0 = by0 > cy0 ? by0 : cy0;
+	int py1 = by1 < cy1 ? by1 : cy1;
+	for (int py = py0; py < py1; py++) {
+	size_t row_off = (size_t)py * span_tmp.px_w;
+	for (int px = scx0; px < scx1; px++) {
+	if (span_tmp.bits[row_off + (size_t)px]) {
+	oct_canvas_set_pixel(&tr->txt_canvas, px, py, fg_blend);
+	}
+	}
+	}
+	} else {
+	oct_draw_single_line_on_octant(
+	&tr->txt_canvas, font, sp->utf8, ox, oy, fsz,
+	bold, italic, uline, strike, fg_blend, NULL
+	);
+	}
+	any_drawn = true;
 	}
 
 	if (has_span_tmp)
-		oct_canvas_free(&span_tmp);
+	oct_canvas_free(&span_tmp);
 
-	if (!any_drawn && tr->spans.count > 0) {
-		overlay_native_spans(tr, grid, dst_col, dst_row, cols, rows, lim_c0, lim_r0, lim_c1, lim_r1);
-		return;
+	if (any_in_rect && !any_drawn && tr->spans.count > 0) {
+	overlay_native_spans(tr, grid, dst_col, dst_row, cols, rows, lim_c0, lim_r0, lim_c1, lim_r1);
+	return;
 	}
 
 	static const size_t POSITIONS[8][3] = {

@@ -36,6 +36,7 @@
 #include "shell.h"
 #include "settings.h"
 #include "auth.h"
+#include "pass.h"
 #include "cache.h"
 #include "debug.h"
 
@@ -716,6 +717,8 @@ static void clamp_scroll(struct shell *s);
 static void set_title(struct shell *s);
 static void navigate_to(struct shell *s, const char *href, int replace);
 static void submit(struct shell *s, soie_node *form, soie_node *submitter);
+static void save_form_login(struct shell *s, soie_node *form);
+static void autofill_page(struct shell *s, int with_events);
 
 /* The first element of doc that has attribute name */
 static soie_node *marked(soie_node *doc, const char *name)
@@ -1745,6 +1748,8 @@ static void first_render(struct shell *s)
 		L_SCRIPTS : L_NONE;
 	if (s->page.loading == L_SCRIPTS && !res_pending(s, K_SCRIPT))
 		start_scripts(s);
+	else if (s->page.loading == L_NONE)
+		autofill_page(s, 0);
 }
 
 static void start_scripts(struct shell *s)
@@ -1758,6 +1763,7 @@ static void start_scripts(struct shell *s)
 	debug(1, "scripts start");
 	if (!soie_script_start(s->page.doc, s->page.url, &s->host))
 		after_scripts(s);
+	autofill_page(s, 1);
 	/* a page loaded in a tab behind: it knows at once */
 	if (s->hidden) {
 		fire(s, NULL, "visibilitychange", 0, 0, "hidden", 0);
@@ -3918,6 +3924,8 @@ static void submit(struct shell *s, soie_node *form, soie_node *submitter)
 	if (!s->quiet_submit && (fire(s, form, "submit", 0, 0, NULL, 0) ||
 	    s->pending_nav))
 		return;
+	if (!s->private && s->page.url[0])
+		save_form_login(s, form);
 	action = submitter ? soie_element_get_attr(submitter, "formaction") : NULL;
 	if (!action || !*action)
 		action = soie_element_get_attr(form, "action");
@@ -4001,6 +4009,187 @@ static soie_node *default_submitter(soie_node *n)
 			return r;
 	}
 	return NULL;
+}
+
+static void relayout(struct shell *s);
+
+static int ci_contains(const char *hay, const char *needle)
+{
+	size_t n;
+
+	if (!hay || !needle || !*needle)
+		return 0;
+	n = strlen(needle);
+	for (; *hay; hay++)
+		if (!strncasecmp(hay, needle, n))
+			return 1;
+	return 0;
+}
+
+static int is_pass_input(soie_node *n)
+{
+	const char *t;
+
+	if (!n || soie_node_get_type(n) != SOIE_ELEMENT)
+		return 0;
+	if (strcmp(soie_element_name(n), "input"))
+		return 0;
+	if (soie_element_get_attr(n, "disabled") ||
+	    soie_element_get_attr(n, "readonly"))
+		return 0;
+	t = soie_element_get_attr(n, "type");
+	return t && !strcasecmp(t, "password");
+}
+
+static int is_user_input(soie_node *n)
+{
+	const char *t, *nm, *id;
+
+	if (!n || soie_node_get_type(n) != SOIE_ELEMENT)
+		return 0;
+	if (strcmp(soie_element_name(n), "input"))
+		return 0;
+	if (soie_element_get_attr(n, "disabled") ||
+	    soie_element_get_attr(n, "readonly"))
+		return 0;
+	t = soie_element_get_attr(n, "type");
+	if (t && *t && strcasecmp(t, "text") && strcasecmp(t, "email") &&
+	    strcasecmp(t, "tel"))
+		return 0;
+	nm = soie_element_get_attr(n, "name");
+	id = soie_element_get_attr(n, "id");
+	if (ci_contains(nm, "captcha") || ci_contains(id, "captcha"))
+		return 0;
+	return 1;
+}
+
+static int count_pass_inputs(soie_node *root)
+{
+	soie_node *c;
+	int n = 0;
+
+	if (!root)
+		return 0;
+	if (is_pass_input(root))
+		n++;
+	for (c = soie_node_first_child(root); c; c = soie_node_next_sibling(c))
+		n += count_pass_inputs(c);
+	return n;
+}
+
+static soie_node *find_first_pass(soie_node *root)
+{
+	soie_node *c, *r;
+
+	if (!root)
+		return NULL;
+	if (is_pass_input(root))
+		return root;
+	for (c = soie_node_first_child(root); c; c = soie_node_next_sibling(c))
+		if ((r = find_first_pass(c)))
+			return r;
+	return NULL;
+}
+
+static int find_user_before_pass(soie_node *root, soie_node *pass_el, soie_node **last)
+{
+	soie_node *c;
+
+	if (!root)
+		return 0;
+	if (root == pass_el)
+		return 1;
+	if (is_user_input(root))
+		*last = root;
+	for (c = soie_node_first_child(root); c; c = soie_node_next_sibling(c))
+		if (find_user_before_pass(c, pass_el, last))
+			return 1;
+	return 0;
+}
+
+static void save_form_login(struct shell *s, soie_node *form)
+{
+	soie_node *pass_el, *user_el = NULL;
+	const char *pv, *uv;
+	char origin[256];
+
+	if (!form || count_pass_inputs(form) != 1)
+		return;
+	pass_el = find_first_pass(form);
+	if (!pass_el)
+		return;
+	pv = soie_element_get_attr(pass_el, "value");
+	if (!pv || !*pv)
+		return;
+	find_user_before_pass(form, pass_el, &user_el);
+	uv = user_el ? soie_element_get_attr(user_el, "value") : NULL;
+	shell_url_origin(s->page.url, origin, sizeof(origin));
+	if (!origin[0])
+		return;
+	pass_save(origin, uv ? uv : "", pv);
+	debug(1, "pass: saved login for %s", origin);
+}
+
+static void autofill_page(struct shell *s, int with_events)
+{
+	char origin[256], ubuf[512], pbuf[1024];
+	soie_node *pass_el, *scope, *user_el = NULL;
+	const char *cur;
+	int filled = 0;
+
+	if (s->private || !s->page.doc || !s->page.url[0])
+		return;
+	shell_url_origin(s->page.url, origin, sizeof(origin));
+	if (!pass_lookup(origin, ubuf, sizeof(ubuf), pbuf, sizeof(pbuf)))
+		return;
+	pass_el = find_first_pass(s->page.doc);
+	if (!pass_el)
+		goto done;
+	scope = form_of(pass_el);
+	if (!scope)
+		scope = s->page.doc;
+	if (count_pass_inputs(scope) != 1)
+		goto done;
+	find_user_before_pass(scope, pass_el, &user_el);
+	if (user_el && ubuf[0]) {
+		cur = soie_element_get_attr(user_el, "value");
+		if (!cur || !*cur) {
+			soie_element_set_attr(user_el, "value", ubuf);
+			if (s->focus == user_el) {
+				s->caret = s->anchor = (int)strlen(ubuf);
+				soie_set_focus_range(s->page.doc, s->focus, s->anchor, s->caret);
+			}
+			filled = 1;
+			if (with_events) {
+				fire(s, user_el, "input", 0, 0, NULL, 0);
+				fire(s, user_el, "change", 0, 0, NULL, 0);
+			}
+		}
+	}
+	if (pass_el && pbuf[0]) {
+		cur = soie_element_get_attr(pass_el, "value");
+		if (!cur || !*cur) {
+			soie_element_set_attr(pass_el, "value", pbuf);
+			if (s->focus == pass_el) {
+				s->caret = s->anchor = (int)strlen(pbuf);
+				soie_set_focus_range(s->page.doc, s->focus, s->anchor, s->caret);
+			}
+			filled = 1;
+			if (with_events) {
+				fire(s, pass_el, "input", 0, 0, NULL, 0);
+				fire(s, pass_el, "change", 0, 0, NULL, 0);
+			}
+		}
+	}
+	if (filled) {
+		debug(1, "pass: autofilled login for %s", origin);
+		relayout(s);
+		if (with_events)
+			after_scripts(s);
+	}
+done:
+	memset(ubuf, 0, sizeof(ubuf));
+	memset(pbuf, 0, sizeof(pbuf));
 }
 
 static int is_text_control(soie_node *n)

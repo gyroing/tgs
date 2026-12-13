@@ -277,31 +277,50 @@ struct text_tf_ent {
 static struct text_tf_ent text_tf_stack[TEXT_TF_MAX];
 static int text_tf_depth;
 
-static void text_tf_push(float sx, float sy, float tx, float ty, float alpha, const float clip[4])
+static void text_tf_push(float sx, float sy, float tx, float ty,
+	float alpha, const float clip[4])
 {
-	if (text_tf_depth >= TEXT_TF_MAX)
+	int cap = (int)(sizeof(text_tf_stack) / sizeof(text_tf_stack[0]));
+	struct text_tf_ent *e;
+
+	if (text_tf_depth >= cap)
 		return;
-	struct text_tf_ent *e = &text_tf_stack[text_tf_depth];
+	e = &text_tf_stack[text_tf_depth];
 	if (text_tf_depth > 0) {
 		const struct text_tf_ent *p = &text_tf_stack[text_tf_depth - 1];
+		float x0 = p->sx * clip[0] + p->tx;
+		float x1 = p->sx * clip[2] + p->tx;
+		float y0 = p->sy * clip[1] + p->ty;
+		float y1 = p->sy * clip[3] + p->ty;
 		e->sx = p->sx * sx;
 		e->sy = p->sy * sy;
 		e->tx = p->sx * tx + p->tx;
 		e->ty = p->sy * ty + p->ty;
 		e->alpha = p->alpha * alpha;
-		e->clip[0] = fmaxf(p->clip[0], p->sx * clip[0] + p->tx);
-		e->clip[1] = fmaxf(p->clip[1], p->sy * clip[1] + p->ty);
-		e->clip[2] = fminf(p->clip[2], p->sx * clip[2] + p->tx);
-		e->clip[3] = fminf(p->clip[3], p->sy * clip[3] + p->ty);
+		e->clip[0] = fmaxf(p->clip[0], fminf(x0, x1));
+		e->clip[1] = fmaxf(p->clip[1], fminf(y0, y1));
+		e->clip[2] = fminf(p->clip[2], fmaxf(x0, x1));
+		e->clip[3] = fminf(p->clip[3], fmaxf(y0, y1));
 	} else {
 		e->sx = sx;
 		e->sy = sy;
 		e->tx = tx;
 		e->ty = ty;
 		e->alpha = alpha;
-		memcpy(e->clip, clip, sizeof(e->clip));
+		e->clip[0] = clip[0];
+		e->clip[1] = clip[1];
+		e->clip[2] = clip[2];
+		e->clip[3] = clip[3];
 	}
 	text_tf_depth++;
+}
+
+static int text_tf_upright(void)
+{
+	if (text_tf_depth <= 0)
+		return 1;
+	return text_tf_stack[text_tf_depth - 1].sx > 0.25f &&
+		text_tf_stack[text_tf_depth - 1].sy > 0.25f;
 }
 
 static void text_tf_pop(void)
@@ -770,7 +789,7 @@ static void draw_text(struct canvas *c, const struct style *st,
 	}
 	/* nor glyphs of thousands of pixels (an SVG's text under a huge
 	 * scale: gigabytes of bitmaps) */
-	if (!rgba[3] && text_sink && text_sink_skip_raster && c->is_viewport && !text_mask_pass) {
+	if (!rgba[3] && text_sink && text_sink_skip_raster && c->is_viewport && !text_mask_pass && text_tf_upright()) {
 		/* Gradient-clipped text (background-clip: text + color: transparent) */
 		const char *bc = st->v[P_BACKGROUND_CLIP].u.str;
 		if (bc && strstr(bc, "text")) {
@@ -784,7 +803,7 @@ static void draw_text(struct canvas *c, const struct style *st,
 	}
 	if (!rgba[3] || kw(st, P_VISIBILITY, "hidden") || em > 2000)
 		return;
-	if (text_sink && c->is_viewport && !text_mask_pass && len > 0) {
+	if (text_sink && c->is_viewport && !text_mask_pass && len > 0 && text_tf_upright()) {
 		struct soie_text_span sp;
 		struct fontm fm;
 		int dlines = (int)st->v[P_TEXT_DECORATION_LINE].u.num;
@@ -2119,7 +2138,7 @@ static void decorate(struct canvas *c, const struct style *st, float x,
 
 	if (!lines)
 		return;
-	if (text_sink && text_sink_skip_raster && c->is_viewport && !text_mask_pass)
+	if (text_sink && text_sink_skip_raster && c->is_viewport && !text_mask_pass && text_tf_upright())
 		return;
 	if (t < 1)
 		t = 1;
@@ -2784,7 +2803,7 @@ static int paint_transformed(struct canvas *c, struct box *b, const float *m)
 	{
 		int tf_pushed = 0;
 		if (c->is_viewport && text_sink && text_sink_skip_raster && !text_mask_pass &&
-		    fabsf(m[1]) < 0.08f && fabsf(m[2]) < 0.08f && m[0] > 0.25f && m[3] > 0.25f) {
+		    text_tf_depth < (int)(sizeof(text_tf_stack) / sizeof(text_tf_stack[0])) && fabsf(m[1]) < 0.08f && fabsf(m[2]) < 0.08f && fabsf(m[0]) > 0.25f && fabsf(m[3]) > 0.25f) {
 			float cclip[4] = {
 				(float)c->cx0 + c->ox, (float)c->cy0 + c->oy,
 				(float)c->cx1 + c->ox, (float)c->cy1 + c->oy

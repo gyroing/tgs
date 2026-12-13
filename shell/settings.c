@@ -22,6 +22,7 @@
 #include <soie/soie.h>
 #include "net.h"
 #include "settings.h"
+#include "pass.h"
 #include "debug.h"
 
 /* The pages' texts: translated when the front set a locale (po/) */
@@ -316,7 +317,7 @@ static const char *post_apply(const char *post, int *changed, int *ok)
 {
 	struct shell_settings t = set;
 	char *body = strdup(post), *p, *next;
-	int save = 0, clear = 0, bad = 0;
+	int save = 0, clear = 0, clear_ck = 0, clear_pw = 0, bad = 0;
 
 	if (!body)
 		return NULL;
@@ -336,13 +337,31 @@ static const char *post_apply(const char *post, int *changed, int *ok)
 			save = 1;
 		else if (!strcmp(p, "clear"))
 			clear = 1;
+		else if (!strcmp(p, "clear_cookies"))
+			clear_ck = 1;
+		else if (!strcmp(p, "clear_passwords"))
+			clear_pw = 1;
 		else if (!put(&t, p, v))
 			bad = 1;
 	}
 	free(body);
+	if (clear_ck) {
+		soie_cookies_clear(0);
+		net_auth_clear(0);
+		debug(1, "settings: cookies cleared");
+		*ok = 1;
+		return _("Cookies and session logins are cleared.");
+	}
+	if (clear_pw) {
+		pass_clear();
+		debug(1, "settings: saved passwords cleared");
+		*ok = 1;
+		return _("Saved passwords are cleared.");
+	}
 	if (clear) {
 		soie_cookies_clear(0);
 		net_auth_clear(0);
+		pass_clear();
 		debug(1, "settings: cookies and logins cleared");
 		*ok = 1;
 		return _("The cookies and logins are cleared.");
@@ -389,6 +408,8 @@ const char settings_style[] =
 	"color:var(--text)}"
 	"button.go{background:var(--accent);border-color:var(--accent);"
 	"color:#fff}"
+	".top-bar{margin:0 0 1em}"
+	"button.sub{padding:.35em .8em;font-size:.9em;margin-right:.5em}"
 	".said{background:var(--accent);color:#fff;border-radius:6px;"
 	"padding:.5em 1em;margin:0 0 1em}.said.ok{background:#27ae60}"
 	"code{font-size:.9em;overflow-wrap:anywhere}"
@@ -420,6 +441,12 @@ char *settings_page(const char *post, int *changed)
 		adds(&b, said);
 		adds(&b, "</p>");
 	}
+	adds(&b, "<form class=top-bar method=post action=\"" SETTINGS_URL "\">"
+		"<button class=sub type=submit name=clear_cookies value=1>");
+	adds(&b, _("Clear cookies"));
+	adds(&b, "</button><button class=sub type=submit name=clear_passwords value=1>");
+	adds(&b, _("Clear saved passwords"));
+	adds(&b, "</button></form>");
 	adds(&b, "<form method=post action=\"" SETTINGS_URL "\">"
 		"<input type=hidden name=save value=1>");
 
@@ -475,13 +502,10 @@ char *settings_page(const char *post, int *changed)
 
 	adds(&b, "<p><button class=go type=submit>");
 	adds(&b, _("Save"));
-	adds(&b, "</button></p></form>");
-	adds(&b, "<form method=post action=\"" SETTINGS_URL "\"><p>"
-		"<button type=submit name=clear value=1>");
-	adds(&b, _("Clear the cookies and logins"));
-	adds(&b, "</button></p></form><p class=hint>");
+	adds(&b, "</button></p><p class=hint>");
 	adds(&b, _("Scripts and cookies apply to the next pages; "
 		"other windows take the settings when they open."));
-	adds(&b, "</p></main></body></html>");
+	adds(&b, "</p></form>");
+	adds(&b, "</main></body></html>");
 	return b.s;
 }
