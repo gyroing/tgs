@@ -1487,8 +1487,10 @@ static void scroll_to_fragment(struct shell *s)
 		s->page.scroll = (int)y;
 	clamp_scroll(s);
 }
-
 static void first_render(struct shell *s);
+static struct shell *top_of(struct shell *s);
+static void shell_url_origin(const char *url, char *out, size_t size);
+
 static void start_scripts(struct shell *s);
 
 static int scripts_on(struct shell *s)
