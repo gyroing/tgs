@@ -125,15 +125,26 @@ struct wmsg {
 	char data[];		/* serialized value, or text */
 };
 
+struct wwsev {
+	struct wwsev *next;
+	unsigned int ws_id;
+	int kind, code, was_clean;
+	size_t len;
+	unsigned char data[];
+};
+
 struct wk {
 	int id;
 	struct sctx *page;	/* its page's context */
-	soie_script_host host;	/* the page's request and data, no more */
+	soie_script_host host;	/* the page's request, ws, and data */
 	char *url, *src;	/* src: NULL until the page fetched it */
 	char origin[300];	/* its page's, "null" for a data: URL */
 	size_t srclen;
 	int module;
 	struct wmsg *in, *out;	/* to the worker, to the page */
+	struct wwsev *ws_in, *ws_tail;	/* WebSocket events routed to this worker */
+	unsigned int *ws_ids;	/* active ws_ids owned by this worker */
+	size_t nws, capws;
 	int started;		/* the thread runs */
 	int stop;		/* terminate() or the page gone: atomic */
 	int dropped;		/* terminate(): its messages are not told */
@@ -3165,6 +3176,8 @@ static struct sctx *ctx_new(soie_node *doc, const char *url,
 	const soie_script_host *host, struct wk *self);
 static void stop(void *ctx);
 static int tick(void *ctx);
+static void ws_dispatch(struct sctx *c, unsigned int ws_id, int kind,
+	int code, int was_clean, const void *bytes, size_t len);
 
 /* Append m to *list; jobs_lock held */
 static void wmsg_add(struct wmsg **list, struct wmsg *m)
@@ -3204,6 +3217,51 @@ static void wmsg_free_all(struct wmsg *m)
 	for (; m; m = next) {
 		next = m->next;
 		free(m);
+	}
+}
+
+static void wwsev_free_all(struct wwsev *e)
+{
+	struct wwsev *next;
+
+	for (; e; e = next) {
+		next = e->next;
+		free(e);
+	}
+}
+
+static void wk_ws_add(struct wk *w, unsigned int id)
+{
+	if (w->nws == w->capws) {
+		size_t ncap = w->capws ? w->capws * 2 : 8;
+		unsigned int *p = realloc(w->ws_ids, ncap * sizeof(*p));
+		if (!p)
+			abort();
+		w->ws_ids = p;
+		w->capws = ncap;
+	}
+	w->ws_ids[w->nws++] = id;
+}
+
+static int wk_ws_has(const struct wk *w, unsigned int id)
+{
+	size_t i;
+
+	for (i = 0; i < w->nws; i++)
+		if (w->ws_ids[i] == id)
+			return 1;
+	return 0;
+}
+
+static void wk_ws_del(struct wk *w, unsigned int id)
+{
+	size_t i;
+
+	for (i = 0; i < w->nws; i++) {
+		if (w->ws_ids[i] == id) {
+			w->ws_ids[i] = w->ws_ids[--w->nws];
+			return;
+		}
 	}
 }
 
@@ -3279,9 +3337,13 @@ static void *wk_main(void *arg)
 	free(w->src);
 	w->src = NULL;
 	for (;;) {
+		struct wwsev *wsin, *we;
+
 		pthread_mutex_lock(&jobs_lock);
 		in = w->in;
 		w->in = NULL;
+		wsin = w->ws_in;
+		w->ws_in = w->ws_tail = NULL;
 		pthread_mutex_unlock(&jobs_lock);
 		for (m = in; m && !stopped(w) && !c->closing; m = m->next) {
 			v = wmsg_read(c->js, m);
@@ -3298,15 +3360,34 @@ static void *wk_main(void *arg)
 			settle(c, v);
 		}
 		wmsg_free_all(in);
+		for (we = wsin; we && !stopped(w) && !c->closing; we = we->next)
+			ws_dispatch(c, we->ws_id, we->kind, we->code,
+				we->was_clean, we->data, we->len);
+		wwsev_free_all(wsin);
 		d = tick(c);
 		pthread_mutex_lock(&jobs_lock);
 		if (stopped(w) || c->closing) {
 			pthread_mutex_unlock(&jobs_lock);
 			break;
 		}
-		if (!w->in && !c->done && d != 0)
+		if (!w->in && !w->ws_in && !c->done && d != 0)
 			wk_wait(w, d);
 		pthread_mutex_unlock(&jobs_lock);
+	}
+	{
+		unsigned int *ids;
+		size_t n, i;
+
+		pthread_mutex_lock(&jobs_lock);
+		ids = w->ws_ids;
+		n = w->nws;
+		w->ws_ids = NULL;
+		w->nws = w->capws = 0;
+		pthread_mutex_unlock(&jobs_lock);
+		if (w->host.ws_close)
+			for (i = 0; i < n; i++)
+				w->host.ws_close(w->host.data, ids[i], 1001, "worker closed");
+		free(ids);
 	}
 	stop(c);
 out:
@@ -3335,6 +3416,8 @@ static void wk_free(struct wk *w)
 {
 	wmsg_free_all(w->in);
 	wmsg_free_all(w->out);
+	wwsev_free_all(w->ws_in);
+	free(w->ws_ids);
 	pthread_cond_destroy(&w->wake);
 	free(w->url);
 	free(w->src);
@@ -3372,6 +3455,9 @@ static JSValue n_worker_new(JSContext *js, JSValueConst this, int argc,
 	w->host.data = c->host->data;
 	w->host.request = c->host->request;
 	w->host.flags = c->host->flags;
+	w->host.ws_open = c->host->ws_open;
+	w->host.ws_send = c->host->ws_send;
+	w->host.ws_close = c->host->ws_close;
 	pthread_cond_init(&w->wake, NULL);
 	pthread_mutex_lock(&jobs_lock);
 	w->next = c->workers;
@@ -3603,7 +3689,19 @@ static JSValue n_ws_open(JSContext *js, JSValueConst this, int argc,
 		return JS_EXCEPTION;
 	if (argc > 1 && !JS_IsNull(argv[1]) && !JS_IsUndefined(argv[1]))
 		proto = JS_ToCString(js, argv[1]);
-	id = c->host->ws_open(c->host->data, url, proto);
+	if (c->self) {
+		pthread_mutex_lock(&jobs_lock);
+		if (stopped(c->self) || c->closing) {
+			id = 0;
+		} else {
+			id = c->host->ws_open(c->host->data, url, proto);
+			if (id)
+				wk_ws_add(c->self, id);
+		}
+		pthread_mutex_unlock(&jobs_lock);
+	} else {
+		id = c->host->ws_open(c->host->data, url, proto);
+	}
 	JS_FreeCString(js, url);
 	if (proto)
 		JS_FreeCString(js, proto);
@@ -4900,10 +4998,9 @@ static void post_message(void *ctx, unsigned int port_id,
 	c->deadline = 0;
 }
 
-static void ws_event(void *ctx, unsigned int ws_id, int kind, int code,
-	int was_clean, const void *bytes, size_t len)
+static void ws_dispatch(struct sctx *c, unsigned int ws_id, int kind,
+	int code, int was_clean, const void *bytes, size_t len)
 {
-	struct sctx *c = ctx;
 	JSValue args[5], v;
 	int i;
 
@@ -4926,6 +5023,50 @@ static void ws_event(void *ctx, unsigned int ws_id, int kind, int code,
 	for (i = 0; i < 5; i++)
 		JS_FreeValue(c->js, args[i]);
 	c->deadline = 0;
+}
+
+static void ws_event(void *ctx, unsigned int ws_id, int kind, int code,
+	int was_clean, const void *bytes, size_t len)
+{
+	struct sctx *c = ctx;
+
+	if (!c)
+		return;
+	if (c->workers) {
+		struct wk *w;
+
+		pthread_mutex_lock(&jobs_lock);
+		for (w = c->workers; w; w = w->next) {
+			if (wk_ws_has(w, ws_id)) {
+				if (kind == SOIE_WS_CLOSE)
+					wk_ws_del(w, ws_id);
+				if (!w->done && !stopped(w) && !w->dropped) {
+					struct wwsev *ev = malloc(sizeof(*ev) + len + 1);
+					if (ev) {
+						ev->next = NULL;
+						ev->ws_id = ws_id;
+						ev->kind = kind;
+						ev->code = code;
+						ev->was_clean = was_clean;
+						ev->len = len;
+						if (len && bytes)
+							memcpy(ev->data, bytes, len);
+						ev->data[len] = '\0';
+						if (w->ws_tail)
+							w->ws_tail->next = ev;
+						else
+							w->ws_in = ev;
+						w->ws_tail = ev;
+						pthread_cond_signal(&w->wake);
+					}
+				}
+				pthread_mutex_unlock(&jobs_lock);
+				return;
+			}
+		}
+		pthread_mutex_unlock(&jobs_lock);
+	}
+	ws_dispatch(c, ws_id, kind, code, was_clean, bytes, len);
 }
 
 static struct soie_ext_script hooks = {

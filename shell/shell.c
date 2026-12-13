@@ -285,6 +285,8 @@ struct shell {
 	int fdmg[4];
 	unsigned int win_id;	/* unique window id for cross-frame messaging */
 	struct xmsg *msg_inbox, *msg_tail;
+	char ws_origin[300];	/* immutable snapshot for worker-thread ws_open */
+	char ws_fp[4096];
 	int mx, my;		/* the pointer, last seen: for the wheel */
 };
 
@@ -1748,6 +1750,9 @@ static void start_scripts(struct shell *s)
 	double t = now_s();
 
 	s->page.loading = L_NONE;
+	shell_url_origin(s->page.url, s->ws_origin, sizeof(s->ws_origin));
+	snprintf(s->ws_fp, sizeof(s->ws_fp), "%s",
+		top_of(s)->page.url[0] ? top_of(s)->page.url : s->page.url);
 	debug(1, "scripts start");
 	if (!soie_script_start(s->page.doc, s->page.url, &s->host))
 		after_scripts(s);
@@ -3091,14 +3096,10 @@ static unsigned int js_ws_open(void *data, const char *url,
 	const char *protocols)
 {
 	struct shell *s = data;
-	char origin[300];
-	const char *fp;
 
 	if (!s || !url || !*url)
 		return 0;
-	shell_url_origin(s->page.url, origin, sizeof(origin));
-	fp = top_of(s)->page.url;
-	return ws_open(s->win_id, url, origin, fp && *fp ? fp : s->page.url,
+	return ws_open(s->win_id, url, s->ws_origin, s->ws_fp,
 		protocols, s->host.flags);
 }
 

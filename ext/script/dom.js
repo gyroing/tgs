@@ -9485,7 +9485,7 @@ if (api.worker) {
 		'MessageEvent', 'ProgressEvent', 'DOMException',
 		'MessageChannel', 'MessagePort', 'URL', 'URLSearchParams',
 		'TextEncoder', 'TextDecoder', 'Blob', 'File', 'FormData',
-		'Headers', 'Request', 'Response', 'ReadableStream', 'fetch',
+		'Headers', 'Request', 'Response', 'ReadableStream', 'WebSocket', 'fetch',
 		'XMLHttpRequest', 'XMLHttpRequestEventTarget',
 		'XMLHttpRequestUpload', 'AbortController', 'AbortSignal', 'btoa',
 		'atob', 'setTimeout', 'setInterval', 'clearTimeout',
