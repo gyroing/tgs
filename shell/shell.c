@@ -3918,9 +3918,15 @@ static void submit(struct shell *s, soie_node *form, soie_node *submitter)
 	if (!s->quiet_submit && (fire(s, form, "submit", 0, 0, NULL, 0) ||
 	    s->pending_nav))
 		return;
-	action = soie_element_get_attr(form, "action");
-	method = soie_element_get_attr(form, "method");
-	enctype = soie_element_get_attr(form, "enctype");
+	action = submitter ? soie_element_get_attr(submitter, "formaction") : NULL;
+	if (!action || !*action)
+		action = soie_element_get_attr(form, "action");
+	method = submitter ? soie_element_get_attr(submitter, "formmethod") : NULL;
+	if (!method || !*method)
+		method = soie_element_get_attr(form, "method");
+	enctype = submitter ? soie_element_get_attr(submitter, "formenctype") : NULL;
+	if (!enctype || !*enctype)
+		enctype = soie_element_get_attr(form, "enctype");
 	is_post = method && !strcasecmp(method, "post");
 	is_mp = is_post && ((enctype && !strncasecmp(enctype, "multipart/form-data", 19)) ||
 		form_has_upload(s, form));
@@ -3968,6 +3974,34 @@ static void submit(struct shell *s, soie_node *form, soie_node *submitter)
 }
 
 /* Input */
+
+/* HTML5 4.10.21.2: first non-disabled submit button in tree order */
+static soie_node *default_submitter(soie_node *n)
+{
+	soie_node *c, *r;
+
+	if (!n)
+		return NULL;
+	for (c = soie_node_first_child(n); c; c = soie_node_next_sibling(c)) {
+		if (soie_node_get_type(c) == SOIE_ELEMENT) {
+			const char *tag = soie_element_name(c);
+			if (tag && !strcmp(tag, "form"))
+				continue;
+			if (tag && !soie_element_get_attr(c, "disabled")) {
+				const char *t = soie_element_get_attr(c, "type");
+				if (!strcmp(tag, "button") &&
+				    (!t || !*t || !strcasecmp(t, "submit")))
+					return c;
+				if (!strcmp(tag, "input") && t &&
+				    (!strcasecmp(t, "submit") || !strcasecmp(t, "image")))
+					return c;
+			}
+		}
+		if ((r = default_submitter(c)))
+			return r;
+	}
+	return NULL;
+}
 
 static int is_text_control(soie_node *n)
 {
@@ -5129,7 +5163,7 @@ static void click(struct shell *s, int x, int y, int mods)
 	}
 	if ((a = ancestor(n, "button")) && (form = form_of(a))) {
 		t = soie_element_get_attr(a, "type");
-		if (!t || !strcasecmp(t, "submit"))
+		if (!soie_element_get_attr(a, "disabled") && (!t || !*t || !strcasecmp(t, "submit")))
 			submit(s, form, a);
 		return;
 	}
@@ -5451,7 +5485,13 @@ static int key_in(struct shell *s, const char *key, const char *text, int mods)
 				return 1;
 			}
 			if (form && fname && strcmp(fname, "textarea")) {
-				submit(s, form, NULL);
+				soie_node *def = default_submitter(form);
+				if (def) {
+					if (!fire(s, def, "click", 0, 0, NULL, mods) && !s->pending_nav)
+						submit(s, form, def);
+				} else {
+					submit(s, form, NULL);
+				}
 				after_scripts(s);
 				return 1;
 			}
