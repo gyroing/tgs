@@ -2,7 +2,7 @@
 
 TGS (Text Graphic Soie) is designed to compile cleanly with a single `make` command across **Termux (Android)**, **Linux** (Debian/Ubuntu, Alpine/musl, Fedora/RHEL, Arch), **Windows Subsystem for Linux (WSL / WSL2)**, **macOS**, and **FreeBSD** — with zero X11, Wayland, or GTK dependencies.
 
-> **Font Prerequisite:** TGS renders graphics using **Unicode 16.0 Octant** characters. Install the bundled [`font_octant/4x8-octant.ttf`](font_octant/README.md) (ideal for Termux, `fbterm`, and compact terminals) or **Microsoft Cascadia Code `2407.24+`** ([releases](https://github.com/microsoft/cascadia-code/releases)) in your terminal for crisp rendering.
+> **Font Prerequisite:** TGS renders graphics using **Unicode 16.0 Octant** characters. Install one of the bundled fonts — [`font_octant/4x8-octant.ttf`](font_octant/README.md) (4×8 compact, ideal for Termux and `fbterm`) or [`font_octant/u_vga16_octant.ttf`](font_octant/README.md) (larger classic VGA 16px) — or **Microsoft Cascadia Code `2407.24+`** ([releases](https://github.com/microsoft/cascadia-code/releases)) in your terminal for crisp rendering.
 
 You can either use the automatic platform helper:
 ```sh
@@ -85,7 +85,7 @@ make check
 Follow the [Alpine Linux (musl)](#4-linux--alpine-linux-musl-libc) section below; both `make` and `make check` work identically under WSL Alpine.
 
 ### WSL2 Tips
-* **Terminal:** Use **Windows Terminal** (24-bit TrueColor `COLORTERM=truecolor`, Unicode 16.0 Octants, SGR mouse, OSC 52 clipboard) with `font_octant/4x8-octant.ttf` or **Cascadia Code `2407.24+`**. No extra Linux font packages need to be installed inside WSL.
+* **Terminal:** Use **Windows Terminal** (24-bit TrueColor `COLORTERM=truecolor`, Unicode 16.0 Octants, SGR mouse, OSC 52 clipboard) with `font_octant/4x8-octant.ttf`, `font_octant/u_vga16_octant.ttf`, or **Cascadia Code `2407.24+`**. No extra Linux font packages need to be installed inside WSL.
 * **Audio:** Windows 11 WSL2 with **WSLg** exposes a PulseAudio server automatically (`PULSE_SERVER`). On WSL setups without WSLg audio or if PulseAudio reports shared-memory (`shm`) errors, run with `SOIE_AUDIO=none ./browser/tgs ...` or build with `make AUDIO=none`.
 * **Custom TTF Font Override (`--font`):** Supports absolute, relative (`./...`, `../...`), and `~/...` paths directly.
 
@@ -190,7 +190,7 @@ To build offline **with** JavaScript, place an unpacked QuickJS source tree in `
 
 | Target | Description |
 |---|---|
-| `make` / `make all` | Build `liboctant.a`, `libsoie.a`, `libsoie.so.0`, `browser/tgs`, `tools/tgs-render`, `tools/soie-render`, all available extensions (`cookies`, `block`, `webp`, `media`), and `ext/script.so` (QuickJS). |
+| `make` / `make all` | Build `liboctant.a`, `libsoie.a`, `libsoie.so.0`, `browser/tgs`, `tools/tgs-render`, `tools/soie-render`, all available extensions (`cookies`, `block`, `webp`, `media`), and `ext/script.so` (QuickJS with cross-frame iframe/`postMessage`/`MessagePort` support). |
 | `make check` | Build and run `tests/unit`, `tests/test_liboctant`, and an offline `tools/tgs-render` smoke test. |
 | `make package` | Build everything and create a portable tarball `dist/tgs-<version>-<os>-<arch>.tar.gz`. |
 | `make install` | Install binaries, libraries, headers, and `.so` extensions into `$(DESTDIR)$(PREFIX)`. |

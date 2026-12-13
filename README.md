@@ -67,12 +67,12 @@ Captured live inside **Termux** on Android using `font_octant/4x8-octant.ttf` ac
 ### Why Unicode 16.0 Octants?
 Introduced in **Unicode 16.0 (2024)**, Octants divide every single monospace character cell into a solid **`2×4` sub-pixel grid** (all 256 possible patterns). This revolutionized terminal graphics by delivering **8 contiguous sub-pixels per cell** — twice the vertical resolution of quadrants and solid/filled unlike sparse Braille dots — using standard UTF-8 over any terminal or SSH connection without Sixel, Kitty, or any graphical compositor.
 
-### Choose Your Octant Font (2 Options)
+### Choose Your Octant Font (3 Options)
 
-1. **Bundled `font_octant/4x8-octant.ttf` / `4x8-octant.bdf` *(Recommended for Best Quality & Readability)*:**
-   * Included directly in this repository inside **[`font_octant/`](font_octant/README.md)** along with its BDF source and Python TTF generator (`bdf_letters_octant_to_ttf.py`).
+1. **Bundled `font_octant/4x8-octant.ttf` / `4x8-octant.bdf` *(Recommended for Compact Terminals & 1:1 `4×8` Detail)*:**
+   * Included directly in this repository inside **[`font_octant/`](font_octant/README.md)** along with its BDF source and Python TTF generators (`build_octant_ttf.py`, `bdf_letters_octant_to_ttf.py`).
    * Its exact **`4×8` pixel cell ratio** matches TGS's default `--cell 4x8` layout 1:1, delivering crisp readability and maximum visual detail in **Termux**, **Linux framebuffer console (`fbterm`)**, **Windows Terminal (WSL)**, and desktop terminals.
-   * Currently covers **basic Latin** (adapted from [Harvard X11 4×8 fonts](https://hea-www.harvard.edu/~fine/Tech/x11fonts.html)), **Persian**, and **Arabic** (designed by Amirhossein Navabi), plus all **256 Octants** — and you can easily extend it with new characters using `font_octant/bdf_letters_octant_to_ttf.py`.
+   * Currently covers **basic Latin** (adapted from [Harvard X11 4×8 fonts](https://hea-www.harvard.edu/~fine/Tech/x11fonts.html)), **Persian**, and **Arabic** (designed by Amirhossein Navabi), plus all **256 Octants** — and you can easily extend it with new characters using the included Python builders.
    * **Quick install on Termux:**
      ```sh
      cp font_octant/4x8-octant.ttf ~/.termux/font.ttf
@@ -84,7 +84,15 @@ Introduced in **Unicode 16.0 (2024)**, Octants divide every single monospace cha
      fbterm -n "farsi 4x8 ocatnt" -s 8
      ```
 
-2. **Microsoft Cascadia Code (`CascadiaCode-2407.24` or newer) *(Full Unicode Alternative)*:**
+2. **Bundled `font_octant/u_vga16_octant.ttf` / `u_vga16_octant.bdf` *(Classic Larger VGA 16px Octant Font)*:**
+   * Also bundled inside **[`font_octant/`](font_octant/README.md)** (generated via `font_octant/build_octant_ttf.py`) with full Unicode 16.0 Octant glyphs on a larger, classic VGA 16px bitmap grid — ideal if you want larger terminal text while keeping crisp Octant graphics.
+   * **Quick install on Termux:**
+     ```sh
+     cp font_octant/u_vga16_octant.ttf ~/.termux/font.ttf
+     termux-reload-settings
+     ```
+
+3. **Microsoft Cascadia Code (`CascadiaCode-2407.24` or newer) *(Full Unicode Alternative)*:**
    * Download from **[Microsoft Cascadia Code Releases](https://github.com/microsoft/cascadia-code/releases)** (release **`CascadiaCode-2407.24`** or later).
    * Provides complete Unicode coverage alongside full Unicode 16.0 Octant glyphs if you need languages beyond Latin/Persian/Arabic.
 
@@ -101,15 +109,53 @@ See **[font_octant/README.md](font_octant/README.md)** for full installation ste
 * **Fast Video & Audio Playback (`ext/media.so`):**
   * Multi-threaded FFmpeg decoding (`2..4` threads, `FRAME + SLICE`) with **Media Source Extensions (MSE)** and SIMD-safe `SWS_BILINEAR` scaling across arbitrary zoom levels.
   * Zero-allocation `2×2` integer RGBA-to-Octant dirty-rect compositor (`repaint == 2` repaints only the `<video>` rect with strict text/focus clipping for zero ghosting) + differential ANSI output (**Cell-Diff**).
-  * Cross-platform **PulseAudio** (cached clock latency), **ALSA**, or silent mode (`SOIE_AUDIO=none`), plus direct playback of local `.webm`/`.mp4`/`.ogg`/`.mp3`/`.wav` files.
-* **Embedded JavaScript (`ext/script.so` via QuickJS):**
-  * ES2023, live `HTMLCollection` DOM APIs, spec-compliant `offsetParent` & `TreeWalker`, Events, Fetch/XHR, Promises, Web Workers, `MutationObserver`, `IntersectionObserver`, `ResizeObserver`, `MediaSource`, `Shadow DOM`, and `localStorage`.
-  * Adaptive JS tick pacing for heavy modern web apps (GitHub, Hugging Face, YouTube), auto-fetched and patched on first `make` (skipped if `vendor/quickjs` exists), compiled with `-O1 -fno-strict-aliasing -fwrapv`.
+  * Cross-platform **PulseAudio** (cached clock latency), **ALSA**, or silent mode (`SOIE_AUDIO=none`), plus direct playback of local `.webm`/`.mp4`/`.ogg`/`.mp3`/`.wav` files *(open media & MSE; encrypted Widevine/EME DRM streams are not supported)*.
+* **Embedded JavaScript (`ext/script.so` via QuickJS) & Interactive Iframes:**
+  * ES2023, live `HTMLCollection` DOM APIs, spec-compliant `offsetParent` & `TreeWalker`, Events, Fetch/XHR, Promises, Web Workers, `WebSocket` DOM API stub, `MutationObserver`, `IntersectionObserver`, `ResizeObserver`, `MediaSource`, `Shadow DOM`, and `localStorage`.
+  * **Full Cross-Frame `<iframe>` Engine:** JavaScript execution inside nested iframes (up to depth 3, max 32 frames), automatic DOM discovery of hidden/`0x0`/off-screen iframes (enabling modern auth widgets and reCAPTCHA Enterprise), `load` events on parent `<iframe>`, cached `WindowProxy` (`contentWindow`, `parent`, `top`, `frames`, `length`, `name`, `referrer`, `ancestorOrigins`) with cross-origin `SecurityError` guards, two-way `postMessage()` with `targetOrigin` validation & pre-load queuing, `MessageChannel`/`MessagePort` transfer across isolated QuickJS runtimes, and same-origin `about:blank`/empty/`javascript:` iframes (`contentDocument`, `document.open/write/close`, inline script execution).
+  * 4 MB main / 1 MB worker QuickJS stack (auto-capped to the OS thread stack) and adaptive JS tick pacing for heavy modern web apps (GitHub, Hugging Face, YouTube, Spotify login), auto-fetched and patched on first `make` (skipped if `vendor/quickjs` exists), compiled with `-O1 -fno-strict-aliasing -fwrapv`.
 * **Full Terminal Browser UX Without Clutter:**
   * Multi-tab browsing via a compact clickable `[1/N]` pill + Tab Switcher (`Ctrl+E` / `F4`), plus Private Tabs (`Alt+Shift+N`).
   * Full mouse support: real-time hover URL & `[LINK]`/`[TEXT]` cursor, drag/double/triple-click text selection (mode-aware highlight in both `NATIVE` and `OCT-TTF`), middle-click open in new tab, and right-click context menu.
   * **Built-in Native TUI File Browser (Upload, Drag & Drop, Open & Save As):** Modal English native-font file picker matching TGS's Dark/Light theme for `<input type="file">` (pure-C99 `multipart/form-data` + QuickJS `input.files` / `FormData` / `FileReader` for React & Vue hidden pickers), **Drop / Upload File Here** (`Alt+Shift+F` or Context Menu for JS drag-and-drop dropzones), **Open Local File** (`Ctrl+O`), and **Save As / Downloads** (`Ctrl+S`, Save Link/Image As, or web downloads) with the **site-suggested filename**, inline **Rename**, and **duplicate-file warning** (`[O] Overwrite` / `[R] Rename` / `[A] Auto-name`).
-  * Two-way clipboard (`Ctrl+C`/`X`/`V`/`A`, **OSC 52** system copy, **Bracketed Paste**), keyboard-accessible Context Menu (`F7` / `Alt+Shift+M` or right-click), `Tab`/`Shift+Tab` focus cycling with a crisp dashed blue `#38BDF8` perimeter ring (`Space`/`Enter` plays/pauses focused `<video>`), Downloads Manager (`Ctrl+D`), persistent Bookmarks (`Ctrl+K` / `Alt+Shift+B`), persistent History (`Ctrl+H`), built-in Settings (`F12` / `about:settings`), smart User-Agent (`--ua auto`), and built-in multilingual IME (`EN / FA / AR / RU`, `Ctrl+Space` / `F2`).
+  * Two-way clipboard (`Ctrl+C`/`X`/`V`/`A`, **OSC 52** system copy, **Bracketed Paste**), keyboard-accessible Context Menu (`F7` / `Alt+Shift+M` or right-click), `Tab`/`Shift+Tab` focus cycling with a crisp dashed blue `#38BDF8` perimeter ring (`Space`/`Enter` plays/pauses focused `<video>`), Downloads Manager (`Ctrl+D`), persistent Bookmarks (`Ctrl+K` / `Alt+Shift+B`), persistent History (`Ctrl+H`), built-in Settings (`F12` / `about:settings`, automatically loaded from `~/.config/soie/settings` at startup — including third-party cookie policy `All` for cross-site iframes/reCAPTCHA), smart User-Agent (`--ua auto`), and built-in multilingual IME (`EN / FA / AR / RU`, `Ctrl+Space` / `F2`).
+
+---
+
+## What TGS Adds Over Upstream Soie (`0.2.1`)
+
+TGS preserves the core `soie` HTML/CSS engine while extending the shell, QuickJS runtime, DOM platform, and frontend with full terminal rendering and modern web-app capabilities:
+
+| Category | Feature | Upstream `soie 0.2.1` | `tgs` |
+| :--- | :--- | :--- | :--- |
+| **Iframes & Cross-Frame JS** | JS execution in iframes (up to 32 frames, depth 3) | Static paint only (no JS in iframes) | Full JS execution + `load` event on parent `<iframe>` |
+| **Iframes & Cross-Frame JS** | Hidden / `0x0` / off-screen iframe discovery (e.g., reCAPTCHA Enterprise) | Only loaded when painted in viewport | Auto-discovered from DOM (`frames_discover`) & cleaned up on detach |
+| **Iframes & Cross-Frame JS** | `contentWindow`, `parent`, `top`, `frames`, `length`, `name`, `referrer`, `ancestorOrigins` | `contentWindow` returns `null` | Cached `WindowProxy` with cross-origin `SecurityError` guards |
+| **Iframes & Cross-Frame JS** | Cross-frame `postMessage()` & `MessageChannel` / `MessagePort` transfer | Same-window only | Two-way across isolated QuickJS runtimes, `targetOrigin` check & pre-load queue |
+| **Iframes & Cross-Frame JS** | Blank / `about:blank` / `javascript:` same-origin iframes | Not supported | Real `contentDocument` / `contentWindow`, `document.open/write/close`, inline script execution |
+| **Web Platform & QuickJS** | `WebSocket` global API | Undefined (`ReferenceError`) | DOM-level `WebSocket` class stub for SPA compatibility |
+| **Web Platform & QuickJS** | Live `HTMLCollection` (`getElementsByTagName` / `getElementsByClassName`) | Static snapshot arrays | Generation-synced live `Proxy` collections |
+| **Web Platform & QuickJS** | DOM layout & traversal fixes | Partial | Spec-compliant `offsetParent`, `TreeWalker`, and `File`/`FileReader`/`FormData` |
+| **Web Platform & QuickJS** | Heavy SPA stability & ARM64 safety | Smaller fixed stack | 4 MB main / 1 MB worker stack (OS-capped), ARM64/Clang WeakMap patch & adaptive tick pacing |
+| **File Upload & Drop** | `<input type="file">` & `multipart/form-data` form submission | Not supported | Full C99 multipart upload + QuickJS `input.files` / `FormData` / `FileReader` (`pick_file`/`read_file`) |
+| **File Upload & Drop** | Drag-and-drop file upload (`Alt+Shift+F` / context menu) | Not supported | `DataTransfer`, `DragEvent`, `ClipboardEvent` + `shell_drop_file()` (works with React/Vue dropzones) |
+| **File Upload & Drop** | Built-in TUI File Browser (`browser/file_browser.c`) | OS/GTK dialog only | Native-font terminal modal for Open (`Ctrl+O`), Upload, Drop, and Save As (`Ctrl+S`) with rename & overwrite prompts |
+| **Terminal Renderer (`liboctant`)** | Zero-GUI pure POSIX TTY frontend | GTK / X11 / Wayland fronts | Zero compositor deps, differential ANSI (**Cell-Diff**), and flicker-free row-by-row painting |
+| **Terminal Renderer (`liboctant`)** | Dual text modes (`Alt+Shift+T` / `F9`) | Raster only | `NATIVE` (terminal font, cell-aligned, zero clip) & `OCT-TTF` (merged 2×4 Octant + site `@font-face` TTFs) |
+| **Terminal Renderer (`liboctant`)** | Octant image quantization presets (`Alt+Shift+R` / `F8`) | N/A | `rgb2-fast-24c`, `rgb2-fast-256c`, `fs-err-16c`, `clahe-stroke-1bit`, `luma-1bit`, `lab-km-24c`, `auto` |
+| **Terminal Renderer (`liboctant`)** | Video fast path & Media Source Extensions | Basic GUI blit | Multi-threaded FFmpeg + zero-alloc `2×2` dirty-rect video compositor + PulseAudio/ALSA/`none` |
+| **Terminal Renderer (`liboctant`)** | Terminal viewport fit & Pinch-Zoom (`Alt+Shift+P`) | Fixed window zoom | `SOIE_TERM_FIT` overflow CSS, Pinch-Zoom / Lock-Width mode, and live `resize` events |
+| **Terminal Renderer (`liboctant`)** | Non-reentrant iframe text overlay | N/A | Separate-pass `shell_collect_iframe_texts()` (skips `0x0` hidden frames) |
+| **Fonts, BiDi & IME** | Bundled Unicode 16.0 Octant fonts | None | `4x8-octant` & `u_vga16_octant` (`.ttf` / `.bdf`) + Python font builders |
+| **Fonts, BiDi & IME** | Persian / Arabic shaping & BiDi | Basic | HarfBuzz + FriBidi in `OCT-TTF` + pure-C99 dumb-TTY shaping (`--shape` / `F10`) |
+| **Fonts, BiDi & IME** | Built-in multilingual IME | None | `EN / FA / AR / RU` switcher (`Ctrl+Space` / `F2`) in Address & Find bars |
+| **Browser UX & Settings** | Tabs, Private Tabs, Bookmarks & History | Basic GUI front | Up to 16 tabs (`Ctrl+T`/`Ctrl+E`), Private tabs (`Alt+Shift+N`), persistent `tgs:bookmarks` & `tgs:history` |
+| **Browser UX & Settings** | Startup settings & GTK-free dark mode | GUI/GTK detection | Autoloads `~/.config/soie/settings` at startup (`F12` / `about:settings`, cookie policy `All`), `SOIE_DARK` & live toggle (`Alt+Shift+D`) |
+| **Browser UX & Settings** | Smart hit-testing & keyboard navigation | Basic pointer click | `hit_smart()` click tolerance, `<label>`/overlay input focus fallback, and `Tab`/`Shift+Tab` focus ring |
+| **Browser UX & Settings** | Terminal mouse, clipboard & context menu | GUI toolkit | Hover URL/cursor, drag/2x/3x-click selection highlight, OSC 52 copy, Bracketed Paste, right-click/`F7` menu |
+| **Network & Compatibility** | Dynamic User-Agent switching (`--ua` / `Alt+Shift+U`) | Static `Soie/0.2` | `auto` (desktop, mobile if `<300px`, `Soie/0.2` on YouTube), `desktop`, `mobile`, `mobile-strict`, `soie`, or custom string |
+
+> **Tip for reCAPTCHA & Cross-Site Logins:** Open Settings with **`F12`** (or `about:settings`) and set **Cookies** to **`All`** so third-party authentication and reCAPTCHA frames (`google.com` / `recaptcha.net`) can store their cookies.
 
 ---
 
@@ -164,7 +210,7 @@ pulseaudio --start 2>/dev/null || true
 
 ## Documentation
 
-* **[font_octant/README.md](font_octant/README.md)** — Unicode 16.0 Octant fonts, installing `4x8-octant.ttf` (Termux, `fbterm`, WSL, desktop) or `CascadiaCode-2407.24`, and building custom fonts with `bdf_letters_octant_to_ttf.py`.
+* **[font_octant/README.md](font_octant/README.md)** — Unicode 16.0 Octant fonts, installing `4x8-octant.ttf`, `u_vga16_octant.ttf` (Termux, `fbterm`, WSL, desktop), or `CascadiaCode-2407.24`, and building custom fonts with `build_octant_ttf.py` / `bdf_letters_octant_to_ttf.py`.
 * **[BUILD.md](BUILD.md)** — Multi-platform build instructions (Termux, Debian/Ubuntu, WSL/WSL2, Alpine/musl, Fedora, Arch, macOS Homebrew, FreeBSD, minimal/offline builds, and GitHub Actions CI).
 * **[USERGUIDE.md](USERGUIDE.md)** — Full user & technical reference (architecture, every `Makefile` target/variable, every `SOIE_*` environment variable, CLI parameters, complete keyboard/mouse tables, built-in pages, and troubleshooting).
 * **[liboctant/README.md](liboctant/README.md)** — Modular pure-C99 Octant graphics, text, and editor library reference.
