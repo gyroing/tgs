@@ -15,6 +15,7 @@
 #include "paint.h"
 #include "image.h"
 #include "font.h"
+#include "soie/style.h"
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -831,19 +832,26 @@ static const char *prop(const soie_node *n, const char *name, char *buf,
 	size_t len = strlen(name);
 
 	for (p = st; p && (p = strstr(p, name)); p += len) {
-		if ((p == st || p[-1] == ';' || p[-1] == ' ') &&
-		    p[len] == ':') {
-			size_t k = 0;
+		if (p == st || p[-1] == ';' || p[-1] == ' ' ||
+		    p[-1] == '\t' || p[-1] == '\n' || p[-1] == '\r') {
+			const char *q = p + len;
 
-			p += len + 1;
-			while (*p == ' ')
-				p++;
-			while (*p && *p != ';' && k < size - 1)
-				buf[k++] = *p++;
-			while (k && buf[k - 1] == ' ')
-				k--;
-			buf[k] = '\0';
-			return buf;
+			while (*q == ' ' || *q == '\t')
+				q++;
+			if (*q == ':') {
+				size_t k = 0;
+
+				q++;
+				while (*q == ' ' || *q == '\t')
+					q++;
+				while (*q && *q != ';' && k < size - 1)
+					buf[k++] = *q++;
+				while (k && (buf[k - 1] == ' ' ||
+				       buf[k - 1] == '\t'))
+					k--;
+				buf[k] = '\0';
+				return buf;
+			}
 		}
 	}
 	return soie_element_get_attr(n, name);
@@ -867,6 +875,8 @@ struct paintstate {
 	int weight;
 	char anchor;		/* text-anchor: 's'tart, 'm'iddle, 'e'nd */
 	int nest;		/* groups and svgs entered, up to SVG_NEST */
+	int in_clip;		/* inside <clipPath>: opaque fill, no stroke */
+	int skip_clip;		/* do not re-apply own clip-path on this node */
 };
 
 static const soie_node *by_id(const soie_node *n, const char *id);
@@ -1089,6 +1099,23 @@ static void inherit_paint(const soie_node *n, struct paintstate *ps)
 	char buf[128];
 	const char *v;
 
+	if (ps->in_clip) {
+		if ((v = prop(n, "clip-rule", buf, sizeof(buf))))
+			ps->evenodd = !strcmp(v, "evenodd");
+		if ((v = prop(n, "font-size", buf, sizeof(buf))) && fnum(v) > 0)
+			ps->fsize = strstr(v, "em") ? fnum(v) * ps->fsize :
+				strchr(v, '%') ? fnum(v) * ps->fsize / 100 : fnum(v);
+		if ((v = prop(n, "font-family", buf, sizeof(buf))))
+			ps->family = intern_family(v);
+		if ((v = prop(n, "font-weight", buf, sizeof(buf))))
+			ps->weight = !strcmp(v, "bold") || !strcmp(v, "bolder") ? 700 :
+				!strcmp(v, "normal") || !strcmp(v, "lighter") ? 400 :
+				fnum(v) >= 1 ? (int)fnum(v) : ps->weight;
+		if ((v = prop(n, "text-anchor", buf, sizeof(buf))))
+			ps->anchor = !strcmp(v, "middle") ? 'm' : !strcmp(v, "end") ?
+				'e' : 's';
+		return;
+	}
 	if (n->u.el.style) {
 		styled_paint(n, ps, 0);
 		return;
@@ -1505,6 +1532,9 @@ static struct grad *grad(const soie_node *n, const struct mat *m,
 	return g;
 }
 
+static float vlen(const soie_node *n, const char *name, float ref,
+	float dflt);
+
 static void shape(struct canvas *c, const soie_node *n, const struct mat *m,
 	struct paintstate ps)
 {
@@ -1524,47 +1554,53 @@ static void shape(struct canvas *c, const soie_node *n, const struct mat *m,
 	b.bb[0] = b.bb[1] = 1e30f;
 	b.bb[2] = b.bb[3] = -1e30f;
 	if (!strcmp(t, "rect")) {
-		x = attrf(n, "x", 0);
-		y = attrf(n, "y", 0);
-		w = attrf(n, "width", 0);
-		h = attrf(n, "height", 0);
-		rx = attrf(n, "rx", -1);
-		ry = attrf(n, "ry", rx);
-		if (rx < 0)
-			rx = ry < 0 ? 0 : ry;
-		if (ry < 0)
-			ry = rx;
-		if (rx > w / 2)
-			rx = w / 2;
-		if (ry > h / 2)
-			ry = h / 2;
-		pb_move(&b, x + rx, y);
-		pb_line(&b, x + w - rx, y);
-		if (rx)
-			pb_arc(&b, rx, ry, 0, 0, 1, x + w, y + ry);
-		pb_line(&b, x + w, y + h - ry);
-		if (rx)
-			pb_arc(&b, rx, ry, 0, 0, 1, x + w - rx, y + h);
-		pb_line(&b, x + rx, y + h);
-		if (rx)
-			pb_arc(&b, rx, ry, 0, 0, 1, x, y + h - ry);
-		pb_line(&b, x, y + ry);
-		if (rx)
-			pb_arc(&b, rx, ry, 0, 0, 1, x + rx, y);
-		pb_close(&b);
+		x = vlen(n, "x", ps.vw, 0);
+		y = vlen(n, "y", ps.vh, 0);
+		w = vlen(n, "width", ps.vw, 0);
+		h = vlen(n, "height", ps.vh, 0);
+		if (w > 0 && h > 0) {
+			rx = vlen(n, "rx", ps.vw, -1);
+			ry = vlen(n, "ry", ps.vh, rx);
+			if (rx < 0)
+				rx = ry < 0 ? 0 : ry;
+			if (ry < 0)
+				ry = rx;
+			if (rx > w / 2)
+				rx = w / 2;
+			if (ry > h / 2)
+				ry = h / 2;
+			pb_move(&b, x + rx, y);
+			pb_line(&b, x + w - rx, y);
+			if (rx > 0 || ry > 0)
+				pb_arc(&b, rx, ry, 0, 0, 1, x + w, y + ry);
+			pb_line(&b, x + w, y + h - ry);
+			if (rx > 0 || ry > 0)
+				pb_arc(&b, rx, ry, 0, 0, 1, x + w - rx, y + h);
+			pb_line(&b, x + rx, y + h);
+			if (rx > 0 || ry > 0)
+				pb_arc(&b, rx, ry, 0, 0, 1, x, y + h - ry);
+			pb_line(&b, x, y + ry);
+			if (rx > 0 || ry > 0)
+				pb_arc(&b, rx, ry, 0, 0, 1, x + rx, y);
+			pb_close(&b);
+		}
 	} else if (!strcmp(t, "circle") || !strcmp(t, "ellipse")) {
-		x = attrf(n, "cx", 0);
-		y = attrf(n, "cy", 0);
-		r = attrf(n, "r", 0);
-		rx = !strcmp(t, "circle") ? r : attrf(n, "rx", 0);
-		ry = !strcmp(t, "circle") ? r : attrf(n, "ry", 0);
-		pb_move(&b, x + rx, y);
-		pb_arc(&b, rx, ry, 0, 0, 1, x - rx, y);
-		pb_arc(&b, rx, ry, 0, 0, 1, x + rx, y);
-		pb_close(&b);
+		float rd = sqrtf((ps.vw * ps.vw + ps.vh * ps.vh) / 2);
+
+		x = vlen(n, "cx", ps.vw, 0);
+		y = vlen(n, "cy", ps.vh, 0);
+		r = vlen(n, "r", rd, 0);
+		rx = !strcmp(t, "circle") ? r : vlen(n, "rx", ps.vw, 0);
+		ry = !strcmp(t, "circle") ? r : vlen(n, "ry", ps.vh, 0);
+		if (rx > 0 && ry > 0) {
+			pb_move(&b, x + rx, y);
+			pb_arc(&b, rx, ry, 0, 0, 1, x - rx, y);
+			pb_arc(&b, rx, ry, 0, 0, 1, x + rx, y);
+			pb_close(&b);
+		}
 	} else if (!strcmp(t, "line")) {
-		pb_move(&b, attrf(n, "x1", 0), attrf(n, "y1", 0));
-		pb_line(&b, attrf(n, "x2", 0), attrf(n, "y2", 0));
+		pb_move(&b, vlen(n, "x1", ps.vw, 0), vlen(n, "y1", ps.vh, 0));
+		pb_line(&b, vlen(n, "x2", ps.vw, 0), vlen(n, "y2", ps.vh, 0));
 		ps.has_fill = 0;
 	} else if (!strcmp(t, "polyline") || !strcmp(t, "polygon")) {
 		const char *s = soie_element_get_attr(n, "points");
@@ -1974,16 +2010,604 @@ static void text_el(struct canvas *c, const soie_node *n, const struct mat *m,
 #define SVG_BUDGET 200000
 static int budget;
 
+
+static int svg_has_style_el(const soie_node *root)
+{
+	const soie_node *k = root ? root->first : NULL;
+
+	while (k) {
+		if (k->type == SOIE_ELEMENT && k->ns == SOIE_NS_SVG &&
+		    !strcmp(k->name, "style"))
+			return 1;
+		if (k->first) {
+			k = k->first;
+			continue;
+		}
+		while (!k->next && k->parent != root)
+			k = k->parent;
+		k = k->next;
+	}
+	return 0;
+}
+
+static int hex_val(char ch)
+{
+	if (ch >= '0' && ch <= '9')
+		return ch - '0';
+	if (ch >= 'a' && ch <= 'f')
+		return ch - 'a' + 10;
+	if (ch >= 'A' && ch <= 'F')
+		return ch - 'A' + 10;
+	return -1;
+}
+
+static int b64_val(unsigned char ch)
+{
+	if (ch >= 'A' && ch <= 'Z')
+		return ch - 'A';
+	if (ch >= 'a' && ch <= 'z')
+		return ch - 'a' + 26;
+	if (ch >= '0' && ch <= '9')
+		return ch - '0' + 52;
+	if (ch == '+')
+		return 62;
+	if (ch == '/')
+		return 63;
+	return -1;
+}
+
+static unsigned char *data_url_decode(const char *url, size_t *outlen)
+{
+	const char *comma, *p;
+	unsigned char *out;
+	size_t n, len = 0;
+	int is_b64 = 0;
+
+	*outlen = 0;
+	if (!url || strncmp(url, "data:", 5) && strncmp(url, "DATA:", 5))
+		return NULL;
+	comma = strchr(url + 5, ',');
+	if (!comma)
+		return NULL;
+	for (p = url + 5; p + 7 <= comma; p++) {
+		if (p[0] == ';' && (p[1] | 32) == 'b' && (p[2] | 32) == 'a' &&
+		    (p[3] | 32) == 's' && (p[4] | 32) == 'e' &&
+		    p[5] == '6' && p[6] == '4') {
+			is_b64 = 1;
+			break;
+		}
+	}
+	p = comma + 1;
+	n = strlen(p);
+	out = malloc(n + 4);
+	if (!out)
+		return NULL;
+	if (is_b64) {
+		unsigned acc = 0;
+		int bits = 0;
+
+		for (; *p; p++) {
+			int v;
+
+			if (*p == '=')
+				break;
+			if (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+				continue;
+			v = b64_val((unsigned char)*p);
+			if (v < 0)
+				continue;
+			acc = (acc << 6) | (unsigned)v;
+			bits += 6;
+			if (bits >= 8) {
+				bits -= 8;
+				out[len++] = (unsigned char)((acc >> bits) & 255);
+			}
+		}
+	} else {
+		for (; *p; p++) {
+			int h1, h2;
+
+			if (*p == '%' && (h1 = hex_val(p[1])) >= 0 &&
+			    (h2 = hex_val(p[2])) >= 0) {
+				out[len++] = (unsigned char)((h1 << 4) | h2);
+				p += 2;
+			} else {
+				out[len++] = (unsigned char)*p;
+			}
+		}
+	}
+	out[len] = '\0';
+	*outlen = len;
+	return out;
+}
+
+/* Draw <image> inside an <svg>: embedded SVG or raster image */
+static void svg_image(struct canvas *c, const soie_node *k, const struct mat *m,
+	struct paintstate ps, int depth)
+{
+	const char *href = use_href(k);
+	const char *par = soie_element_get_attr(k, "preserveAspectRatio");
+	float x = vlen(k, "x", ps.vw, 0);
+	float y = vlen(k, "y", ps.vh, 0);
+	float w = vlen(k, "width", ps.vw, 0);
+	float h = vlen(k, "height", ps.vh, 0);
+	struct image im;
+	const struct image *ref = NULL;
+	const unsigned char *rgba = NULL;
+	int owned = 0, iw = 0, ih = 0;
+
+	if (!href || w <= 0 || h <= 0 || depth >= USE_DEPTH)
+		return;
+	memset(&im, 0, sizeof(im));
+	if (!strncmp(href, "data:", 5) || !strncmp(href, "DATA:", 5)) {
+		size_t dlen = 0;
+		unsigned char *raw = data_url_decode(href, &dlen);
+
+		if (!raw)
+			return;
+		if (dlen && decode_image(raw, dlen, &im)) {
+			ref = &im;
+			owned = 1;
+		}
+		free(raw);
+	} else {
+		const soie_node *root = root_of(k);
+
+		if (root && root->type == SOIE_DOCUMENT)
+			ref = image_have(root, href);
+	}
+	if (!ref)
+		return;
+	if (ref->svg) {
+		int cx0 = c->cx0, cy0 = c->cy0, cx1 = c->cx1, cy1 = c->cy1;
+		struct mat sub_m = *m;
+		struct paintstate sub_ps;
+
+		if (owned && ref->svgdoc && ref->svgdoc->type == SOIE_DOCUMENT &&
+		    !ref->svg->u.el.style && svg_has_style_el(ref->svg))
+			soie_style_document(ref->svgdoc, NULL);
+		if (m->b == 0 && m->c == 0) {
+			float ax, ay, bx, by;
+			int i0, j0, i1, j1;
+
+			tx(m, x, y, &ax, &ay);
+			tx(m, x + w, y + h, &bx, &by);
+			i0 = ifloor(ax < bx ? ax : bx);
+			j0 = ifloor(ay < by ? ay : by);
+			i1 = iceil(ax < bx ? bx : ax);
+			j1 = iceil(ay < by ? by : ay);
+			if (i0 > c->cx0)
+				c->cx0 = i0;
+			if (j0 > c->cy0)
+				c->cy0 = j0;
+			if (i1 < c->cx1)
+				c->cx1 = i1;
+			if (j1 < c->cy1)
+				c->cy1 = j1;
+		}
+		memset(&sub_ps, 0, sizeof(sub_ps));
+		sub_ps.fill[3] = 255;
+		sub_ps.has_fill = 1;
+		sub_ps.sw = 1;
+		sub_ps.join = 'm';
+		sub_ps.cap = 'b';
+		sub_ps.miter = 4;
+		sub_ps.opacity = ps.opacity;
+		sub_ps.current[3] = 255;
+		sub_ps.base = ps.base;
+		sub_ps.fsize = 16;
+		sub_ps.weight = 400;
+		sub_ps.anchor = 's';
+		if (soie_element_get_attr(ref->svg, "viewBox")) {
+			viewport(&sub_m, ref->svg, x, y, w, h, &sub_ps);
+		} else {
+			float sw = 0, sh = 0;
+
+			svg_size(ref->svg, 16, &sw, &sh);
+			if (sw > 0 && sh > 0) {
+				float sx = w / sw, sy = h / sh, ox = x, oy = y;
+				struct mat t = { 1, 0, 0, 1, 0, 0 };
+
+				if (!par || strcmp(par, "none")) {
+					float s1 = sx < sy ? sx : sy;
+
+					if (par && strstr(par, "slice"))
+						s1 = sx > sy ? sx : sy;
+					ox += (w - sw * s1) / 2;
+					oy += (h - sh * s1) / 2;
+					sx = sy = s1;
+				}
+				t.a = sx;
+				t.d = sy;
+				t.e = ox;
+				t.f = oy;
+				mul(&sub_m, &t);
+				sub_ps.vw = sw;
+				sub_ps.vh = sh;
+			} else {
+				struct mat t = { 1, 0, 0, 1, x, y };
+
+				mul(&sub_m, &t);
+				sub_ps.vw = w;
+				sub_ps.vh = h;
+			}
+		}
+		if (ref->svg->u.el.style) {
+			styled_paint(ref->svg, &sub_ps, 1);
+			sub_ps.opacity *= (float)ref->svg->u.el.style->v[P_OPACITY].u.num;
+		} else {
+			inherit_paint(ref->svg, &sub_ps);
+		}
+		walk(c, ref->svg, sub_m, sub_ps, depth + 1);
+		c->cx0 = cx0;
+		c->cy0 = cy0;
+		c->cx1 = cx1;
+		c->cy1 = cy1;
+		if (owned)
+			soie_node_free(im.svgdoc);
+		return;
+	}
+	rgba = owned ? im.rgba : image_rgba(ref);
+	iw = ref->w;
+	ih = ref->h;
+	if (rgba && iw > 0 && ih > 0) {
+		float dx = x, dy = y, dw = w, dh = h, det;
+		struct mat t = *m, sm, inv;
+		float bx0 = 1e30f, by0 = 1e30f, bx1 = -1e30f, by1 = -1e30f;
+		int i, px0, py0, px1, py1, px, py, rch = c->bgr ? 2 : 0;
+
+		if (!par || strcmp(par, "none")) {
+			float sx = w / (float)iw, sy = h / (float)ih;
+			float s1 = (par && strstr(par, "slice")) ?
+				(sx > sy ? sx : sy) : (sx < sy ? sx : sy);
+
+			dw = (float)iw * s1;
+			dh = (float)ih * s1;
+			dx = x + (w - dw) / 2;
+			dy = y + (h - dh) / 2;
+		}
+		sm.a = dw / (float)iw;
+		sm.b = 0;
+		sm.c = 0;
+		sm.d = dh / (float)ih;
+		sm.e = dx;
+		sm.f = dy;
+		mul(&t, &sm);
+		det = t.a * t.d - t.b * t.c;
+		if (isfinite(det) && fabsf(det) >= 1e-12f) {
+			inv.a = t.d / det;
+			inv.b = -t.b / det;
+			inv.c = -t.c / det;
+			inv.d = t.a / det;
+			inv.e = (t.c * t.f - t.d * t.e) / det;
+			inv.f = (t.b * t.e - t.a * t.f) / det;
+			for (i = 0; i < 4; i++) {
+				float cxp, cyp;
+
+				tx(m, (i & 1) ? x + w : x, (i & 2) ? y + h : y,
+					&cxp, &cyp);
+				if (cxp < bx0) bx0 = cxp;
+				if (cxp > bx1) bx1 = cxp;
+				if (cyp < by0) by0 = cyp;
+				if (cyp > by1) by1 = cyp;
+			}
+			px0 = ifloor(bx0);
+			py0 = ifloor(by0);
+			px1 = iceil(bx1);
+			py1 = iceil(by1);
+			if (px0 < c->cx0) px0 = c->cx0;
+			if (py0 < c->cy0) py0 = c->cy0;
+			if (px1 > c->cx1) px1 = c->cx1;
+			if (py1 > c->cy1) py1 = c->cy1;
+			if (px0 < 0) px0 = 0;
+			if (py0 < 0) py0 = 0;
+			if (px1 > c->w) px1 = c->w;
+			if (py1 > c->h) py1 = c->h;
+			for (py = py0; py < py1; py++) {
+				unsigned char *row = c->px +
+					(size_t)py * (size_t)c->stride;
+
+				for (px = px0; px < px1; px++) {
+					float u = inv.a * ((float)px + 0.5f) +
+						inv.c * ((float)py + 0.5f) + inv.e;
+					float v = inv.b * ((float)px + 0.5f) +
+						inv.d * ((float)py + 0.5f) + inv.f;
+					int sx, sy, a;
+					const unsigned char *sp;
+					unsigned char *dp;
+
+					if (u < 0 || v < 0 || u >= (float)iw ||
+					    v >= (float)ih)
+						continue;
+					sx = (int)u;
+					sy = (int)v;
+					if (sx >= iw) sx = iw - 1;
+					if (sy >= ih) sy = ih - 1;
+					sp = rgba + ((size_t)sy * (size_t)iw +
+						(size_t)sx) * 4;
+					a = (int)((float)sp[3] * ps.opacity *
+						c->alpha + 0.5f);
+					if (c->mask)
+						a = div255(a * mask_at(c, px, py));
+					if (a <= 0)
+						continue;
+					if (a > 255)
+						a = 255;
+					dp = row + (size_t)px * 4;
+					dp[0] = (unsigned char)div255(sp[rch] * a +
+						dp[0] * (255 - a));
+					dp[1] = (unsigned char)div255(sp[1] * a +
+						dp[1] * (255 - a));
+					dp[2] = (unsigned char)div255(sp[2 - rch] * a +
+						dp[2] * (255 - a));
+					dp[3] = (unsigned char)(a + div255(dp[3] *
+						(255 - a)));
+				}
+			}
+		}
+	}
+	if (owned)
+		free(im.rgba);
+}
+
+static const soie_node *find_clip_path(const soie_node *k)
+{
+	char buf[512], idbuf[256];
+	const char *v = NULL, *e, *id;
+	const soie_node *cp;
+	size_t len;
+
+	if (k->u.el.style && k->u.el.style->v[P_CLIP_PATH].u.str &&
+	    strcmp(k->u.el.style->v[P_CLIP_PATH].u.str, "none"))
+		v = k->u.el.style->v[P_CLIP_PATH].u.str;
+	if (!v)
+		v = prop(k, "clip-path", buf, sizeof(buf));
+	if (!v)
+		return NULL;
+	while (*v == ' ' || *v == '\t')
+		v++;
+	if (!((v[0] | 32) == 'u' && (v[1] | 32) == 'r' &&
+	    (v[2] | 32) == 'l' && v[3] == '('))
+		return NULL;
+	e = strchr(v + 4, ')');
+	if (!e)
+		return NULL;
+	id = v + 4;
+	while (id < e && (*id == ' ' || *id == '\t' || *id == '"' || *id == '\''))
+		id++;
+	len = (size_t)(e - id);
+	while (len && (id[len - 1] == ' ' || id[len - 1] == '\t' ||
+	       id[len - 1] == '"' || id[len - 1] == '\''))
+		len--;
+	if (len < 2 || *id != '#' || len - 1 >= sizeof(idbuf))
+		return NULL;
+	memcpy(idbuf, id + 1, len - 1);
+	idbuf[len - 1] = '\0';
+	cp = by_id(root_of(k), idbuf);
+	if (!cp || cp->type != SOIE_ELEMENT || !ascii_ieq(cp->name, "clipPath"))
+		return NULL;
+	return cp;
+}
+
+static int elem_bbox(const soie_node *n, float vw, float vh, float bb[4])
+{
+	const char *t = n->name, *a;
+
+	bb[0] = bb[1] = 1e30f;
+	bb[2] = bb[3] = -1e30f;
+	if (!strcmp(t, "rect") || !strcmp(t, "image") || !strcmp(t, "svg")) {
+		float x = vlen(n, "x", vw, 0), y = vlen(n, "y", vh, 0);
+		float w = vlen(n, "width", vw, !strcmp(t, "svg") ? vw : 0);
+		float h = vlen(n, "height", vh, !strcmp(t, "svg") ? vh : 0);
+
+		bb[0] = x; bb[1] = y; bb[2] = x + w; bb[3] = y + h;
+		return w > 0 && h > 0;
+	}
+	if (!strcmp(t, "circle") || !strcmp(t, "ellipse")) {
+		float rd = sqrtf((vw * vw + vh * vh) / 2);
+		float cx = vlen(n, "cx", vw, 0), cy = vlen(n, "cy", vh, 0);
+		float r = vlen(n, "r", rd, 0);
+		float rx = !strcmp(t, "circle") ? r : vlen(n, "rx", vw, 0);
+		float ry = !strcmp(t, "circle") ? r : vlen(n, "ry", vh, 0);
+
+		bb[0] = cx - rx; bb[1] = cy - ry;
+		bb[2] = cx + rx; bb[3] = cy + ry;
+		return rx > 0 && ry > 0;
+	}
+	if (!strcmp(t, "path") && (a = soie_element_get_attr(n, "d"))) {
+		struct poly p, s;
+		struct pb b;
+		struct mat id = { 1, 0, 0, 1, 0, 0 };
+
+		memset(&p, 0, sizeof(p));
+		memset(&s, 0, sizeof(s));
+		memset(&b, 0, sizeof(b));
+		b.p = &p; b.s = &s; b.m = &id;
+		b.bb[0] = b.bb[1] = 1e30f;
+		b.bb[2] = b.bb[3] = -1e30f;
+		parse_path(&b, a);
+		free(p.e);
+		free(s.e);
+		memcpy(bb, b.bb, sizeof(b.bb));
+		return bb[2] > bb[0] && bb[3] > bb[1];
+	}
+	if (!strcmp(t, "polygon") || !strcmp(t, "polyline")) {
+		const char *s = soie_element_get_attr(n, "points");
+
+		while (s) {
+			float x = num(&s), y = num(&s);
+
+			if (isnan(x) || isnan(y))
+				break;
+			if (x < bb[0]) bb[0] = x;
+			if (y < bb[1]) bb[1] = y;
+			if (x > bb[2]) bb[2] = x;
+			if (y > bb[3]) bb[3] = y;
+		}
+		return bb[2] > bb[0] && bb[3] > bb[1];
+	}
+	if (!strcmp(t, "g") || !strcmp(t, "a") || !strcmp(t, "switch")) {
+		const soie_node *ch;
+		int any = 0;
+
+		for (ch = n->first; ch; ch = ch->next) {
+			float cb[4];
+
+			if (ch->type != SOIE_ELEMENT || ch->ns != SOIE_NS_SVG)
+				continue;
+			if (elem_bbox(ch, vw, vh, cb)) {
+				if (cb[0] < bb[0]) bb[0] = cb[0];
+				if (cb[1] < bb[1]) bb[1] = cb[1];
+				if (cb[2] > bb[2]) bb[2] = cb[2];
+				if (cb[3] > bb[3]) bb[3] = cb[3];
+				any = 1;
+			}
+		}
+		return any;
+	}
+	return 0;
+}
+
+static void element(struct canvas *c, const soie_node *k, struct mat m,
+	struct paintstate ps, int depth);
+
+/* Render SVG element k clipped by <clipPath> cp onto canvas c */
+static void render_clipped(struct canvas *c, const soie_node *k,
+	const soie_node *cp, struct mat m, struct paintstate ps, int depth)
+{
+	int x0 = c->cx0 < 0 ? 0 : c->cx0;
+	int y0 = c->cy0 < 0 ? 0 : c->cy0;
+	int x1 = c->cx1 > c->w ? c->w : c->cx1;
+	int y1 = c->cy1 > c->h ? c->h : c->cy1;
+	int rw = x1 - x0, rh = y1 - y0, x, y;
+	unsigned char *mpx, *epx;
+	struct canvas mc, ec;
+	struct mat sm, cm;
+	struct paintstate cps, eps;
+	const char *a, *u;
+	char buf[64];
+
+	if (rw <= 0 || rh <= 0 || depth >= USE_DEPTH ||
+	    (size_t)rw * (size_t)rh > (16u << 20))
+		return;
+	mpx = calloc((size_t)rw * (size_t)rh, 4);
+	epx = calloc((size_t)rw * (size_t)rh, 4);
+	if (!mpx || !epx) {
+		free(mpx);
+		free(epx);
+		return;
+	}
+	memset(&mc, 0, sizeof(mc));
+	mc.px = mpx;
+	mc.w = rw;
+	mc.h = rh;
+	mc.stride = rw * 4;
+	mc.ox = c->ox + (float)x0;
+	mc.oy = c->oy + (float)y0;
+	mc.cx0 = 0;
+	mc.cy0 = 0;
+	mc.cx1 = rw;
+	mc.cy1 = rh;
+	mc.alpha = 1;
+	mc.bgr = 0;
+
+	ec = mc;
+	ec.px = epx;
+	ec.bgr = c->bgr;
+
+	sm = m;
+	sm.e -= (float)x0;
+	sm.f -= (float)y0;
+
+	cm = sm;
+	if ((a = soie_element_get_attr(k, "transform")))
+		parse_transform(a, &cm);
+	if ((u = soie_element_get_attr(cp, "clipPathUnits")) &&
+	    !strcmp(u, "objectBoundingBox")) {
+		float bb[4];
+
+		if (elem_bbox(k, ps.vw, ps.vh, bb) &&
+		    bb[2] > bb[0] && bb[3] > bb[1]) {
+			struct mat bm = { bb[2] - bb[0], 0, 0, bb[3] - bb[1],
+				bb[0], bb[1] };
+
+			mul(&cm, &bm);
+		}
+	}
+	if ((a = soie_element_get_attr(cp, "transform")))
+		parse_transform(a, &cm);
+
+	memset(&cps, 0, sizeof(cps));
+	cps.fill[3] = 255;
+	cps.has_fill = 1;
+	cps.opacity = 1;
+	cps.join = 'm';
+	cps.cap = 'b';
+	cps.miter = 4;
+	cps.vw = ps.vw;
+	cps.vh = ps.vh;
+	cps.base = ps.base;
+	cps.fsize = ps.fsize;
+	cps.weight = ps.weight;
+	cps.family = ps.family;
+	cps.anchor = ps.anchor;
+	cps.in_clip = 1;
+	if ((a = prop(cp, "clip-rule", buf, sizeof(buf))))
+		cps.evenodd = !strcmp(a, "evenodd");
+	walk(&mc, cp, cm, cps, depth + 1);
+
+	eps = ps;
+	eps.skip_clip = 1;
+	element(&ec, k, sm, eps, depth + 1);
+
+	for (y = 0; y < rh; y++) {
+		const unsigned char *mr = mpx + (size_t)y * (size_t)rw * 4;
+		const unsigned char *er = epx + (size_t)y * (size_t)rw * 4;
+		unsigned char *dr = c->px +
+			(size_t)(y0 + y) * (size_t)c->stride +
+			(size_t)x0 * 4;
+
+		for (x = 0; x < rw; x++, mr += 4, er += 4, dr += 4) {
+			int ca = mr[3], sa, ch;
+
+			if (!ca || !er[3])
+				continue;
+			if (c->alpha < 1)
+				ca = (int)((float)ca * c->alpha + 0.5f);
+			if (c->mask)
+				ca = div255(ca * mask_at(c, x0 + x, y0 + y));
+			if (!ca)
+				continue;
+			sa = div255(er[3] * ca);
+			for (ch = 0; ch < 3; ch++) {
+				int v = div255(er[ch] * ca) +
+					div255(dr[ch] * (255 - sa));
+
+				dr[ch] = (unsigned char)(v > 255 ? 255 : v);
+			}
+			{
+				int aout = sa + div255(dr[3] * (255 - sa));
+
+				dr[3] = (unsigned char)(aout > 255 ? 255 : aout);
+			}
+		}
+	}
+	free(mpx);
+	free(epx);
+}
+
 static void element(struct canvas *c, const soie_node *k, struct mat m,
 	struct paintstate ps, int depth)
 {
 	const char *a;
 	char buf[128];
+	int skip_clip = ps.skip_clip;
 
+	ps.skip_clip = 0;
 	if (k->type != SOIE_ELEMENT || k->ns != SOIE_NS_SVG || --budget < 0)
 		return;
 	if (!strcmp(k->name, "defs") || !strcmp(k->name, "title") ||
-	    !strcmp(k->name, "desc") || !strcmp(k->name, "clipPath") ||
+	    !strcmp(k->name, "desc") || ascii_ieq(k->name, "clipPath") ||
 	    !strcmp(k->name, "mask") || !strcmp(k->name, "symbol") ||
 	    !strcmp(k->name, "linearGradient") ||
 	    !strcmp(k->name, "radialGradient") ||
@@ -1995,6 +2619,14 @@ static void element(struct canvas *c, const soie_node *k, struct mat m,
 	} else if ((a = prop(k, "display", buf, sizeof(buf))) &&
 	    !strcmp(a, "none")) {
 		return;
+	}
+	if (!skip_clip) {
+		const soie_node *cp = find_clip_path(k);
+
+		if (cp) {
+			render_clipped(c, k, cp, m, ps, depth);
+			return;
+		}
 	}
 	if ((a = soie_element_get_attr(k, "transform")))
 		parse_transform(a, &m);
@@ -2043,6 +2675,8 @@ static void element(struct canvas *c, const soie_node *k, struct mat m,
 		/* hidden: neither its shape nor its text */
 	} else if (!strcmp(k->name, "text")) {
 		text_el(c, k, &m, ps);
+	} else if (!strcmp(k->name, "image")) {
+		svg_image(c, k, &m, ps, depth);
 	} else {
 		shape(c, k, &m, ps);
 	}
@@ -2076,6 +2710,9 @@ void svg_render(struct canvas *c, const soie_node *el, float x, float y,
 
 	if (c->cover)
 		return;		/* under a video's frame */
+	if (image && !el->u.el.style && el->doc &&
+	    el->doc->type == SOIE_DOCUMENT && svg_has_style_el(el))
+		soie_style_document(el->doc, NULL);
 	memset(&ps, 0, sizeof(ps));
 	ps.fill[3] = 255;	/* black */
 	ps.has_fill = 1;
@@ -2396,9 +3033,10 @@ int clip_path_paint(struct canvas *c, const struct box *b)
 		const soie_node *cp = u && *u == '#' && paint_doc ?
 			by_id(paint_doc, u + 1) : NULL;
 
-		if (cp && !strcmp(cp->name, "clipPath")) {
+		if (cp && ascii_ieq(cp->name, "clipPath")) {
 			const char *un = soie_element_get_attr(cp,
 				"clipPathUnits");
+			const char *tr = soie_element_get_attr(cp, "transform");
 			struct paintstate ps;
 
 			memset(&ps, 0, sizeof(ps));
@@ -2410,12 +3048,15 @@ int clip_path_paint(struct canvas *c, const struct box *b)
 			ps.miter = 4;
 			ps.vw = bw / z;
 			ps.vh = bh / z;
+			ps.in_clip = 1;
 			if (un && !strcmp(un, "objectBoundingBox")) {
 				m.a = bw;
 				m.d = bh;
 			} else {
 				m.a = m.d = z;
 			}
+			if (tr)
+				parse_transform(tr, &m);
 			budget = SVG_BUDGET, walk(c, cp, m, ps, 0);
 			ok = 1;
 		}

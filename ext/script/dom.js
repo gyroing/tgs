@@ -480,8 +480,146 @@ function parsePostArgs(targetOrigin, transfer) {
 	];
 }
 
-function extractTransferPorts(transfer) {
+function unwrapTransfer(transfer) {
+	return transfer && !Array.isArray(transfer) &&
+		typeof transfer === 'object' && 'transfer' in transfer ?
+		transfer.transfer : transfer;
+}
+
+const _wireErrCtors = {
+Error, TypeError, RangeError, SyntaxError,
+ReferenceError, URIError, EvalError,
+};
+
+function encodeTransferData(v, portMap, seen = new WeakMap()) {
+if (v === null || typeof v !== 'object')
+return v;
+if (portMap && portMap.has(v))
+return { __soie_w__: 'port', id: portMap.get(v) };
+if (v instanceof DataView)
+return { __soie_w__: 'DataView', b: v.buffer, o: v.byteOffset, l: v.byteLength };
+if (v instanceof ArrayBuffer || ArrayBuffer.isView(v) || v instanceof Date)
+return v;
+if (v instanceof RegExp)
+return { __soie_w__: 'RegExp', s: v.source, f: v.flags };
+if (seen.has(v))
+return seen.get(v);
+if (v instanceof Map) {
+const out = { __soie_w__: 'Map', e: [] };
+seen.set(v, out);
+for (const [k, val] of v.entries())
+out.e.push([
+encodeTransferData(k, portMap, seen),
+encodeTransferData(val, portMap, seen),
+]);
+return out;
+}
+if (v instanceof Set) {
+const out = { __soie_w__: 'Set', v: [] };
+seen.set(v, out);
+for (const val of v.values())
+out.v.push(encodeTransferData(val, portMap, seen));
+return out;
+}
+if (v instanceof Error) {
+const out = {
+__soie_w__: 'Error',
+name: v.name || 'Error',
+message: v.message || '',
+stack: v.stack,
+isDom: typeof DOMException !== 'undefined' && v instanceof DOMException,
+props: null,
+};
+seen.set(v, out);
+const ks = Object.keys(v);
+if (ks.length) {
+out.props = {};
+for (const k of ks)
+out.props[k] = encodeTransferData(v[k], portMap, seen);
+}
+return out;
+}
+if (Array.isArray(v)) {
+const out = new Array(v.length);
+seen.set(v, out);
+for (let i = 0; i < v.length; i++)
+out[i] = encodeTransferData(v[i], portMap, seen);
+return out;
+}
+const out = {};
+seen.set(v, out);
+for (const k of Object.keys(v))
+out[k] = encodeTransferData(v[k], portMap, seen);
+return out;
+}
+
+function decodeTransferData(v, byId, seen = new WeakMap()) {
+if (v === null || typeof v !== 'object')
+return v;
+if (v instanceof ArrayBuffer || ArrayBuffer.isView(v) || v instanceof Date)
+return v;
+if (seen.has(v))
+return seen.get(v);
+if (Object.prototype.hasOwnProperty.call(v, '__soie_w__')) {
+const tag = v.__soie_w__;
+if (tag === 'port')
+return byId && byId.has(v.id) ? byId.get(v.id) : null;
+if (tag === 'DataView') {
+const dv = new DataView(v.b, v.o, v.l);
+seen.set(v, dv);
+return dv;
+}
+if (tag === 'RegExp') {
+const r = new RegExp(v.s, v.f);
+seen.set(v, r);
+return r;
+}
+if (tag === 'Map') {
+const m = new Map();
+seen.set(v, m);
+for (const [k, val] of v.e)
+m.set(decodeTransferData(k, byId, seen),
+decodeTransferData(val, byId, seen));
+return m;
+}
+if (tag === 'Set') {
+const s = new Set();
+seen.set(v, s);
+for (const val of v.v)
+s.add(decodeTransferData(val, byId, seen));
+return s;
+}
+if (tag === 'Error') {
+const e = v.isDom && typeof DOMException !== 'undefined' ?
+new DOMException(v.message, v.name) :
+new (_wireErrCtors[v.name] || Error)(v.message);
+if (!v.isDom && v.name && e.name !== v.name)
+e.name = v.name;
+if (v.stack !== undefined)
+e.stack = v.stack;
+seen.set(v, e);
+if (v.props) {
+for (const k of Object.keys(v.props))
+e[k] = decodeTransferData(v.props[k], byId, seen);
+}
+return e;
+}
+}
+if (Array.isArray(v)) {
+seen.set(v, v);
+for (let i = 0; i < v.length; i++)
+v[i] = decodeTransferData(v[i], byId, seen);
+return v;
+}
+seen.set(v, v);
+for (const k of Object.keys(v))
+v[k] = decodeTransferData(v[k], byId, seen);
+return v;
+}
+
+function extractTransferPorts(transfer, forWorker = false, portMap = null) {
 	const ids = [];
+	const pairFn = forWorker ? api.wportPair : api.portPair;
 	if (!transfer || typeof transfer[Symbol.iterator] !== 'function')
 		return ids;
 	for (const item of transfer) {
@@ -494,8 +632,9 @@ function extractTransferPorts(transfer) {
 			item._closed = true;
 			item._queue = [];
 			ids.push(id);
-		} else if (item._other && api.portPair) {
-			const pair = api.portPair();
+			if (portMap) portMap.set(item, id);
+		} else if (item._other && pairFn) {
+			const pair = pairFn();
 			if (!pair)
 				continue;
 			const peer = item._other;
@@ -508,9 +647,12 @@ function extractTransferPorts(transfer) {
 			item._xid = 0;
 			item._closed = true;
 			ids.push(id2);
+			if (portMap) portMap.set(item, id2);
 			for (const qm of pending) {
-				const subIds = extractTransferPorts(qm.ports);
-				api.portPost(id1, qm.data, subIds);
+				const subMap = new Map();
+				const subIds = extractTransferPorts(qm.ports, forWorker, subMap);
+				const subData = encodeTransferData(qm.data, subMap);
+				api.portPost(id1, subData, subIds);
 			}
 		}
 	}
@@ -846,8 +988,11 @@ class MessagePort extends EventTarget {
 			typeof transfer === 'object' && 'transfer' in transfer ?
 			transfer.transfer : transfer;
 		if (this._xid) {
-			const pids = extractTransferPorts(xfer);
-			api.portPost(this._xid, data, pids);
+			const forWorker = !!(this._xid & 0x40000000);
+			const portMap = new Map();
+			const pids = extractTransferPorts(xfer, forWorker, portMap);
+			const payload = encodeTransferData(data, portMap);
+			api.portPost(this._xid, payload, pids);
 			return;
 		}
 		const to = this._other;
@@ -919,14 +1064,17 @@ api.frameMessage = function (portId, sourceWin, sourceEl, origin, data, portIds)
 	if (api.names)
 		api.names();
 	const ports = [];
+	const byId = new Map();
 	if (portIds && portIds.length) {
 		for (const pid of portIds) {
 			const p = new MessagePort();
 			p._xid = pid;
 			localPorts.set(pid, p);
 			ports.push(p);
+			byId.set(pid, p);
 		}
 	}
+	data = decodeTransferData(data, byId);
 	if (portId) {
 		const port = localPorts.get(portId);
 		if (!port || port._closed)
@@ -981,8 +1129,19 @@ function handlerOf(target, type) {
 
 /* The listeners of node for ev: the capturing ones, or the others
  * (the handler first) */
+function setCurrentTarget(ev, node) {
+	const d = Object.getOwnPropertyDescriptor(ev, 'currentTarget');
+	if (d && !d.writable && !d.set) {
+		if (d.configurable)
+			Object.defineProperty(ev, 'currentTarget', {
+				value: node, writable: true, configurable: true, enumerable: true,
+			});
+	} else {
+		ev.currentTarget = node;
+	}
+}
 function invoke(node, ev, phase, capture) {
-	ev.currentTarget = node;
+	setCurrentTarget(ev, node);
 	ev.eventPhase = phase;
 	if (!capture) {
 		const h = handlerOf(node, ev.type);
@@ -1164,7 +1323,7 @@ function dispatch(target, ev) {
 		step(i, true);
 	for (let i = 0; i < path.length && !ev._stop; i++)
 		step(i, false);
-	ev.currentTarget = null;
+	setCurrentTarget(ev, null);
 	ev.eventPhase = 0;
 	ev.target = target;
 	/* after: no node of a shadow tree the event did not get out of */
@@ -5264,6 +5423,24 @@ html('HTMLMediaElement', [], (B) => class extends B {
 		return this._ms ? new TimeRanges(isNaN(this.duration) ? [] :
 			[0, this.duration]) : this.buffered;
 	}
+	get played() {
+		const t = this.currentTime;
+		return new TimeRanges(t > 0 ? [0, t] : []);
+	}
+	get textTracks() {
+		return this._textTracks || (this._textTracks = new TextTrackList());
+	}
+	get audioTracks() {
+		return this._audioTracks || (this._audioTracks = new TextTrackList());
+	}
+	get videoTracks() {
+		return this._videoTracks || (this._videoTracks = new TextTrackList());
+	}
+	addTextTrack(kind, label = '', language = '') {
+		const t = new TextTrack(kind, label, language);
+		this.textTracks._add(t);
+		return t;
+	}
 	get currentSrc() { return this._ms ? this.src : this.src; }
 	canPlayType(t) { return api.canPlay(String(t)) ? 'maybe' : ''; }
 	load() { mediaLoad(this, true); }
@@ -5348,6 +5525,67 @@ function mediaLoad(el, reload) {
 	el._seekMark = undefined;
 	if (ms instanceof MediaSource && !el._ms)
 		ms._attach(el);
+}
+
+class TextTrackCueList {
+	constructor() { this._l = []; }
+	get length() { return this._l.length; }
+	getCueById(id) {
+		const s = String(id);
+		return this._l.find((c) => c && c.id === s) || null;
+	}
+	_sync() {
+		for (let i = 0; i < this._l.length; i++) this[i] = this._l[i];
+	}
+	_add(c) {
+		this._l.push(c);
+		this._sync();
+	}
+	_remove(c) {
+		const i = this._l.indexOf(c);
+		if (i >= 0) {
+			this._l.splice(i, 1);
+			delete this[this._l.length];
+			this._sync();
+		}
+	}
+	[Symbol.iterator]() { return this._l[Symbol.iterator](); }
+}
+
+class TextTrack extends EventTarget {
+	constructor(kind, label = '', language = '') {
+		super();
+		this.kind = String(kind || 'subtitles');
+		this.label = String(label || '');
+		this.language = String(language || '');
+		this.id = '';
+		this.inBandMetadataTrackDispatchType = '';
+		this.mode = 'hidden';
+		this.cues = new TextTrackCueList();
+		this.activeCues = new TextTrackCueList();
+	}
+	addCue(cue) { this.cues._add(cue); }
+	removeCue(cue) { this.cues._remove(cue); this.activeCues._remove(cue); }
+}
+
+class TextTrackList extends EventTarget {
+	constructor() {
+		super();
+		this._l = [];
+	}
+	get length() { return this._l.length; }
+	getTrackById(id) {
+		const s = String(id);
+		return this._l.find((t) => t && t.id === s) || null;
+	}
+	_add(track) {
+		this[this._l.length] = track;
+		this._l.push(track);
+		const ev = new Event('addtrack');
+		ev.track = track;
+		dispatch(this, ev);
+	}
+	[Symbol.iterator]() { return this._l[Symbol.iterator](); }
 }
 
 class SourceBufferList extends EventTarget {
@@ -6828,6 +7066,15 @@ class FileReader extends EventTarget {
 	abort() { this.readyState = 2; }
 }
 FileReader.EMPTY = 0; FileReader.LOADING = 1; FileReader.DONE = 2;
+for (const ev of ['loadstart', 'progress', 'abort', 'error', 'load', 'loadend'])
+	Object.defineProperty(FileReader.prototype, 'on' + ev, {
+		get() { return (this[HANDLERS] && this[HANDLERS][ev]) || null; },
+		set(v) {
+			(this[HANDLERS] || (this[HANDLERS] = Object.create(null)))[ev] =
+				typeof v === 'function' ? v : null;
+		},
+		configurable: true,
+	});
 class FormData {
 	constructor(form, submitter) {
 		this._list = [];
@@ -8591,10 +8838,308 @@ const subtle = {
 		return newKey(type, new Uint8Array(r), extractable, usages);
 	}),
 };
-for (const k of ['encrypt', 'decrypt', 'generateKey', 'wrapKey',
-	'unwrapKey'])
-	subtle[k] = () => Promise.reject(cryptoError(k + ' is not ' +
-		'supported', 'NotSupportedError'));
+
+/* Pure-JS AES-128/192/256 (FIPS-197) + WebCrypto AES-CTR / AES-CBC / AES-GCM */
+const _aesXtime = (x) => ((x << 1) ^ ((x & 0x80) ? 0x1b : 0)) & 0xff;
+const _aesExp = new Uint8Array(256);
+const _aesLog = new Uint8Array(256);
+const _aesSbox = new Uint8Array(256);
+const _aesInvSbox = new Uint8Array(256);
+const _aesRcon = new Uint8Array(11);
+{
+let p = 1;
+for (let i = 0; i < 255; i++) {
+_aesExp[i] = p;
+_aesLog[p] = i;
+p ^= _aesXtime(p);
+}
+_aesExp[255] = 1;
+for (let x = 0; x < 256; x++) {
+const q = x ? _aesExp[255 - _aesLog[x]] : 0;
+const s = (q ^ ((q << 1) | (q >>> 7)) ^ ((q << 2) | (q >>> 6)) ^
+((q << 3) | (q >>> 5)) ^ ((q << 4) | (q >>> 4)) ^ 0x63) & 0xff;
+_aesSbox[x] = s;
+_aesInvSbox[s] = x;
+}
+for (let i = 0, r = 1; i < 11; i++, r = _aesXtime(r))
+_aesRcon[i] = r;
+}
+function _aesGmul(a, b) {
+if (!a || !b) return 0;
+let s = _aesLog[a] + _aesLog[b];
+if (s >= 255) s -= 255;
+return _aesExp[s];
+}
+function _aesExpand(key) {
+const nk = key.length >> 2;
+if (nk !== 4 && nk !== 6 && nk !== 8)
+throw cryptoError('invalid AES key length', 'DataError');
+const nr = nk + 6;
+const rk = new Uint8Array(16 * (nr + 1));
+rk.set(key);
+for (let i = nk, total = 4 * (nr + 1); i < total; i++) {
+let o = (i - 1) * 4;
+let t0 = rk[o], t1 = rk[o + 1], t2 = rk[o + 2], t3 = rk[o + 3];
+if (i % nk === 0) {
+const tmp = t0;
+t0 = _aesSbox[t1] ^ _aesRcon[(i / nk) - 1];
+t1 = _aesSbox[t2];
+t2 = _aesSbox[t3];
+t3 = _aesSbox[tmp];
+} else if (nk > 6 && i % nk === 4) {
+t0 = _aesSbox[t0]; t1 = _aesSbox[t1];
+t2 = _aesSbox[t2]; t3 = _aesSbox[t3];
+}
+const prev = (i - nk) * 4, cur = i * 4;
+rk[cur] = rk[prev] ^ t0;
+rk[cur + 1] = rk[prev + 1] ^ t1;
+rk[cur + 2] = rk[prev + 2] ^ t2;
+rk[cur + 3] = rk[prev + 3] ^ t3;
+}
+return { rk, nr };
+}
+function _aesEncBlock(rk, nr, inp, out) {
+for (let i = 0; i < 16; i++) out[i] = inp[i] ^ rk[i];
+for (let r = 1; r <= nr; r++) {
+for (let i = 0; i < 16; i++) out[i] = _aesSbox[out[i]];
+let t = out[1]; out[1] = out[5]; out[5] = out[9]; out[9] = out[13]; out[13] = t;
+t = out[2]; out[2] = out[10]; out[10] = t;
+t = out[6]; out[6] = out[14]; out[14] = t;
+t = out[15]; out[15] = out[11]; out[11] = out[7]; out[7] = out[3]; out[3] = t;
+if (r < nr) {
+for (let c = 0; c < 16; c += 4) {
+const a0 = out[c], a1 = out[c + 1], a2 = out[c + 2], a3 = out[c + 3];
+const x = a0 ^ a1 ^ a2 ^ a3;
+out[c] = a0 ^ x ^ _aesXtime(a0 ^ a1);
+out[c + 1] = a1 ^ x ^ _aesXtime(a1 ^ a2);
+out[c + 2] = a2 ^ x ^ _aesXtime(a2 ^ a3);
+out[c + 3] = a3 ^ x ^ _aesXtime(a3 ^ a0);
+}
+}
+const ro = r * 16;
+for (let i = 0; i < 16; i++) out[i] ^= rk[ro + i];
+}
+return out;
+}
+function _aesDecBlock(rk, nr, inp, out) {
+const r0 = nr * 16;
+for (let i = 0; i < 16; i++) out[i] = inp[i] ^ rk[r0 + i];
+for (let r = nr - 1; r >= 0; r--) {
+let t = out[13]; out[13] = out[9]; out[9] = out[5]; out[5] = out[1]; out[1] = t;
+t = out[2]; out[2] = out[10]; out[10] = t;
+t = out[6]; out[6] = out[14]; out[14] = t;
+t = out[3]; out[3] = out[7]; out[7] = out[11]; out[11] = out[15]; out[15] = t;
+for (let i = 0; i < 16; i++) out[i] = _aesInvSbox[out[i]];
+const ro = r * 16;
+for (let i = 0; i < 16; i++) out[i] ^= rk[ro + i];
+if (r > 0) {
+for (let c = 0; c < 16; c += 4) {
+const a0 = out[c], a1 = out[c + 1], a2 = out[c + 2], a3 = out[c + 3];
+out[c] = _aesGmul(a0, 14) ^ _aesGmul(a1, 11) ^ _aesGmul(a2, 13) ^ _aesGmul(a3, 9);
+out[c + 1] = _aesGmul(a0, 9) ^ _aesGmul(a1, 14) ^ _aesGmul(a2, 11) ^ _aesGmul(a3, 13);
+out[c + 2] = _aesGmul(a0, 13) ^ _aesGmul(a1, 9) ^ _aesGmul(a2, 14) ^ _aesGmul(a3, 11);
+out[c + 3] = _aesGmul(a0, 11) ^ _aesGmul(a1, 13) ^ _aesGmul(a2, 9) ^ _aesGmul(a3, 14);
+}
+}
+}
+return out;
+}
+function _aesCtr(keyBytes, alg, data) {
+const ctrSrc = bytesOf(alg.counter, 'AES-CTR');
+const lenBits = +alg.length;
+if (ctrSrc.length !== 16 || !Number.isInteger(lenBits) || lenBits < 1 || lenBits > 128)
+throw cryptoError('invalid AES-CTR parameters', 'OperationError');
+const { rk, nr } = _aesExpand(keyBytes);
+const ctr = new Uint8Array(ctrSrc);
+const ks = new Uint8Array(16);
+const out = new Uint8Array(data.length);
+const fullBytes = lenBits >> 3;
+const remBits = lenBits & 7;
+const remMask = (1 << remBits) - 1;
+for (let off = 0; off < data.length; off += 16) {
+_aesEncBlock(rk, nr, ctr, ks);
+const n = Math.min(16, data.length - off);
+for (let i = 0; i < n; i++) out[off + i] = data[off + i] ^ ks[i];
+let carry = 1;
+for (let i = 15; i >= 16 - fullBytes && carry; i--) {
+const s = ctr[i] + carry;
+ctr[i] = s & 0xff;
+carry = s >> 8;
+}
+if (remBits && carry) {
+const idx = 15 - fullBytes;
+ctr[idx] = (ctr[idx] & ~remMask) | ((ctr[idx] + carry) & remMask);
+}
+}
+return out.buffer;
+}
+function _aesCbc(keyBytes, alg, data, isDec) {
+const iv = bytesOf(alg.iv, 'AES-CBC');
+if (iv.length !== 16)
+throw cryptoError('invalid AES-CBC iv length', 'OperationError');
+const { rk, nr } = _aesExpand(keyBytes);
+const blk = new Uint8Array(16);
+if (!isDec) {
+const pad = 16 - (data.length % 16);
+const total = data.length + pad;
+const out = new Uint8Array(total);
+let prev = iv;
+for (let off = 0; off < total; off += 16) {
+for (let i = 0; i < 16; i++) {
+const b = (off + i < data.length) ? data[off + i] : pad;
+blk[i] = b ^ prev[i];
+}
+const dst = out.subarray(off, off + 16);
+_aesEncBlock(rk, nr, blk, dst);
+prev = dst;
+}
+return out.buffer;
+}
+if (data.length < 16 || (data.length % 16) !== 0)
+throw cryptoError('invalid AES-CBC ciphertext length', 'OperationError');
+const out = new Uint8Array(data.length);
+let prev = iv;
+for (let off = 0; off < data.length; off += 16) {
+const cur = data.subarray(off, off + 16);
+_aesDecBlock(rk, nr, cur, blk);
+for (let i = 0; i < 16; i++) out[off + i] = blk[i] ^ prev[i];
+prev = cur;
+}
+const pad = out[out.length - 1];
+if (pad < 1 || pad > 16)
+throw cryptoError('AES-CBC bad padding', 'OperationError');
+for (let i = out.length - pad; i < out.length; i++)
+if (out[i] !== pad)
+throw cryptoError('AES-CBC bad padding', 'OperationError');
+return out.slice(0, out.length - pad).buffer;
+}
+function _ghashMul(x, y) {
+const z = new Uint8Array(16);
+const v = new Uint8Array(y);
+for (let i = 0; i < 128; i++) {
+if (x[i >> 3] & (0x80 >> (i & 7)))
+for (let j = 0; j < 16; j++) z[j] ^= v[j];
+const lsb = v[15] & 1;
+for (let j = 15; j > 0; j--) v[j] = (v[j] >>> 1) | ((v[j - 1] & 1) << 7);
+v[0] >>>= 1;
+if (lsb) v[0] ^= 0xe1;
+}
+return z;
+}
+function _ghash(h, aad, ct) {
+let y = new Uint8Array(16);
+const feed = (buf) => {
+for (let off = 0; off < buf.length; off += 16) {
+const n = Math.min(16, buf.length - off);
+for (let i = 0; i < n; i++) y[i] ^= buf[off + i];
+y = _ghashMul(y, h);
+}
+};
+feed(aad);
+feed(ct);
+const lenBlk = new Uint8Array(16);
+const put64 = (off, bits) => {
+const hi = Math.floor(bits / 0x100000000) >>> 0;
+const lo = bits >>> 0;
+lenBlk[off] = (hi >>> 24) & 0xff; lenBlk[off + 1] = (hi >>> 16) & 0xff;
+lenBlk[off + 2] = (hi >>> 8) & 0xff; lenBlk[off + 3] = hi & 0xff;
+lenBlk[off + 4] = (lo >>> 24) & 0xff; lenBlk[off + 5] = (lo >>> 16) & 0xff;
+lenBlk[off + 6] = (lo >>> 8) & 0xff; lenBlk[off + 7] = lo & 0xff;
+};
+put64(0, aad.length * 8);
+put64(8, ct.length * 8);
+for (let i = 0; i < 16; i++) y[i] ^= lenBlk[i];
+return _ghashMul(y, h);
+}
+function _gcmInc32(cb) {
+let c = 1;
+for (let i = 15; i >= 12 && c; i--) {
+const s = cb[i] + c;
+cb[i] = s & 0xff;
+c = s >> 8;
+}
+}
+function _aesGcm(keyBytes, alg, data, isDec) {
+const iv = bytesOf(alg.iv, 'AES-GCM');
+if (!iv.length)
+throw cryptoError('invalid AES-GCM iv', 'OperationError');
+const tagBits = alg.tagLength === undefined ? 128 : +alg.tagLength;
+if (![32, 64, 96, 104, 112, 120, 128].includes(tagBits))
+throw cryptoError('invalid AES-GCM tagLength', 'OperationError');
+const tagBytes = tagBits >> 3;
+const aad = alg.additionalData !== undefined ? bytesOf(alg.additionalData, 'AES-GCM') : new Uint8Array(0);
+const { rk, nr } = _aesExpand(keyBytes);
+const h = _aesEncBlock(rk, nr, new Uint8Array(16), new Uint8Array(16));
+let j0;
+if (iv.length === 12) {
+j0 = new Uint8Array(16);
+j0.set(iv, 0);
+j0[15] = 1;
+} else {
+j0 = _ghash(h, new Uint8Array(0), iv);
+}
+const bodyLen = isDec ? data.length - tagBytes : data.length;
+if (bodyLen < 0)
+throw cryptoError('AES-GCM ciphertext too short', 'OperationError');
+const bodyIn = isDec ? data.subarray(0, bodyLen) : data;
+const bodyOut = new Uint8Array(bodyLen);
+const cb = new Uint8Array(j0);
+const ks = new Uint8Array(16);
+for (let off = 0; off < bodyLen; off += 16) {
+_gcmInc32(cb);
+_aesEncBlock(rk, nr, cb, ks);
+const n = Math.min(16, bodyLen - off);
+for (let i = 0; i < n; i++) bodyOut[off + i] = bodyIn[off + i] ^ ks[i];
+}
+const s = _ghash(h, aad, isDec ? bodyIn : bodyOut);
+const tagMask = _aesEncBlock(rk, nr, j0, new Uint8Array(16));
+for (let i = 0; i < 16; i++) s[i] ^= tagMask[i];
+if (isDec) {
+let diff = 0;
+for (let i = 0; i < tagBytes; i++) diff |= s[i] ^ data[bodyLen + i];
+if (diff !== 0)
+throw cryptoError('AES-GCM authentication failed', 'OperationError');
+return bodyOut.buffer;
+}
+const res = new Uint8Array(bodyLen + tagBytes);
+res.set(bodyOut, 0);
+res.set(s.subarray(0, tagBytes), bodyLen);
+return res.buffer;
+}
+function _aesCipher(alg, key, data, isDec) {
+const name = algName(alg);
+const k = keyFor(key, name, isDec ? 'decrypt' : 'encrypt');
+const bytes = bytesOf(data, isDec ? 'decrypt' : 'encrypt');
+if (name === 'AES-CTR') return _aesCtr(k.bytes, alg, bytes);
+if (name === 'AES-CBC') return _aesCbc(k.bytes, alg, bytes, isDec);
+if (name === 'AES-GCM') return _aesGcm(k.bytes, alg, bytes, isDec);
+throw cryptoError(name + ' is not supported', 'NotSupportedError');
+}
+
+subtle.encrypt = promised((alg, key, data) => _aesCipher(alg, key, data, false));
+subtle.decrypt = promised((alg, key, data) => _aesCipher(alg, key, data, true));
+subtle.generateKey = promised((alg, extractable, usages) => {
+const name = algName(alg);
+if (name === 'AES-CTR' || name === 'AES-CBC' || name === 'AES-GCM') {
+const bits = +alg.length;
+if (bits !== 128 && bits !== 192 && bits !== 256)
+throw cryptoError('invalid AES key length', 'OperationError');
+const raw = new Uint8Array(bits >> 3);
+crypto.getRandomValues(raw);
+return newKey(alg, raw, extractable, usages);
+}
+if (name === 'HMAC') {
+const h = hashOf(alg.hash);
+const bits = +alg.length || (/^SHA-(384|512)$/.test(h) ? 1024 : 512);
+const raw = new Uint8Array(Math.ceil(bits / 8));
+crypto.getRandomValues(raw);
+return newKey(alg, raw, extractable, usages);
+}
+throw cryptoError('generateKey: ' + name + ' is not supported', 'NotSupportedError');
+});
+for (const k of ['wrapKey', 'unwrapKey'])
+subtle[k] = () => Promise.reject(cryptoError(k + ' is not ' +
+'supported', 'NotSupportedError'));
 crypto.subtle = subtle;
 
 /*
@@ -8761,8 +9306,12 @@ class Worker extends EventTarget {
 			return r.text();
 		}).then((t) => api.workerRun(id, t), fail);
 	}
-	postMessage(data) {
-		api.workerPost(this._id, data);
+	postMessage(data, transfer) {
+		const xfer = unwrapTransfer(transfer);
+		const portMap = new Map();
+		const pids = extractTransferPorts(xfer, true, portMap);
+		const payload = encodeTransferData(data, portMap);
+		api.workerPost(this._id, payload, pids);
 	}
 	terminate() {
 		api.workerStop(this._id);
@@ -8787,15 +9336,28 @@ handlerProps(WebSocket.prototype, ['open', 'message', 'error', 'close']);
 handlerProps(Worker.prototype, ['message', 'error', 'messageerror']);
 /* script.c: worker id's message or error for the page; id 0, the
  * page's message in a worker */
-api.workerEvent = function (id, type, data) {
+api.workerEvent = function (id, type, data, portIds) {
 	const t = id ? workerObjs.get(id) : g;
 	if (!t)
 		return;
-	if (type === 'message')
-		dispatch(t, new MessageEvent('message', { data }));
-	else
+	if (type === 'message') {
+		const ports = [];
+		const byId = new Map();
+		if (portIds && portIds.length) {
+			for (const pid of portIds) {
+				const p = new MessagePort();
+				p._xid = pid;
+				localPorts.set(pid, p);
+				ports.push(p);
+				byId.set(pid, p);
+			}
+		}
+		data = decodeTransferData(data, byId);
+		dispatch(t, new MessageEvent('message', { data, ports }));
+	} else {
 		dispatch(t, new ErrorEvent('error', { message: String(data),
 			cancelable: true }));
+	}
 };
 
 const CSS = {
@@ -9275,6 +9837,623 @@ const cookieStore = {
 };
 
 /* Globals */
+
+/* BroadcastChannel (in-context pub-sub) */
+function _bindOn(proto, names) {
+for (const name of names) {
+const k = '_on_' + name;
+Object.defineProperty(proto, 'on' + name, {
+get() { return this[k] || null; },
+set(fn) {
+if (this[k]) this.removeEventListener(name, this[k]);
+this[k] = typeof fn === 'function' ? fn : null;
+if (this[k]) this.addEventListener(name, this[k]);
+},
+configurable: true,
+});
+}
+}
+
+class DOMStringList extends Array {
+contains(s) { return this.includes(String(s)); }
+item(i) { return (i >= 0 && i < this.length) ? this[i] : null; }
+}
+
+const _bcChannels = new Map();
+class BroadcastChannel extends EventTarget {
+constructor(name) {
+super();
+this.name = String(name);
+this._closed = false;
+let set = _bcChannels.get(this.name);
+if (!set) {
+set = new Set();
+_bcChannels.set(this.name, set);
+}
+set.add(this);
+}
+postMessage(data) {
+if (this._closed)
+throw new DOMException('BroadcastChannel is closed', 'InvalidStateError');
+const set = _bcChannels.get(this.name);
+if (!set) return;
+for (const peer of set) {
+if (peer === this || peer._closed) continue;
+addTimer(() => {
+if (peer._closed) return;
+dispatch(peer, new MessageEvent('message', {
+data,
+origin: (typeof location !== 'undefined' && location.origin) || '',
+}));
+}, 0, [], false);
+}
+}
+close() {
+if (this._closed) return;
+this._closed = true;
+const set = _bcChannels.get(this.name);
+if (set) {
+set.delete(this);
+if (!set.size) _bcChannels.delete(this.name);
+}
+}
+}
+_bindOn(BroadcastChannel.prototype, ['message', 'messageerror']);
+
+/* In-memory async IndexedDB */
+const _idbDbs = new Map();
+function _idbClone(v) {
+if (v === undefined || v === null || typeof v !== 'object') return v;
+try { return api.cloneValue(v); } catch (_) {}
+if (v instanceof Date) return new Date(v.getTime());
+if (v instanceof Uint8Array) return new Uint8Array(v);
+if (v instanceof ArrayBuffer) return v.slice(0);
+if (ArrayBuffer.isView(v)) return new v.constructor(v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength));
+if (Array.isArray(v)) return v.map(_idbClone);
+const o = {};
+for (const k of Object.keys(v)) o[k] = _idbClone(v[k]);
+return o;
+}
+function _idbKey(k) {
+if (Array.isArray(k)) return 'a:' + JSON.stringify(k.map(_idbKey));
+if (k instanceof Date) return 'd:' + k.getTime();
+return typeof k + ':' + String(k);
+}
+function _idbCmp(a, b) {
+if (typeof a === 'number' && typeof b === 'number') return a < b ? -1 : a > b ? 1 : 0;
+if (typeof a === 'string' && typeof b === 'string') return a < b ? -1 : a > b ? 1 : 0;
+const ka = _idbKey(a), kb = _idbKey(b);
+return ka < kb ? -1 : ka > kb ? 1 : 0;
+}
+function _idbInRange(k, r) {
+if (!r) return true;
+if (!(r instanceof IDBKeyRange)) return _idbCmp(k, r) === 0;
+if (r.lower !== undefined) {
+const c = _idbCmp(k, r.lower);
+if (c < 0 || (c === 0 && r.lowerOpen)) return false;
+}
+if (r.upper !== undefined) {
+const c = _idbCmp(k, r.upper);
+if (c > 0 || (c === 0 && r.upperOpen)) return false;
+}
+return true;
+}
+
+class IDBKeyRange {
+constructor(lower, upper, lowerOpen, upperOpen) {
+this.lower = lower;
+this.upper = upper;
+this.lowerOpen = !!lowerOpen;
+this.upperOpen = !!upperOpen;
+}
+includes(k) { return _idbInRange(k, this); }
+static only(v) { return new IDBKeyRange(v, v, false, false); }
+static lowerBound(v, open) { return new IDBKeyRange(v, undefined, !!open, true); }
+static upperBound(v, open) { return new IDBKeyRange(undefined, v, true, !!open); }
+static bound(l, u, lo, uo) { return new IDBKeyRange(l, u, !!lo, !!uo); }
+}
+
+class IDBRequest extends EventTarget {
+constructor(source, tx) {
+super();
+this.source = source || null;
+this.transaction = tx || null;
+this.result = undefined;
+this.error = null;
+this.readyState = 'pending';
+}
+_resolve(val) {
+this.result = val;
+this.readyState = 'done';
+addTimer(() => dispatch(this, new Event('success')), 0, [], false);
+}
+_reject(err) {
+this.error = err instanceof Error ? err : new DOMException(String(err || 'IDBError'), 'AbortError');
+this.readyState = 'done';
+addTimer(() => dispatch(this, new Event('error')), 0, [], false);
+}
+}
+_bindOn(IDBRequest.prototype, ['success', 'error']);
+
+class IDBOpenDBRequest extends IDBRequest {
+constructor(db) {
+super(null, null);
+this._db = db;
+}
+}
+_bindOn(IDBOpenDBRequest.prototype, ['upgradeneeded', 'blocked']);
+
+class IDBObjectStore {
+constructor(name, tx, storeRec) {
+this.name = String(name);
+this.transaction = tx;
+this._rec = storeRec;
+this.keyPath = storeRec.keyPath;
+this.autoIncrement = !!storeRec.autoIncrement;
+this.indexNames = new DOMStringList(...Array.from(storeRec.indexes.keys()));
+}
+_extractKey(val, key) {
+if (key !== undefined && key !== null) return key;
+if (this.keyPath && val && typeof val === 'object') {
+let cur = val;
+for (const p of String(this.keyPath).split('.')) {
+if (!cur || typeof cur !== 'object') return undefined;
+cur = cur[p];
+}
+return cur;
+}
+if (this.autoIncrement) return ++this._rec.seq;
+return undefined;
+}
+_setKey(val, key) {
+if (this.keyPath && val && typeof val === 'object' && !ArrayBuffer.isView(val) && !(val instanceof ArrayBuffer)) {
+const parts = String(this.keyPath).split('.');
+let cur = val;
+for (let i = 0; i < parts.length - 1; i++) {
+if (!cur[parts[i]] || typeof cur[parts[i]] !== 'object') cur[parts[i]] = {};
+cur = cur[parts[i]];
+}
+cur[parts[parts.length - 1]] = key;
+}
+}
+_req(fn) {
+const req = new IDBRequest(this, this.transaction);
+this.transaction._pending++;
+addTimer(() => {
+try { req._resolve(fn()); } catch (e) { req._reject(e); }
+this.transaction._finishOne();
+}, 0, [], false);
+return req;
+}
+put(val, key) {
+return this._req(() => {
+let k = this._extractKey(val, key);
+if (k === undefined && this.autoIncrement) k = ++this._rec.seq;
+if (k === undefined) throw new DOMException('DataError', 'DataError');
+this._setKey(val, k);
+this._rec.entries.set(_idbKey(k), { key: _idbClone(k), value: _idbClone(val) });
+return _idbClone(k);
+});
+}
+add(val, key) {
+return this._req(() => {
+let k = this._extractKey(val, key);
+if (k === undefined && this.autoIncrement) k = ++this._rec.seq;
+if (k === undefined) throw new DOMException('DataError', 'DataError');
+const kk = _idbKey(k);
+if (this._rec.entries.has(kk)) throw new DOMException('Key already exists', 'ConstraintError');
+this._setKey(val, k);
+this._rec.entries.set(kk, { key: _idbClone(k), value: _idbClone(val) });
+return _idbClone(k);
+});
+}
+get(query) {
+return this._req(() => {
+if (query instanceof IDBKeyRange) {
+for (const ent of this._rec.entries.values())
+if (_idbInRange(ent.key, query)) return _idbClone(ent.value);
+return undefined;
+}
+const hit = this._rec.entries.get(_idbKey(query));
+return hit ? _idbClone(hit.value) : undefined;
+});
+}
+getKey(query) {
+return this._req(() => {
+if (query instanceof IDBKeyRange) {
+for (const ent of this._rec.entries.values())
+if (_idbInRange(ent.key, query)) return _idbClone(ent.key);
+return undefined;
+}
+const hit = this._rec.entries.get(_idbKey(query));
+return hit ? _idbClone(hit.key) : undefined;
+});
+}
+getAll(query, count) {
+return this._req(() => {
+const out = [];
+for (const ent of this._rec.entries.values()) {
+if (query !== undefined && query !== null && !_idbInRange(ent.key, query)) continue;
+out.push(_idbClone(ent.value));
+if (count && out.length >= count) break;
+}
+return out;
+});
+}
+getAllKeys(query, count) {
+return this._req(() => {
+const out = [];
+for (const ent of this._rec.entries.values()) {
+if (query !== undefined && query !== null && !_idbInRange(ent.key, query)) continue;
+out.push(_idbClone(ent.key));
+if (count && out.length >= count) break;
+}
+return out;
+});
+}
+delete(query) {
+return this._req(() => {
+if (query instanceof IDBKeyRange) {
+for (const [kk, ent] of Array.from(this._rec.entries.entries()))
+if (_idbInRange(ent.key, query)) this._rec.entries.delete(kk);
+} else {
+this._rec.entries.delete(_idbKey(query));
+}
+return undefined;
+});
+}
+clear() { return this._req(() => { this._rec.entries.clear(); return undefined; }); }
+count(query) {
+return this._req(() => {
+if (query === undefined || query === null) return this._rec.entries.size;
+let c = 0;
+for (const ent of this._rec.entries.values()) if (_idbInRange(ent.key, query)) c++;
+return c;
+});
+}
+openCursor(query, direction) {
+const req = new IDBRequest(this, this.transaction);
+const dir = direction || 'next';
+const items = [];
+for (const ent of this._rec.entries.values()) {
+if (query !== undefined && query !== null && !_idbInRange(ent.key, query)) continue;
+items.push(ent);
+}
+items.sort((a, b) => _idbCmp(a.key, b.key));
+if (dir === 'prev' || dir === 'prevunique') items.reverse();
+let pos = 0;
+const store = this;
+this.transaction._pending++;
+const step = () => {
+if (pos >= items.length) {
+req.result = null;
+req.readyState = 'done';
+dispatch(req, new Event('success'));
+store.transaction._finishOne();
+return;
+}
+const ent = items[pos];
+req.result = {
+source: store,
+direction: dir,
+key: _idbClone(ent.key),
+primaryKey: _idbClone(ent.key),
+value: _idbClone(ent.value),
+continue() { pos++; addTimer(step, 0, [], false); },
+advance(n) { pos += Math.max(1, n | 0); addTimer(step, 0, [], false); },
+delete() { return store.delete(ent.key); },
+update(v) { return store.put(v, ent.key); },
+};
+req.readyState = 'done';
+dispatch(req, new Event('success'));
+};
+addTimer(step, 0, [], false);
+return req;
+}
+openKeyCursor(query, direction) { return this.openCursor(query, direction); }
+createIndex(name, keyPath, opts) {
+const n = String(name);
+this._rec.indexes.set(n, { name: n, keyPath, opts: opts || {} });
+this.indexNames = new DOMStringList(...Array.from(this._rec.indexes.keys()));
+return { name: n, keyPath };
+}
+index(name) {
+const idx = this._rec.indexes.get(String(name));
+if (!idx) throw new DOMException('NotFoundError', 'NotFoundError');
+const rec = this._rec, kp = idx.keyPath;
+const readField = (v) => {
+if (!kp || !v || typeof v !== 'object') return undefined;
+let cur = v;
+for (const p of String(kp).split('.')) {
+if (!cur || typeof cur !== 'object') return undefined;
+cur = cur[p];
+}
+return cur;
+};
+return {
+name: idx.name,
+keyPath: kp,
+get: (k) => this._req(() => {
+for (const ent of rec.entries.values())
+if (_idbInRange(readField(ent.value), k)) return _idbClone(ent.value);
+return undefined;
+}),
+getAll: (k, cnt) => this._req(() => {
+const out = [];
+for (const ent of rec.entries.values()) {
+if (k === undefined || k === null || _idbInRange(readField(ent.value), k)) {
+out.push(_idbClone(ent.value));
+if (cnt && out.length >= cnt) break;
+}
+}
+return out;
+}),
+};
+}
+}
+
+class IDBTransaction extends EventTarget {
+constructor(db, names, mode) {
+super();
+this.db = db;
+this.mode = mode || 'readonly';
+this.objectStoreNames = new DOMStringList(...(Array.isArray(names) ? names : [names]).map(String));
+this.error = null;
+this._pending = 0;
+this._doneScheduled = false;
+}
+objectStore(name) {
+const s = String(name);
+const rec = this.db._stores.get(s);
+if (!rec) throw new DOMException('NotFoundError', 'NotFoundError');
+return new IDBObjectStore(s, this, rec);
+}
+abort() { addTimer(() => dispatch(this, new Event('abort')), 0, [], false); }
+_finishOne() {
+if (this._pending > 0) this._pending--;
+if (this._pending === 0 && !this._doneScheduled) {
+this._doneScheduled = true;
+addTimer(() => dispatch(this, new Event('complete')), 0, [], false);
+}
+}
+}
+_bindOn(IDBTransaction.prototype, ['complete', 'error', 'abort']);
+
+class IDBDatabase extends EventTarget {
+constructor(name, version) {
+super();
+this.name = String(name);
+this.version = version || 1;
+this._stores = new Map();
+this.objectStoreNames = new DOMStringList();
+}
+_syncNames() {
+this.objectStoreNames = new DOMStringList(...Array.from(this._stores.keys()));
+}
+createObjectStore(name, opts) {
+const n = String(name);
+let rec = this._stores.get(n);
+if (!rec) {
+rec = {
+name: n,
+keyPath: opts && opts.keyPath !== undefined ? opts.keyPath : null,
+autoIncrement: !!(opts && opts.autoIncrement),
+entries: new Map(),
+indexes: new Map(),
+seq: 0,
+};
+this._stores.set(n, rec);
+this._syncNames();
+}
+return new IDBObjectStore(n, this._upgradeTx || new IDBTransaction(this, [n], 'versionchange'), rec);
+}
+deleteObjectStore(name) { this._stores.delete(String(name)); this._syncNames(); }
+transaction(storeNames, mode) { return new IDBTransaction(this, storeNames, mode || 'readonly'); }
+close() {}
+}
+_bindOn(IDBDatabase.prototype, ['close', 'error', 'versionchange', 'abort']);
+
+class IDBFactory {
+open(name, version) {
+const key = String(name);
+let db = _idbDbs.get(key);
+const oldVer = db ? db.version : 0;
+const newVer = version !== undefined ? Math.max(1, Number(version) || 1) : (oldVer || 1);
+const needUpgrade = !db || newVer > oldVer;
+if (!db) {
+db = new IDBDatabase(key, newVer);
+_idbDbs.set(key, db);
+} else if (needUpgrade) {
+db.version = newVer;
+}
+const req = new IDBOpenDBRequest(db);
+addTimer(() => {
+if (needUpgrade) {
+const utx = new IDBTransaction(db, Array.from(db._stores.keys()), 'versionchange');
+db._upgradeTx = utx;
+req.result = db;
+req.transaction = utx;
+req.readyState = 'done';
+const uev = new Event('upgradeneeded');
+uev.oldVersion = oldVer;
+uev.newVersion = newVer;
+dispatch(req, uev);
+db._upgradeTx = null;
+req.transaction = null;
+}
+req._resolve(db);
+}, 0, [], false);
+return req;
+}
+deleteDatabase(name) {
+_idbDbs.delete(String(name));
+const req = new IDBRequest(null, null);
+addTimer(() => req._resolve(undefined), 0, [], false);
+return req;
+}
+databases() {
+return Promise.resolve(Array.from(_idbDbs.values()).map((d) => ({ name: d.name, version: d.version })));
+}
+cmp(a, b) { return _idbCmp(a, b); }
+}
+const indexedDB = new IDBFactory();
+
+
+/* In-memory Cache API (Cache & CacheStorage) */
+function _cacheUrl(req, ignoreSearch) {
+const raw = (req && typeof req === 'object' && 'url' in req) ? String(req.url) : String(req);
+let u;
+try {
+u = new URL(raw, (typeof location !== 'undefined' && location.href) ? location.href : href);
+} catch (_) {
+return raw;
+}
+if (ignoreSearch) u.search = '';
+u.hash = '';
+return u.href;
+}
+
+class Cache {
+constructor(name) {
+this._name = String(name);
+this._entries = new Map();
+}
+_makeResponse(ent) {
+const h = new Headers();
+for (const [k, v] of ent.headers) {
+try { h.append(k, v); } catch (_) {}
+}
+return new Response(ent.body.slice(0), {
+status: ent.status,
+statusText: ent.statusText,
+headers: h,
+});
+}
+put(request, response) {
+const key = _cacheUrl(request, false);
+const hdrs = [];
+if (response && response.headers) {
+if (typeof response.headers.forEach === 'function') {
+response.headers.forEach((v, k) => hdrs.push([String(k), String(v)]));
+} else if (typeof response.headers.entries === 'function') {
+for (const [k, v] of response.headers.entries())
+hdrs.push([String(k), String(v)]);
+}
+}
+const srcRes = (response && typeof response.clone === 'function') ? response.clone() : response;
+const pBuf = (srcRes && typeof srcRes.arrayBuffer === 'function') ?
+srcRes.arrayBuffer() : Promise.resolve(new ArrayBuffer(0));
+return Promise.resolve(pBuf).then((buf) => {
+const bytes = buf instanceof ArrayBuffer ? buf.slice(0) :
+(ArrayBuffer.isView(buf) ?
+buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) :
+new ArrayBuffer(0));
+this._entries.set(key, {
+url: key,
+status: (response && typeof response.status === 'number') ? response.status : 200,
+statusText: (response && typeof response.statusText === 'string') ? response.statusText : 'OK',
+headers: hdrs,
+body: bytes,
+});
+});
+}
+add(request) {
+return fetch(request).then((res) => {
+if (!res.ok) throw new TypeError('Cache.add failed: HTTP ' + res.status);
+return this.put(request, res);
+});
+}
+addAll(requests) {
+return Promise.all(Array.from(requests || [], (r) => this.add(r))).then(() => undefined);
+}
+match(request, opts) {
+const ignoreSearch = !!(opts && opts.ignoreSearch);
+const key = _cacheUrl(request, ignoreSearch);
+if (!ignoreSearch) {
+const ent = this._entries.get(key);
+return Promise.resolve(ent ? this._makeResponse(ent) : undefined);
+}
+for (const [k, ent] of this._entries.entries()) {
+if (_cacheUrl(k, true) === key)
+return Promise.resolve(this._makeResponse(ent));
+}
+return Promise.resolve(undefined);
+}
+matchAll(request, opts) {
+const out = [];
+if (request === undefined) {
+for (const ent of this._entries.values()) out.push(this._makeResponse(ent));
+return Promise.resolve(out);
+}
+const ignoreSearch = !!(opts && opts.ignoreSearch);
+const key = _cacheUrl(request, ignoreSearch);
+for (const [k, ent] of this._entries.entries()) {
+if ((ignoreSearch ? _cacheUrl(k, true) : k) === key)
+out.push(this._makeResponse(ent));
+}
+return Promise.resolve(out);
+}
+delete(request, opts) {
+const ignoreSearch = !!(opts && opts.ignoreSearch);
+const key = _cacheUrl(request, ignoreSearch);
+if (!ignoreSearch)
+return Promise.resolve(this._entries.delete(key));
+let deleted = false;
+for (const k of Array.from(this._entries.keys())) {
+if (_cacheUrl(k, true) === key) {
+this._entries.delete(k);
+deleted = true;
+}
+}
+return Promise.resolve(deleted);
+}
+keys(request, opts) {
+const out = [];
+if (request === undefined) {
+for (const k of this._entries.keys()) out.push(new Request(k));
+return Promise.resolve(out);
+}
+const ignoreSearch = !!(opts && opts.ignoreSearch);
+const key = _cacheUrl(request, ignoreSearch);
+for (const k of this._entries.keys()) {
+if ((ignoreSearch ? _cacheUrl(k, true) : k) === key)
+out.push(new Request(k));
+}
+return Promise.resolve(out);
+}
+}
+
+class CacheStorage {
+constructor() {
+this._caches = new Map();
+}
+open(name) {
+const k = String(name);
+let c = this._caches.get(k);
+if (!c) {
+c = new Cache(k);
+this._caches.set(k, c);
+}
+return Promise.resolve(c);
+}
+has(name) { return Promise.resolve(this._caches.has(String(name))); }
+delete(name) { return Promise.resolve(this._caches.delete(String(name))); }
+keys() { return Promise.resolve(Array.from(this._caches.keys())); }
+match(request, opts) {
+if (opts && opts.cacheName) {
+const c = this._caches.get(String(opts.cacheName));
+return c ? c.match(request, opts) : Promise.resolve(undefined);
+}
+const list = Array.from(this._caches.values());
+const step = (i) => {
+if (i >= list.length) return Promise.resolve(undefined);
+return list[i].match(request, opts).then((r) => (r !== undefined ? r : step(i + 1)));
+};
+return step(0);
+}
+}
+const caches = new CacheStorage();
+
 const globals = {
 	window: g, self: g,
 	top: topWinId && topWinId !== myWinId ? windowProxyFor(topWinId) : g,
@@ -9304,7 +10483,9 @@ const globals = {
 	DOMTokenList, CSSStyleDeclaration, DOMRect, DOMRectReadOnly,
 	DOMMatrix, DOMMatrixReadOnly, CanvasRenderingContext2D,
 	CanvasGradient, CanvasPattern, Path2D, ImageData, TextMetrics,
-	DOMException, MessageChannel, MessagePort, DOMParser, XMLSerializer,
+	DOMException, MessageChannel, MessagePort, BroadcastChannel, DOMStringList,
+	indexedDB, IDBFactory, IDBDatabase, IDBObjectStore, IDBTransaction,
+	IDBRequest, IDBOpenDBRequest, IDBKeyRange, caches, CacheStorage, Cache, DOMParser, XMLSerializer,
 	TreeWalker, NodeIterator: TreeWalker, Range,
 	NodeList: Array, HTMLCollection: Array, URL, URLSearchParams,
 	TextEncoder, TextDecoder, Blob, File, FileReader, DataTransfer, DragEvent, ClipboardEvent, FormData, Headers, Request,
@@ -9339,7 +10520,7 @@ const globals = {
 			}
 		});
 	},
-	structuredClone: (v) => api.cloneValue(v),
+	structuredClone: (v) => decodeTransferData(api.cloneValue(encodeTransferData(v, null)), null),
 	reportError: report,
 	alert: (m) => api.message(3, str(m === undefined ? '' : m)),
 	confirm: (m) => {
@@ -9466,7 +10647,13 @@ if (api.worker) {
 		self: g, location: wloc, name: '', WorkerGlobalScope,
 		DedicatedWorkerGlobalScope, WorkerLocation,
 		WorkerNavigator: Navigator,
-		postMessage: (data) => api.workerPost(0, data),
+		postMessage: (data, transfer) => {
+			const xfer = unwrapTransfer(transfer);
+			const portMap = new Map();
+			const pids = extractTransferPorts(xfer, true, portMap);
+			const payload = encodeTransferData(data, portMap);
+			api.workerPost(0, payload, pids);
+		},
 		close: () => api.workerStop(0),
 		importScripts: (...urls) => {
 			/* script.c runs them: their text stays there */
@@ -9483,7 +10670,9 @@ if (api.worker) {
 		'isSecureContext', 'crossOriginIsolated', 'origin',
 		'EventTarget', 'Event', 'CustomEvent', 'ErrorEvent', 'CloseEvent',
 		'MessageEvent', 'ProgressEvent', 'DOMException',
-		'MessageChannel', 'MessagePort', 'URL', 'URLSearchParams',
+		'MessageChannel', 'MessagePort', 'BroadcastChannel', 'DOMStringList',
+		'indexedDB', 'IDBFactory', 'IDBDatabase', 'IDBObjectStore', 'IDBTransaction',
+		'IDBRequest', 'IDBOpenDBRequest', 'IDBKeyRange', 'caches', 'CacheStorage', 'Cache', 'URL', 'URLSearchParams',
 		'TextEncoder', 'TextDecoder', 'Blob', 'File', 'FormData',
 		'Headers', 'Request', 'Response', 'ReadableStream', 'WebSocket', 'fetch',
 		'XMLHttpRequest', 'XMLHttpRequestEventTarget',

@@ -108,6 +108,7 @@ struct sctx {
 	int heap_step;
 	/* Web Workers: a page's, and a worker's own (self) */
 	struct wk *workers, *self;
+	struct wport *wports;
 	int next_worker;
 	int closing;		/* the worker called close() */
 	JSValue wevent;		/* api.workerEvent(id, type, data) */
@@ -118,11 +119,27 @@ struct sctx {
 /* Web Workers (see below): their messages, and a worker */
 enum { W_MESSAGE, W_ERROR, W_LOG };
 
+#define MAX_WMSG_PORTS 32
+#define WPORT_BIT 0x40000000u
+
 struct wmsg {
 	struct wmsg *next;
 	int kind, level;	/* W_*; a log's SOIE_MSG_* */
+	int nports;
+	unsigned int ports[MAX_WMSG_PORTS];
 	size_t len;
 	char data[];		/* serialized value, or text */
+};
+
+struct wport {
+	unsigned int id;
+	struct wport *peer;
+	struct sctx *page;
+	struct wk *wk;		/* NULL: owned by page */
+	int transit;
+	int closed;
+	struct wmsg *inbox;
+	struct wport *next;
 };
 
 struct wwsev {
@@ -300,6 +317,38 @@ static void report(struct sctx *c)
 	if (st)
 		JS_FreeCString(c->js, st);
 	JS_FreeValue(c->js, e);
+}
+
+
+static void promise_rejection(JSContext *js, JSValueConst promise,
+	JSValueConst reason, JS_BOOL is_handled, void *opaque)
+{
+	struct sctx *c = opaque;
+	const char *msg = NULL, *stk = NULL;
+	JSValue sv = JS_UNDEFINED;
+	char buf[1024];
+
+	(void)promise;
+	if (is_handled || !c || !c->host)
+		return;
+	msg = JS_ToCString(js, reason);
+	if (JS_IsObject(reason)) {
+		sv = JS_GetPropertyStr(js, reason, "stack");
+		if (JS_IsString(sv))
+			stk = JS_ToCString(js, sv);
+	}
+	if (stk && *stk)
+		snprintf(buf, sizeof(buf), "unhandled rejection: %s\n%s",
+			msg ? msg : "(unknown)", stk);
+	else
+		snprintf(buf, sizeof(buf), "unhandled rejection: %s",
+			msg ? msg : "(unknown)");
+	message(c, SOIE_MSG_ERROR, buf);
+	if (stk)
+		JS_FreeCString(js, stk);
+	JS_FreeValue(js, sv);
+	if (msg)
+		JS_FreeCString(js, msg);
 }
 
 /* After every entry into JS: promise jobs, errors reported. */
@@ -3178,6 +3227,8 @@ static void stop(void *ctx);
 static int tick(void *ctx);
 static void ws_dispatch(struct sctx *c, unsigned int ws_id, int kind,
 	int code, int was_clean, const void *bytes, size_t len);
+static int extract_port_ids(JSContext *js, JSValueConst arr,
+	unsigned int *out, int cap);
 
 /* Append m to *list; jobs_lock held */
 static void wmsg_add(struct wmsg **list, struct wmsg *m)
@@ -3197,6 +3248,7 @@ static struct wmsg *wmsg_text(int kind, int level, const char *text)
 		abort();
 	m->kind = kind;
 	m->level = level;
+	m->nports = 0;
 	m->len = n;
 	memcpy(m->data, text, n + 1);
 	return m;
@@ -3278,6 +3330,7 @@ static struct wmsg *wmsg_value(JSContext *js, JSValueConst v)
 	if (!m)
 		abort();
 	m->kind = W_MESSAGE;
+	m->nports = 0;
 	m->len = len;
 	memcpy(m->data, b, len);
 	js_free(js, b);
@@ -3320,12 +3373,173 @@ static void wk_wait(struct wk *w, int ms)
 	pthread_cond_timedwait(&w->wake, &jobs_lock, &t);
 }
 
+
+static struct sctx *root_page(struct sctx *c)
+{
+	while (c && c->self)
+		c = c->self->page;
+	return c;
+}
+
+static struct wport *wport_find(struct sctx *page, unsigned int id)
+{
+	struct wport *wp;
+
+	for (wp = page ? page->wports : NULL; wp; wp = wp->next)
+		if (wp->id == id)
+			return wp;
+	return NULL;
+}
+
+static void wport_mark_transit(struct sctx *page, const unsigned int *ports,
+	int nports)
+{
+	int i;
+
+	for (i = 0; i < nports; i++) {
+		struct wport *wp;
+
+		if (!(ports[i] & WPORT_BIT))
+			continue;
+		if ((wp = wport_find(page, ports[i])) && !wp->closed) {
+			wp->transit = 1;
+			wp->wk = NULL;
+		}
+	}
+}
+
+static void wport_claim(struct sctx *c, const unsigned int *ports, int nports)
+{
+	struct sctx *page = root_page(c);
+	int i;
+
+	for (i = 0; i < nports; i++) {
+		struct wport *wp;
+
+		if (!(ports[i] & WPORT_BIT))
+			continue;
+		if ((wp = wport_find(page, ports[i])) && !wp->closed) {
+			wp->wk = c->self;
+			wp->transit = 0;
+		}
+	}
+}
+
+static int wport_pending(struct sctx *c)
+{
+	struct sctx *page = root_page(c);
+	struct wport *wp;
+
+	for (wp = page ? page->wports : NULL; wp; wp = wp->next)
+		if (!wp->closed && !wp->transit && wp->wk == c->self && wp->inbox)
+			return 1;
+	return 0;
+}
+
+static JSValue make_port_array(JSContext *js, const unsigned int *ports,
+	int nports)
+{
+	JSValue a;
+	int i;
+
+	if (nports <= 0)
+		return JS_UNDEFINED;
+	a = JS_NewArray(js);
+	for (i = 0; i < nports; i++)
+		JS_SetPropertyUint32(js, a, (uint32_t)i,
+			JS_NewFloat64(js, (double)ports[i]));
+	return a;
+}
+
+static void deliver_wports(struct sctx *c)
+{
+	struct sctx *page = root_page(c);
+	int rounds;
+
+	if (!page || JS_IsUndefined(c->fmessage))
+		return;
+	for (rounds = 0; rounds < 64; rounds++) {
+		struct wport *wp;
+		struct wmsg *in = NULL, *m;
+		unsigned int pid = 0;
+
+		pthread_mutex_lock(&jobs_lock);
+		for (wp = page->wports; wp; wp = wp->next) {
+			if (!wp->closed && !wp->transit && wp->wk == c->self &&
+			    wp->inbox) {
+				in = wp->inbox;
+				wp->inbox = NULL;
+				pid = wp->id;
+				break;
+			}
+		}
+		pthread_mutex_unlock(&jobs_lock);
+		if (!in)
+			break;
+		for (m = in; m && !(c->self && stopped(c->self)) && !c->closing;
+		     m = m->next) {
+			JSValue v, args[6], res;
+			int k;
+
+			if (m->nports > 0) {
+				pthread_mutex_lock(&jobs_lock);
+				wport_claim(c, m->ports, m->nports);
+				pthread_mutex_unlock(&jobs_lock);
+			}
+			v = wmsg_read(c->js, m);
+			if (JS_IsException(v)) {
+				settle(c, v);
+				continue;
+			}
+			args[0] = JS_NewFloat64(c->js, (double)pid);
+			args[1] = JS_NewInt32(c->js, 0);
+			args[2] = JS_NULL;
+			args[3] = JS_NewString(c->js, "");
+			args[4] = v;
+			args[5] = make_port_array(c->js, m->ports, m->nports);
+			res = JS_Call(c->js, c->fmessage, JS_UNDEFINED, 6, args);
+			for (k = 0; k < 6; k++)
+				JS_FreeValue(c->js, args[k]);
+			settle(c, res);
+		}
+		wmsg_free_all(in);
+	}
+}
+
+static void wports_free_wk(struct wk *w)
+{
+	struct sctx *page = w ? root_page(w->page) : NULL;
+	struct wport *wp;
+
+	for (wp = page ? page->wports : NULL; wp; wp = wp->next) {
+		if (wp->wk == w) {
+			wp->closed = 1;
+			wp->transit = 0;
+			wp->wk = NULL;
+			wmsg_free_all(wp->inbox);
+			wp->inbox = NULL;
+		}
+	}
+}
+
+static void wports_free_page(struct sctx *page)
+{
+	struct wport *wp, *next;
+
+	for (wp = page->wports; wp; wp = next) {
+		next = wp->next;
+		wmsg_free_all(wp->inbox);
+		free(wp);
+	}
+	page->wports = NULL;
+}
+
 static void *wk_main(void *arg)
 {
 	struct wk *w = arg;
 	struct sctx *c = ctx_new(NULL, w->url, &w->host, w);
 	struct wmsg *in, *m;
-	JSValue v, args[3];
+	JSValue v, args[4];
 	int d;
 
 	if (!c) {
@@ -3346,6 +3560,11 @@ static void *wk_main(void *arg)
 		w->ws_in = w->ws_tail = NULL;
 		pthread_mutex_unlock(&jobs_lock);
 		for (m = in; m && !stopped(w) && !c->closing; m = m->next) {
+			if (m->nports > 0) {
+				pthread_mutex_lock(&jobs_lock);
+				wport_claim(c, m->ports, m->nports);
+				pthread_mutex_unlock(&jobs_lock);
+			}
 			v = wmsg_read(c->js, m);
 			if (JS_IsException(v)) {
 				settle(c, v);
@@ -3354,9 +3573,11 @@ static void *wk_main(void *arg)
 			args[0] = JS_NewInt32(c->js, 0);
 			args[1] = JS_NewString(c->js, "message");
 			args[2] = v;
-			v = JS_Call(c->js, c->wevent, JS_UNDEFINED, 3, args);
+			args[3] = make_port_array(c->js, m->ports, m->nports);
+			v = JS_Call(c->js, c->wevent, JS_UNDEFINED, 4, args);
 			JS_FreeValue(c->js, args[1]);
 			JS_FreeValue(c->js, args[2]);
+			JS_FreeValue(c->js, args[3]);
 			settle(c, v);
 		}
 		wmsg_free_all(in);
@@ -3364,13 +3585,14 @@ static void *wk_main(void *arg)
 			ws_dispatch(c, we->ws_id, we->kind, we->code,
 				we->was_clean, we->data, we->len);
 		wwsev_free_all(wsin);
+		deliver_wports(c);
 		d = tick(c);
 		pthread_mutex_lock(&jobs_lock);
 		if (stopped(w) || c->closing) {
 			pthread_mutex_unlock(&jobs_lock);
 			break;
 		}
-		if (!w->in && !w->ws_in && !c->done && d != 0)
+		if (!w->in && !w->ws_in && !wport_pending(c) && !c->done && d != 0)
 			wk_wait(w, d);
 		pthread_mutex_unlock(&jobs_lock);
 	}
@@ -3379,6 +3601,7 @@ static void *wk_main(void *arg)
 		size_t n, i;
 
 		pthread_mutex_lock(&jobs_lock);
+		wports_free_wk(w);
 		ids = w->ws_ids;
 		n = w->nws;
 		w->ws_ids = NULL;
@@ -3500,6 +3723,8 @@ static JSValue n_worker_post(JSContext *js, JSValueConst this, int argc,
 	struct sctx *c = ctx_of(js);
 	struct wk *w = NULL;
 	struct wmsg *m;
+	unsigned int ports[MAX_WMSG_PORTS];
+	int nports = 0;
 	int32_t id = 0;
 
 	(void)this;
@@ -3507,16 +3732,25 @@ static JSValue n_worker_post(JSContext *js, JSValueConst this, int argc,
 		return JS_EXCEPTION;
 	if (id ? !(w = worker_of(c, id)) : !c->self)
 		return JS_UNDEFINED;
+	if (argc > 2)
+		nports = extract_port_ids(js, argv[2], ports, MAX_WMSG_PORTS);
 	if (!(m = wmsg_value(js, argv[1])))
 		return JS_EXCEPTION;
+	m->nports = nports;
+	if (nports > 0)
+		memcpy(m->ports, ports, (size_t)nports * sizeof(*ports));
 	pthread_mutex_lock(&jobs_lock);
 	if (id && (w->done || stopped(w))) {
 		free(m);
-	} else if (id) {
-		wmsg_add(&w->in, m);
-		pthread_cond_signal(&w->wake);
 	} else {
-		wmsg_add(&c->self->out, m);
+		if (nports > 0)
+			wport_mark_transit(root_page(c), m->ports, nports);
+		if (id) {
+			wmsg_add(&w->in, m);
+			pthread_cond_signal(&w->wake);
+		} else {
+			wmsg_add(&c->self->out, m);
+		}
 	}
 	pthread_mutex_unlock(&jobs_lock);
 	return JS_UNDEFINED;
@@ -3555,7 +3789,7 @@ static void deliver_workers(struct sctx *c)
 {
 	struct wk *w, **p;
 	struct wmsg *out, *m;
-	JSValue v, args[3];
+	JSValue v, args[4];
 	int id;
 
 	for (p = &c->workers; (w = *p);) {
@@ -3569,6 +3803,11 @@ static void deliver_workers(struct sctx *c)
 				message(c, m->level, m->data);
 				continue;
 			}
+			if (m->kind == W_MESSAGE && m->nports > 0) {
+				pthread_mutex_lock(&jobs_lock);
+				wport_claim(c, m->ports, m->nports);
+				pthread_mutex_unlock(&jobs_lock);
+			}
 			v = m->kind == W_MESSAGE ? wmsg_read(c->js, m) :
 				JS_NewStringLen(c->js, m->data, m->len);
 			if (JS_IsException(v)) {
@@ -3579,9 +3818,12 @@ static void deliver_workers(struct sctx *c)
 			args[1] = JS_NewString(c->js, m->kind == W_MESSAGE ?
 				"message" : "error");
 			args[2] = v;
-			v = JS_Call(c->js, c->wevent, JS_UNDEFINED, 3, args);
+			args[3] = m->kind == W_MESSAGE ?
+				make_port_array(c->js, m->ports, m->nports) : JS_UNDEFINED;
+			v = JS_Call(c->js, c->wevent, JS_UNDEFINED, 4, args);
 			JS_FreeValue(c->js, args[1]);
 			JS_FreeValue(c->js, args[2]);
+			JS_FreeValue(c->js, args[3]);
 			settle(c, v);
 		}
 		wmsg_free_all(out);
@@ -3880,6 +4122,54 @@ static JSValue n_frame_post(JSContext *js, JSValueConst this, int argc,
 	return JS_NewBool(js, ok != 0);
 }
 
+static JSValue n_wport_pair(JSContext *js, JSValueConst this, int argc,
+	JSValueConst *argv)
+{
+	struct sctx *c = ctx_of(js);
+	struct sctx *page = root_page(c);
+	struct wport *p1, *p2;
+	static unsigned int next_wport = 1;
+	unsigned int id1, id2;
+	JSValue a;
+
+	(void)this;
+	(void)argc;
+	(void)argv;
+	if (!page)
+		return JS_NULL;
+	p1 = calloc(1, sizeof(*p1));
+	p2 = calloc(1, sizeof(*p2));
+	if (!p1 || !p2) {
+		free(p1);
+		free(p2);
+		return JS_NULL;
+	}
+	pthread_mutex_lock(&jobs_lock);
+	id1 = WPORT_BIT | (next_wport++ & 0x3fffffffu);
+	if (!(id1 & 0x3fffffffu))
+		id1 = WPORT_BIT | (next_wport++ & 0x3fffffffu);
+	id2 = WPORT_BIT | (next_wport++ & 0x3fffffffu);
+	if (!(id2 & 0x3fffffffu))
+		id2 = WPORT_BIT | (next_wport++ & 0x3fffffffu);
+	p1->id = id1;
+	p2->id = id2;
+	p1->peer = p2;
+	p2->peer = p1;
+	p1->page = p2->page = page;
+	p1->wk = c->self;
+	p1->transit = 0;
+	p2->wk = NULL;
+	p2->transit = 1;
+	p1->next = p2;
+	p2->next = page->wports;
+	page->wports = p1;
+	pthread_mutex_unlock(&jobs_lock);
+	a = JS_NewArray(js);
+	JS_SetPropertyUint32(js, a, 0, JS_NewFloat64(js, (double)id1));
+	JS_SetPropertyUint32(js, a, 1, JS_NewFloat64(js, (double)id2));
+	return a;
+}
+
 static JSValue n_port_pair(JSContext *js, JSValueConst this, int argc,
 	JSValueConst *argv)
 {
@@ -3910,9 +4200,37 @@ static JSValue n_port_post(JSContext *js, JSValueConst this, int argc,
 	int nports = 0, ok;
 
 	(void)this;
-	if (!c->host->port_post || argc < 2)
+	if (argc < 2 || JS_ToUint32(js, &port_id, argv[0]) || !port_id)
 		return JS_FALSE;
-	if (JS_ToUint32(js, &port_id, argv[0]) || !port_id)
+	if (port_id & WPORT_BIT) {
+		struct sctx *page = root_page(c);
+		struct wmsg *m;
+		struct wport *src, *dst;
+
+		if (argc > 2)
+			nports = extract_port_ids(js, argv[2], ports, MAX_WMSG_PORTS);
+		if (!(m = wmsg_value(js, argv[1])))
+			return JS_EXCEPTION;
+		m->nports = nports;
+		if (nports > 0)
+			memcpy(m->ports, ports, (size_t)nports * sizeof(*ports));
+		pthread_mutex_lock(&jobs_lock);
+		if (nports > 0)
+			wport_mark_transit(page, m->ports, nports);
+		src = wport_find(page, port_id);
+		if (src && !src->closed && src->peer && !src->peer->closed) {
+			dst = src->peer;
+			wmsg_add(&dst->inbox, m);
+			if (!dst->transit && dst->wk && !dst->wk->done &&
+			    !stopped(dst->wk))
+				pthread_cond_signal(&dst->wk->wake);
+		} else {
+			free(m);
+		}
+		pthread_mutex_unlock(&jobs_lock);
+		return JS_TRUE;
+	}
+	if (!c->host->port_post)
 		return JS_FALSE;
 	if (argc > 2)
 		nports = extract_port_ids(js, argv[2], ports, 32);
@@ -3931,8 +4249,24 @@ static JSValue n_port_close(JSContext *js, JSValueConst this, int argc,
 	uint32_t port_id = 0;
 
 	(void)this;
-	if (c->host->port_close && argc >= 1 &&
-	    !JS_ToUint32(js, &port_id, argv[0]) && port_id)
+	if (argc < 1 || JS_ToUint32(js, &port_id, argv[0]) || !port_id)
+		return JS_UNDEFINED;
+	if (port_id & WPORT_BIT) {
+		pthread_mutex_lock(&jobs_lock);
+		{
+			struct wport *wp = wport_find(root_page(c), port_id);
+			if (wp) {
+				wp->closed = 1;
+				wp->transit = 0;
+				wp->wk = NULL;
+				wmsg_free_all(wp->inbox);
+				wp->inbox = NULL;
+			}
+		}
+		pthread_mutex_unlock(&jobs_lock);
+		return JS_UNDEFINED;
+	}
+	if (c->host->port_close)
 		c->host->port_close(c->host->data, port_id);
 	return JS_UNDEFINED;
 }
@@ -4393,7 +4727,7 @@ static const JSCFunctionListEntry natives[] = {
 	JS_CFUNC_DEF("workerNew", 2, n_worker_new),
 	JS_CFUNC_DEF("csp", 4, n_csp),
 	JS_CFUNC_DEF("workerRun", 2, n_worker_run),
-	JS_CFUNC_DEF("workerPost", 2, n_worker_post),
+	JS_CFUNC_DEF("workerPost", 3, n_worker_post),
 	JS_CFUNC_DEF("workerStop", 1, n_worker_stop),
 	JS_CFUNC_DEF("workerError", 1, n_worker_error),
 	JS_CFUNC_DEF("cloneValue", 1, n_clone_value),
@@ -4417,6 +4751,7 @@ static const JSCFunctionListEntry natives[] = {
 	JS_CFUNC_DEF("frameClosed", 1, n_frame_closed),
 	JS_CFUNC_DEF("framePost", 4, n_frame_post),
 	JS_CFUNC_DEF("portPair", 0, n_port_pair),
+	JS_CFUNC_DEF("wportPair", 0, n_wport_pair),
 	JS_CFUNC_DEF("portPost", 3, n_port_post),
 	JS_CFUNC_DEF("portClose", 1, n_port_close),
 	JS_CFUNC_DEF("wsOpen", 2, n_ws_open),
@@ -4550,6 +4885,7 @@ static struct sctx *ctx_new(soie_node *doc, const char *url,
 		free(c);
 		return NULL;
 	}
+	JS_SetHostPromiseRejectionTracker(c->rt, promise_rejection, c);
 	if (self)
 		JS_SetMemoryLimit(c->rt, memory_limit() / 4 <
 			WORKER_MEMORY_MIN ? WORKER_MEMORY_MIN :
@@ -4657,7 +4993,8 @@ static struct sctx *ctx_new(soie_node *doc, const char *url,
 		report(c);
 		JS_FreeValue(c->js, v);
 		JS_FreeValue(c->js, c->api);
-		JS_FreeContext(c->js);
+		JS_SetHostPromiseRejectionTracker(c->rt, NULL, NULL);
+	JS_FreeContext(c->js);
 		JS_FreeRuntime(c->rt);
 		free(c->url);
 		free(c);
@@ -4773,6 +5110,8 @@ static void stop(void *ctx)
 			job_free(j);
 		}
 		c->done = NULL;
+		if (!c->self)
+			wports_free_page(c);
 		pthread_mutex_unlock(&jobs_lock);
 	}
 	JS_FreeContext(c->js);
@@ -4938,6 +5277,7 @@ static int tick(void *ctx)
 	sweep(c);
 	deliver(c);
 	deliver_workers(c);
+	deliver_wports(c);
 	settle(c, JS_Call(c->js, c->tick, JS_UNDEFINED, 0, NULL));
 	/* then the rendering step, its own microtasks after it */
 	c->deadline = now_ms() + RUN_MS;

@@ -91,10 +91,28 @@ static void clip_rect(struct canvas *c, const struct box *b)
 	}
 }
 
+/* CSS Overflow 3 §3.2: overflow on <html> (and <body> unless actively
+ * scrolled as an inner container) propagates to the viewport and must not
+ * clip the document box to 100vh / view_h. */
+static int is_viewport_overflow_box(const struct box *b)
+{
+	const soie_node *n = b ? b->node : NULL;
+
+	if (!b || !b->parent)
+		return 1;
+	if (!n || n->ns != SOIE_NS_HTML || !n->name)
+		return 0;
+	if (!strcmp(n->name, "html"))
+		return 1;
+	if (!strcmp(n->name, "body") && b->scy == 0 && b->scx == 0)
+		return 1;
+	return 0;
+}
+
 /* Does b's overflow clip its content (to its padding box) */
 static int clips(const struct box *b)
 {
-	return b->style && b->parent && b->type != B_INLINE &&
+	return b->style && !is_viewport_overflow_box(b) && b->type != B_INLINE &&
 		(!kw(b->style, P_OVERFLOW_X, "visible") ||
 		!kw(b->style, P_OVERFLOW_Y, "visible"));
 }
@@ -168,15 +186,23 @@ static int native_control(const struct box *b)
 	return !im || !strcmp(im, "none");
 }
 
-/* What clips b's content: overflow (to its padding box) and clip */
+/* What clips b's content: overflow (axis-independent) and clip */
 static void content_clip(struct canvas *c, const struct box *b)
 {
+	int cx, cy;
+
 	if (!b->style || !b->parent)
 		return;
 	clip_rect(c, b);
-	if (clips(b))
-		clip_to(c, b->x - b->p[3], b->y - b->p[0],
-			b->x + b->w + b->p[1], b->y + b->h + b->p[2]);
+	if (!clips(b))
+		return;
+	cx = !kw(b->style, P_OVERFLOW_X, "visible");
+	cy = !kw(b->style, P_OVERFLOW_Y, "visible");
+	clip_to(c,
+		cx ? (b->x - b->p[3]) : (c->ox + (float)c->cx0),
+		cy ? (b->y - b->p[0]) : (c->oy + (float)c->cy0),
+		cx ? (b->x + b->w + b->p[1]) : (c->ox + (float)c->cx1),
+		cy ? (b->y + b->h + b->p[2]) : (c->oy + (float)c->cy1));
 }
 
 /* Source-over of an 8-bit color with coverage cov (0..255). */

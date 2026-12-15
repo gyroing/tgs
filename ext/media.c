@@ -373,7 +373,11 @@ static double clock_now(struct player *p)
 		 * the system's clock goes on in between, a little */
 		double d = now() - p->audio_at;
 
-		return p->audio_clock + (d < 0 ? 0 : d > 0.2 ? 0.2 : d);
+		if (d < 0)
+			d = 0;
+		if (p->pcm_count > 0 && d > 0.2)
+			d = 0.2;
+		return p->audio_clock + d;
 	}
 	return p->base + now() - p->started;
 }
@@ -696,7 +700,7 @@ static void push_video(struct player *p, AVFrame *fr)
 	if (h < 2) h = 2;
 	p->sws = sws_getCachedContext(p->sws, fr->width, fr->height,
 		fr->format, w, h, bgra ? AV_PIX_FMT_BGRA : AV_PIX_FMT_RGBA,
-		SWS_BILINEAR, NULL, NULL, NULL);
+		SWS_FAST_BILINEAR, NULL, NULL, NULL);
 	if (!p->sws)
 		return;
 	if (f->rgba && (f->w != w || f->h != h)) {
@@ -1032,11 +1036,16 @@ static void *audio_thread(void *arg)
 
 	for (;;) {
 		long delay = 0, w = 0;
+		int starved = 0;
 
 		pthread_mutex_lock(&p->lock);
 		while (!p->quit && (!p->playing || !p->pcm_count ||
-		       p->waiting) && !p->flush)
+		       p->waiting) && !p->flush) {
+			if (p->playing && !p->waiting && !p->pcm_count &&
+			    p->audio_clock >= 0)
+				starved = 1;
 			pthread_cond_wait(&p->cond, &p->lock);
+		}
 		if (p->quit) {
 			pthread_mutex_unlock(&p->lock);
 			break;
@@ -1075,7 +1084,7 @@ static void *audio_thread(void *arg)
 			int perr = 0;
 			if (p->dev && pa_simple_write(p->dev, buf, (size_t)n * 4u, &perr) == 0) {
 				w = n;
-				if (p->pa_lat_cnt <= 0) {
+				if (starved || p->pa_lat_cnt <= 0) {
 					pa_usec_t lat = pa_simple_get_latency(p->dev, &perr);
 					if (lat != (pa_usec_t)-1 && p->rate)
 						p->pa_delay = (long)((double)lat * (double)p->rate / 1e6);
@@ -1122,9 +1131,21 @@ static void *audio_thread(void *arg)
 		if (w > 0)
 			p->played += w;
 		if (p->rate) {
-			p->audio_clock = p->base + (double)(p->played - delay) /
+			double clk = p->base + (double)(p->played - delay) /
 				p->rate;
-			p->audio_at = now();
+			if (starved && p->audio_clock >= 0) {
+				double cur = clock_now(p);
+				if (clk < cur) {
+					p->base += cur - clk;
+					clk = cur;
+				}
+			}
+			if (p->audio_clock >= 0 && clk < p->audio_clock)
+				clk = p->audio_clock;
+			if (clk >= p->base || p->audio_clock >= 0) {
+				p->audio_clock = clk;
+				p->audio_at = now();
+			}
 		}
 		pthread_mutex_unlock(&p->lock);
 	}
