@@ -390,11 +390,17 @@ static void blend_fg_over_bg(const uint8_t rgba[4], const uint8_t bg[3], uint8_t
 	out_fg[2] = (uint8_t)((rgba[2] * a + bg[2] * ia + 127u) / 255u);
 }
 
+static bool cp_is_bidi_ctrl(uint32_t cp) {
+	return cp == 0x061Cu || cp == 0x200Eu || cp == 0x200Fu ||
+	       (cp >= 0x202Au && cp <= 0x202Eu) ||
+	       (cp >= 0x2066u && cp <= 0x2069u);
+}
+
 static bool cp_is_zero_width(uint32_t cp) {
 	return (cp >= 0x0300u && cp <= 0x036Fu) ||
 	       (cp >= 0x064Bu && cp <= 0x065Fu) ||
 	       cp == 0x0670u || cp == 0x200Bu || cp == 0x200Cu ||
-	       cp == 0x200Du || cp == 0xFEFFu;
+	       cp == 0x200Du || cp == 0xFEFFu || cp_is_bidi_ctrl(cp);
 }
 
 static bool cp_is_wide(uint32_t cp) {
@@ -565,7 +571,7 @@ static void overlay_native_spans(
 		if (cp == '\t')
 		cp = ' ';
 		if (cp_is_zero_width(cp)) {
-		bool keep = (cp != 0xFEFFu && cp != 0x200Bu) &&
+		bool keep = (cp != 0xFEFFu && cp != 0x200Bu && !cp_is_bidi_ctrl(cp)) &&
 		            (!tr->shape_dumb_term || (cp != 0x200Cu && cp != 0x200Du));
 		if (keep && last_gc >= 0 && last_gr >= 0 &&
 		    (size_t)last_gc < grid->cols && (size_t)last_gr < grid->rows) {

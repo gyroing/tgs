@@ -608,11 +608,18 @@ void oct_grid_blit(OctCellGrid *dst, int dst_col, int dst_row, const OctCellGrid
     }
 }
 
+static bool oct_cp_is_bidi_ctrl(uint32_t cp) {
+    return cp == 0x061Cu || cp == 0x200Eu || cp == 0x200Fu ||
+           (cp >= 0x202Au && cp <= 0x202Eu) ||
+           (cp >= 0x2066u && cp <= 0x2069u);
+}
+
 static bool oct_cp_is_zero_width(uint32_t cp) {
     return (cp >= 0x0300u && cp <= 0x036Fu) ||
            (cp >= 0x064Bu && cp <= 0x065Fu) ||
            (cp == 0x0670u) ||
-           (cp == 0x200Bu || cp == 0x200Cu || cp == 0x200Du || cp == 0xFEFFu);
+           (cp == 0x200Bu || cp == 0x200Cu || cp == 0x200Du || cp == 0xFEFFu) ||
+           oct_cp_is_bidi_ctrl(cp);
 }
 
 static bool oct_cp_is_wide(uint32_t cp) {
@@ -651,7 +658,7 @@ int oct_grid_draw_native_text(
         if (cp == '\n' || cp == '\r') break;
         if (cp == '\t') cp = ' ';
         if (oct_cp_is_zero_width(cp)) {
-            if (cp != 0xFEFFu && cp != 0x200Bu && last_dst_c >= 0 && (size_t)last_dst_c < g->cols) {
+            if (cp != 0xFEFFu && cp != 0x200Bu && !oct_cp_is_bidi_ctrl(cp) && last_dst_c >= 0 && (size_t)last_dst_c < g->cols) {
                 OctCell *prev = &g->cells[(size_t)row * g->cols + (size_t)last_dst_c];
                 if (prev->comb_len < OCT_CELL_MAX_COMB)
                     prev->comb[prev->comb_len++] = cp;

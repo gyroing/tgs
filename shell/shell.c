@@ -5973,15 +5973,29 @@ void shell_scroll(struct shell *s, int dy)
 			return;
 		}
 	}
-	s->page.scroll += dy;
-	clamp_scroll(s);
+	{
+		int prev = s->page.scroll;
+
+		s->page.scroll += dy;
+		clamp_scroll(s);
+		if (s->page.scroll != prev && s->page.doc && s->page.loading == L_NONE) {
+			fire(s, s->page.doc, "scroll", 0, 0, NULL, 0);
+			after_scripts(s);
+		}
+	}
 }
 
 void shell_scroll_to(struct shell *s, int y)
 {
+	int prev = s->page.scroll;
+
 	pop_close(s);
 	s->page.scroll = y;
 	clamp_scroll(s);
+	if (s->page.scroll != prev && s->page.doc && s->page.loading == L_NONE) {
+		fire(s, s->page.doc, "scroll", 0, 0, NULL, 0);
+		after_scripts(s);
+	}
 }
 
 void shell_view(struct shell *s, int *scroll, int *height, int *view)
