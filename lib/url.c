@@ -128,8 +128,20 @@ char *soie_url_resolve(const char *base, const char *ref)
 	size_t n, i;
 	const char *s;
 
-	if (ref && !strncasecmp(ref, "blob:", 5))
-		return strdup(ref);
+	if (!ref) {
+		buf_add(&out, "", 0);
+		return out.s;
+	}
+	{
+		const char *p = ref;
+		while (*p && (unsigned char)*p <= ' ')
+			p++;
+		if ((p[0] | 32) == 'b' && (p[1] | 32) == 'l' &&
+		    (p[2] | 32) == 'o' && (p[3] | 32) == 'b' && p[4] == ':') {
+			buf_add(&out, p, strlen(p));
+			return out.s;
+		}
+	}
 
 	/* Trim C0 controls and spaces, drop tabs and newlines. */
 	while (*ref && (unsigned char)*ref <= ' ')

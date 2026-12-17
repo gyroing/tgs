@@ -463,7 +463,8 @@ static void image_fetch(struct images *im, struct image *x)
 	int r;
 
 	x->failed = 0;
-	if (x->url && !strncasecmp(x->url, "blob:", 5))
+	if (x->url && (x->url[0] | 32) == 'b' && (x->url[1] | 32) == 'l' &&
+	    (x->url[2] | 32) == 'o' && (x->url[3] | 32) == 'b' && x->url[4] == ':')
 		r = soie_blob_get(x->url, &buf, &len) == 0 ? 0 : SOIE_FETCH_LATER;
 	else
 		r = im->fetch ? im->fetch(im->data, x->url, &buf, &len) : -1;
@@ -505,8 +506,10 @@ const struct image *image_get(soie_node *doc, const char *url)
 	if (!im || !url || !*url)
 		return NULL;
 	abs = soie_url_resolve(im->base, url);
+	if (!abs)
+		return NULL;
 	for (i = 0; i < im->n; i++)
-		if (!strcmp(im->v[i].url, abs)) {
+		if (im->v[i].url && !strcmp(im->v[i].url, abs)) {
 			free(abs);
 			return im->v[i].failed ? NULL : &im->v[i];
 		}
@@ -533,8 +536,10 @@ const struct image *image_have(const soie_node *doc, const char *url)
 	if (!im || !url || !*url)
 		return NULL;
 	abs = soie_url_resolve(im->base, url);
+	if (!abs)
+		return NULL;
 	for (i = 0; i < im->n && !x; i++)
-		if (!strcmp(im->v[i].url, abs) && !im->v[i].failed)
+		if (im->v[i].url && !strcmp(im->v[i].url, abs) && !im->v[i].failed)
 			x = &im->v[i];
 	free(abs);
 	return x;
@@ -579,11 +584,13 @@ static int image_fresh(soie_node *doc, const char *url)
 	char *abs;
 	int i, r = 0;
 
-	if (!url || !*url)
+	if (!im || !url || !*url)
 		return 0;
 	abs = soie_url_resolve(im->base, url);
+	if (!abs)
+		return 0;
 	for (i = 0; i < im->n && !r; i++)
-		r = im->v[i].fresh && !strcmp(im->v[i].url, abs);
+		r = im->v[i].fresh && im->v[i].url && !strcmp(im->v[i].url, abs);
 	free(abs);
 	return r;
 }
