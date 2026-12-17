@@ -54,6 +54,7 @@ struct player {
 	double reported;	/* time of the last timeupdate */
 	double volume;
 	int muted;
+	int meta_fired;
 	/* What a paint shows, asked once per paint (pass): the extension
 	 * may give another frame at each call, the bands of one paint
 	 * show the same. fr: the pixels the frame goes to, x0, y0, x1,
@@ -164,6 +165,10 @@ static struct player *open_player(soie_node *el)
 	base = document_base(doc, o->base_url);
 	url = soie_url_resolve(base, src);
 	free(base);
+	if (!url || !*url) {
+		free(url);
+		return NULL;
+	}
 	q = xmalloc(sizeof(*q));
 	q->fn = o->request;
 	q->data = o->request_data;
@@ -467,14 +472,15 @@ int soie_media_tick_rect(soie_node *doc, int *repaint, float *rect)
 			layout_touch(p->el);
 			full = 1;
 		}
-		if (st.duration != p->last.duration && st.duration > 0) {
+		if (st.duration != p->last.duration && st.duration > 0)
 			fire(&q, p->el, "durationchange");
-			if (p->last.duration <= 0) {
-				fire(&q, p->el, "loadedmetadata");
-				fire(&q, p->el, "loadeddata");
-				fire(&q, p->el, "canplay");
-				fire(&q, p->el, "canplaythrough");
-			}
+		if (!p->meta_fired && (st.duration > 0 || st.width > 0 ||
+		    st.time > 0 || (!st.paused && st.changes > 0))) {
+			p->meta_fired = 1;
+			fire(&q, p->el, "loadedmetadata");
+			fire(&q, p->el, "loadeddata");
+			fire(&q, p->el, "canplay");
+			fire(&q, p->el, "canplaythrough");
 		}
 		if (st.paused != p->last.paused)
 			fire(&q, p->el, st.paused ? "pause" : "playing");
@@ -504,9 +510,9 @@ int soie_media_tick_rect(soie_node *doc, int *repaint, float *rect)
 			d = d < 0 || d > 20 ? 20 : d < 1 ? 1 : d;
 			if (next < 0 || d < next)
 				next = d;
-		} else if (!p->req && !st.error && !st.ended &&
-			 (next < 0 || next > 250))
-			next = 250;	/* a script feeds it: data comes */
+		} else if ((!p->req || !p->meta_fired) && !st.error && !st.ended &&
+			 (next < 0 || next > 100))
+			next = 100;	/* a script feeds it or metadata pending */
 	}
 	/* the rest of the page did not change: its boxes are enough */
 	if (full)

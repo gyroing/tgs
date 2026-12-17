@@ -8,6 +8,7 @@
  *
  * SPDX-License-Identifier: BSD-2-Clause
  */
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1472,6 +1473,101 @@ static soie_node *hit(struct box *b, float x, float y, int depth);
  */
 #define HIT_DEPTH 1024
 
+static int hit_viewport_overflow(const struct box *b)
+{
+	const soie_node *n = b ? b->node : NULL;
+
+	if (!b || !b->parent)
+		return 1;
+	if (!n || n->ns != SOIE_NS_HTML || !n->name)
+		return 0;
+	if (!strcmp(n->name, "html"))
+		return 1;
+	if (!strcmp(n->name, "body") && b->scy == 0 && b->scx == 0)
+		return 1;
+	return 0;
+}
+
+static int clipped_by_box(const struct box *a, float x, float y)
+{
+	if (!a || !a->style || hit_viewport_overflow(a) || a->type == B_INLINE)
+		return 0;
+	if (!kw(a->style, P_OVERFLOW_X, "visible")) {
+		float x0 = a->x - a->p[3], x1 = a->x + a->w + a->p[1];
+		if (x < x0 || x >= x1)
+			return 1;
+	}
+	if (!kw(a->style, P_OVERFLOW_Y, "visible")) {
+		float y0 = a->y - a->p[0], y1 = a->y + a->h + a->p[2];
+		if (y < y0 || y >= y1)
+			return 1;
+	}
+	return 0;
+}
+
+static int ancestor_clipped(const struct box *b, const struct box *stop,
+	float x, float y)
+{
+	const struct box *e = b, *a;
+	float tm[6];
+
+	for (a = b->parent; a && a != stop; a = a->parent) {
+		if (e->style && kw(e->style, P_POSITION, "fixed") &&
+		    (!a->style || !box_transform(a, tm)))
+			continue;
+		if (e->style && kw(e->style, P_POSITION, "absolute") &&
+		    !positioned(a) && (!a->style || !box_transform(a, tm)))
+			continue;
+		if (clipped_by_box(a, x, y))
+			return 1;
+		e = a;
+	}
+	if (stop && clipped_by_box(stop, x, y)) {
+		int esc = 0;
+
+		if (e->style && kw(e->style, P_POSITION, "fixed") &&
+		    (!stop->style || !box_transform(stop, tm)))
+			esc = 1;
+		else if (e->style && kw(e->style, P_POSITION, "absolute") &&
+		    !positioned(stop) && (!stop->style || !box_transform(stop, tm)))
+			esc = 1;
+		if (!esc)
+			return 1;
+	}
+	return 0;
+}
+
+static int hit_untransform(const struct box *b, float *x, float *y)
+{
+	float m[6], det, bx, by, bw, bh, ox, oy, tx, ty, ix, iy;
+
+	if (!b || !b->style || !b->parent || b->type == B_INLINE ||
+	    b->type == B_TEXT)
+		return 1;
+	if (box_transform(b, m) != 2)
+		return 1;
+	det = m[0] * m[3] - m[1] * m[2];
+	if (fabsf(det) < 1e-6f)
+		return 0;
+	if (fabsf(m[0] - 1.0f) < 1e-4f && fabsf(m[3] - 1.0f) < 1e-4f &&
+	    fabsf(m[1]) < 1e-4f && fabsf(m[2]) < 1e-4f &&
+	    fabsf(m[4]) < 0.5f && fabsf(m[5]) < 0.5f)
+		return 1;
+	bx = b->x - b->p[3] - b->b[3];
+	by = b->y - b->p[0] - b->b[0];
+	bw = b->w + b->p[1] + b->p[3] + b->b[1] + b->b[3];
+	bh = b->h + b->p[0] + b->p[2] + b->b[0] + b->b[2];
+	ox = bx + bw * 0.5f;
+	oy = by + bh * 0.5f;
+	tx = ox + m[4] - (m[0] * ox + m[2] * oy);
+	ty = oy + m[5] - (m[1] * ox + m[3] * oy);
+	ix = (m[3] * (*x - tx) - m[2] * (*y - ty)) / det;
+	iy = (-m[1] * (*x - tx) + m[0] * (*y - ty)) / det;
+	*x = ix;
+	*y = iy;
+	return 1;
+}
+
 /* Floats inside the inline boxes of b: the last one under x, y */
 static soie_node *hit_in_inline(struct box *b, float x, float y, int depth)
 {
@@ -1481,17 +1577,18 @@ static soie_node *hit_in_inline(struct box *b, float x, float y, int depth)
 	if (depth > HIT_DEPTH)
 		return NULL;
 	for (c = b->first; c; c = c->next)
-		if (c->type == B_INLINE && !positioned(c)) {
+		if (c->type == B_INLINE && !positioned(c) && !stacking_context(c)) {
 			if ((r = hit_in_inline(c, x, y, depth + 1)))
 				top = r;
 		} else if ((c->flags & BF_FLOAT) && !positioned(c) &&
-			   b->type == B_INLINE && (r = hit(c, x, y, depth + 1))) {
+			   !stacking_context(c) && b->type == B_INLINE &&
+			   (r = hit(c, x, y, depth + 1))) {
 			top = r;
 		}
 	return top;
 }
 
-/* b's layer: b and its descendants, but the positioned ones */
+/* b's layer: b and its descendants, but the positioned/stacking ones */
 static soie_node *hit(struct box *b, float x, float y, int depth)
 {
 	struct box *c, *some[32], **kids = some;
@@ -1500,13 +1597,8 @@ static soie_node *hit(struct box *b, float x, float y, int depth)
 
 	if (depth > HIT_DEPTH)
 		return NULL;
-	/* what a box clips is not hit out of its padding box (a list
-	 * scrolled up is not over what is above it) */
-	if (b->style && b->parent && b->type != B_INLINE &&
-	    (!kw(b->style, P_OVERFLOW_X, "visible") ||
-	    !kw(b->style, P_OVERFLOW_Y, "visible")) &&
-	    !inside(x, y, b->x - b->p[3], b->y - b->p[0],
-	    b->w + b->p[1] + b->p[3], b->h + b->p[0] + b->p[2]))
+	/* what a box clips is not hit out of its padding box */
+	if (clipped_by_box(b, x, y))
 		goto own;
 	for (c = b->first; c; c = c->next)
 		n++;
@@ -1516,7 +1608,8 @@ static soie_node *hit(struct box *b, float x, float y, int depth)
 		kids[n++] = c;
 	/* floats are over the rest */
 	for (i = n - 1; i >= 0 && !r; i--)
-		if ((kids[i]->flags & BF_FLOAT) && !positioned(kids[i]))
+		if ((kids[i]->flags & BF_FLOAT) && !positioned(kids[i]) &&
+		    !stacking_context(kids[i]))
 			r = hit(kids[i], x, y, depth + 1);
 	if (!r && (b->flags & BF_INLINE_KIDS)) {
 		const struct box *in = NULL;
@@ -1529,7 +1622,7 @@ static soie_node *hit(struct box *b, float x, float y, int depth)
 			struct frag *f = &b->frags[i];
 
 			if (f->kind == F_ATOMIC) {
-				if (!positioned(f->box))
+				if (!positioned(f->box) && !stacking_context(f->box))
 					r = hit(f->box, x, y, depth + 1);
 			} else if (f->kind == F_TEXT &&
 				   inside(x, y, f->x, f->y, f->w, f->h) &&
@@ -1560,7 +1653,7 @@ static soie_node *hit(struct box *b, float x, float y, int depth)
 	} else if (!r) {
 		for (i = n - 1; i >= 0 && !r; i--)
 			if (!(kids[i]->flags & (BF_FLOAT | BF_ABS)) &&
-			    !positioned(kids[i]))
+			    !positioned(kids[i]) && !stacking_context(kids[i]))
 				r = hit(kids[i], x, y, depth + 1);
 	}
 	if (kids != some)
@@ -1658,16 +1751,24 @@ static soie_node *hit_context(struct box *root, float x, float y)
 	int n = 0, cap = 0, i;
 	soie_node *r = NULL;
 
+	if (!hit_untransform(root, &x, &y))
+		return NULL;
 	layers(root, &v, &n, &cap);
 	qsort(v, (size_t)n, sizeof(*v), layer_cmp);
-	for (i = 0; i < n && !r && v[i].z >= 0; i++)
+	for (i = 0; i < n && !r && v[i].z >= 0; i++) {
+		if (ancestor_clipped(v[i].box, root, x, y))
+			continue;
 		r = stacking_context(v[i].box) ? hit_context(v[i].box, x, y) :
 			hit(v[i].box, x, y, 0);
+	}
 	if (!r)
 		r = hit(root, x, y, 0);
-	for (; i < n && !r; i++)
+	for (; i < n && !r; i++) {
+		if (ancestor_clipped(v[i].box, root, x, y))
+			continue;
 		r = stacking_context(v[i].box) ? hit_context(v[i].box, x, y) :
 			hit(v[i].box, x, y, 0);
+	}
 	free(v);
 	return r;
 }

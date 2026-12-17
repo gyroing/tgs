@@ -1338,10 +1338,13 @@ static int scripts_on(struct shell *s);
  * flags (page_flags()) */
 static const char *sniff_media_mime(const unsigned char *b, size_t n)
 {
-	if (n >= 12 && !memcmp(b + 4, "ftyp", 4)) return "video/mp4";
+	if (n >= 12 && !memcmp(b + 4, "ftyp", 4))
+		return !memcmp(b + 8, "M4A", 3) ? "audio/mp4" : "video/mp4";
 	if (n >= 4 && b[0] == 0x1a && b[1] == 0x45 && b[2] == 0xdf && b[3] == 0xa3) return "video/webm";
 	if (n >= 4 && !memcmp(b, "OggS", 4)) return "audio/ogg";
-	if (n >= 3 && !memcmp(b, "ID3", 3)) return "audio/mpeg";
+	if ((n >= 3 && !memcmp(b, "ID3", 3)) ||
+	    (n >= 2 && b[0] == 0xff && (b[1] & 0xe0) == 0xe0)) return "audio/mpeg";
+	if (n >= 4 && !memcmp(b, "fLaC", 4)) return "audio/flac";
 	if (n >= 12 && !memcmp(b, "RIFF", 4) && !memcmp(b + 8, "WAVE", 4)) return "audio/wav";
 	return "application/octet-stream";
 }
@@ -5450,10 +5453,14 @@ static void click(struct shell *s, int x, int y, int mods)
 		}
 		if (s->pending_nav)
 			return;
-		/* play, pause, seek */
+		/* play, pause, seek: only intercept when native controls are enabled */
 		if (((a = ancestor(n, "video")) || (a = ancestor(n, "audio"))) &&
-		    soie_media_click(a, (float)x, (float)(y + s->page.scroll)))
+		    soie_element_get_attr(a, "controls") &&
+		    soie_media_click(a, (float)x, (float)(y + s->page.scroll))) {
+			s->page.relayout = 1;
+			s->damage_full = 1;
 			return;
+		}
 	}
 	/* a text field or contenteditable: ensure focus even if mousedown was prevented */
 	{
@@ -5599,7 +5606,9 @@ int shell_context_menu(struct shell *s, int x, int y, int mods)
 
 	if (!s || !s->page.doc)
 		return 0;
-	n = hit_smart(s, x, y, &x, &y);
+	n = soie_hit_test(s->page.doc, (float)x, (float)(y + s->page.scroll));
+	if (!n)
+		n = hit_smart(s, x, y, &x, &y);
 	if (!n)
 		n = find_tag(s->page.doc, "body");
 	if (n)

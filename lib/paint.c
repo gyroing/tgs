@@ -2492,10 +2492,25 @@ static int mask_push(struct canvas *c, const struct box *b,
 	t.cx1 = t.w;
 	t.cy1 = t.h;
 	t.alpha = 1;
-	if (strcmp(b->style->v[P_MASK_IMAGE].u.str, "none"))
-		paint_layers_of(&t, b, P_MASK_IMAGE, x, y, w, h);
-	else
-		memset(t.px, 255, (size_t)t.w * (size_t)t.h * 4);
+	{
+		const char *mi = b->style->v[P_MASK_IMAGE].u.str;
+		int any_a = 0;
+
+		if (mi && strcmp(mi, "none")) {
+			paint_layers_of(&t, b, P_MASK_IMAGE, x, y, w, h);
+			for (j = 0; j < t.h && !any_a; j++)
+				for (i = 0; i < t.w; i++)
+					if (t.px[(size_t)j * (size_t)t.stride +
+					    (size_t)i * 4 + 3]) {
+						any_a = 1;
+						break;
+					}
+			if (!any_a && t.w > 0 && t.h > 0)
+				memset(t.px, 255, (size_t)t.w * (size_t)t.h * 4);
+		} else {
+			memset(t.px, 255, (size_t)t.w * (size_t)t.h * 4);
+		}
+	}
 	for (j = 0; j < t.h; j++)
 		for (i = 0; i < t.w; i++)
 			m[(size_t)j * (size_t)t.w + (size_t)i] = (unsigned char)
@@ -2689,13 +2704,15 @@ static int names_url(const char *s)
 	return 0;
 }
 
-void ink_bounds(struct box *b)
+static void ink_bounds_in(struct box *b, int in_scroll)
 {
 	const struct style *st = b->style;
 	float r[2] = { 1e30f, -1e30f }, m[6], e;
 	struct box *k;
-	int i;
+	int i, sc = in_scroll || scroll_box(b);
 
+	if (sc)
+		ink_y(r, -1e30f, 1e30f);
 	if (b->type != B_TEXT && b->type != B_BREAK) {
 		/* an inline box has its backgrounds painted by fragments
 		 * (below); from its own geometry, an outline at most */
@@ -2707,7 +2724,7 @@ void ink_bounds(struct box *b)
 				b->p[2] + b->b[2] + e);
 		}
 		if ((b->type == B_REPLACED && b->node) || (st &&
-		    (box_transform(b, m) == 2 ||
+		    (box_transform(b, m) != 0 ||
 		    names_url(st->v[P_BACKGROUND_IMAGE].u.str) ||
 		    names_url(st->v[P_MASK_IMAGE].u.str))))
 			ink_y(r, -1e30f, 1e30f);
@@ -2737,7 +2754,7 @@ void ink_bounds(struct box *b)
 				b->lines[i].baseline + em);
 		}
 	for (k = b->first; k; k = k->next) {
-		ink_bounds(k);
+		ink_bounds_in(k, sc);
 		if (k->iy0 <= k->iy1)	/* a text box has none of its own */
 			ink_y(r, k->iy0, k->iy1);
 		/* one that stick_apply() may move */
@@ -2748,6 +2765,11 @@ void ink_bounds(struct box *b)
 	}
 	b->iy0 = r[0];
 	b->iy1 = r[1];
+}
+
+void ink_bounds(struct box *b)
+{
+	ink_bounds_in(b, 0);
 }
 
 /* Nothing of b's subtree is painted in this canvas */
@@ -3181,7 +3203,8 @@ static void paint_context(struct canvas *c, struct box *b)
 static void paint_context_in(struct canvas *c, struct box *b,
 	struct zent *outer, struct zent *neg)
 {
-	int onz = nz, ocap = capz, nneg = 0, capneg = 0, i;
+	int onz = nz, ocap = capz, nneg = 0, capneg = 0, i, painted_bg = 0;
+	const struct box *prev_bg_done = bg_done;
 	float alpha = c->alpha;
 	float op = b->style ? (float)b->style->v[P_OPACITY].u.num : 1;
 
@@ -3198,15 +3221,18 @@ static void paint_context_in(struct canvas *c, struct box *b,
 			float h = b->h + b->p[0] + b->p[2] + b->b[0] + b->b[2];
 
 			paint_decor(c, b, x, y, w, h);
-			bg_done = b;
+			painted_bg = 1;
 		}
 		qsort(neg, (size_t)nneg, sizeof(*neg), zcmp);
+		bg_done = NULL;
 		for (i = 0; i < nneg; i++)
 			paint_layer(c, neg[i].box);
 		c->alpha = alpha;
 		free(neg);
 	}
+	bg_done = painted_bg ? b : prev_bg_done;
 	paint_box(c, b, 1);
+	bg_done = prev_bg_done;
 	c->alpha *= op;
 	{
 		/* its positioned descendants under its mask too */
@@ -3240,14 +3266,25 @@ static int ancestor_clip(struct canvas *c, const struct box *b,
 	int n = 0;
 
 	for (a = b->parent; a; a = a->parent) {
-		if (e->style && kw(e->style, P_POSITION, "fixed"))
-			break;
-		if (e->style && kw(e->style, P_POSITION, "absolute") &&
-		    !positioned(a))
+		float tm[6];
+
+		if (e->style && kw(e->style, P_POSITION, "fixed") &&
+		    (!a->style || !box_transform(a, tm))) {
+			if (a == tf_now)
+				break;
 			continue;
+		}
+		if (e->style && kw(e->style, P_POSITION, "absolute") &&
+		    !positioned(a) && (!a->style || !box_transform(a, tm))) {
+			if (a == tf_now)
+				break;
+			continue;
+		}
 		content_clip(c, a);
 		if (n < NROUND && clips(a) && round_clip(c, a, 0, &save[n]))
 			n++;
+		if (a == tf_now)
+			break;
 		e = a;
 	}
 	return n;

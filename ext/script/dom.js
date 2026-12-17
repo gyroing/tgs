@@ -221,8 +221,14 @@ class MouseEvent extends UIEvent {
 	get pageY() { return this.clientY + g.scrollY; }
 	get x() { return this.clientX; }
 	get y() { return this.clientY; }
-	get offsetX() { return this.clientX; }
-	get offsetY() { return this.clientY; }
+	get offsetX() {
+		const r = this.target && this.target.getBoundingClientRect ? this.target.getBoundingClientRect() : null;
+		return r ? this.clientX - r.left : this.clientX;
+	}
+	get offsetY() {
+		const r = this.target && this.target.getBoundingClientRect ? this.target.getBoundingClientRect() : null;
+		return r ? this.clientY - r.top : this.clientY;
+	}
 	get which() { return this.button + 1; }
 	getModifierState(k) {
 		return { Control: this.ctrlKey, Shift: this.shiftKey,
@@ -5499,7 +5505,7 @@ html('HTMLMediaElement', [], (B) => class extends B {
 	}
 	get paused() {
 		const s = this._st;
-		return !s || s.paused;
+		return s ? s.paused : !this._wantPlay;
 	}
 	get ended() {
 		const s = this._st;
@@ -5525,9 +5531,11 @@ html('HTMLMediaElement', [], (B) => class extends B {
 		}, 0, [], false);
 	}
 	get duration() {
-		if (this._ms)
-			return this._ms.duration;
 		const s = this._st;
+		if (this._ms) {
+			const md = this._ms.duration;
+			if (!isNaN(md) && md > 0) return md;
+		}
 		if (s && s.duration > 0) return s.duration;
 		return this._meta && this._meta.duration > 0 ? this._meta.duration : NaN;
 	}
@@ -5544,7 +5552,7 @@ html('HTMLMediaElement', [], (B) => class extends B {
 						this._ms.readyState === 'ended' ? 4 : 2;
 			return 1;
 		}
-		if (s && (s.duration > 0 || s.width)) return 4;
+		if (s && (s.duration > 0 || s.width || s.time > 0 || !s.paused)) return 4;
 		return this._meta ? 4 : 0;
 	}
 	get networkState() { return (this._st || this._meta) ? 1 : 0; }
@@ -5617,15 +5625,46 @@ html('HTMLMediaElement', [], (B) => class extends B {
 		return t;
 	}
 	get currentSrc() { return this._ms ? this.src : this.src; }
-	canPlayType(t) { return api.canPlay(String(t)) ? 'maybe' : ''; }
+	canPlayType(t) {
+		const s = String(t || '');
+		if (!api.canPlay(s)) return '';
+		return /codecs=|mpeg|mp3|ogg|opus|mp4|webm|aac|wav|flac/i.test(s) ? 'probably' : 'maybe';
+	}
 	load() { mediaLoad(this, true); }
 	play() {
+		this._wantPlay = true;
 		if (!api.player(this, M_PLAY, 0)) {
-			if (!this.isConnected && api.name(this) === 'video' && this._meta) {
+			const tag = api.name(this);
+			if (!this.isConnected && tag === 'video' && this._meta) {
 				dispatch(this, new Event('play'));
 				dispatch(this, new Event('playing'));
 				return Promise.resolve();
 			}
+			const srcAttr = this.getAttribute('src') || '';
+			const hasSrc = !!(srcAttr || this._srcObject);
+			if (!hasSrc || this._ms || tag === 'audio' || /^(blob|data):/i.test(srcAttr)) {
+				const el = this;
+				const tryStart = (left) => {
+					const cur = api.playerState(el);
+					if (!el._wantPlay || (cur && !cur.paused)) return;
+					if (api.player(el, M_PLAY, 0)) {
+						api.player(el, M_MUTE, el.muted ? 1 : 0);
+						if (el._volume !== undefined)
+							api.player(el, M_VOLUME, el._volume);
+						if (el._seekTo)
+							api.player(el, M_SEEK, el._seekTo);
+						el._seekTo = 0;
+						dispatch(el, new Event('playing'));
+						return;
+					}
+					if (left > 0)
+						addTimer(() => tryStart(left - 1), 80, [], false);
+				};
+				addTimer(() => tryStart(30), 50, [], false);
+				dispatch(this, new Event('play'));
+				return Promise.resolve();
+			}
+			this._wantPlay = false;
 			return Promise.reject(new DOMException('cannot play',
 				'NotSupportedError'));
 		}
@@ -5639,6 +5678,7 @@ html('HTMLMediaElement', [], (B) => class extends B {
 		return Promise.resolve();
 	}
 	pause() {
+		this._wantPlay = false;
 		api.player(this, M_PAUSE, 0);
 	}
 	fastSeek(t) { this.currentTime = t; }
@@ -5755,6 +5795,8 @@ function mediaLoad(el, reload) {
 	const mgen = el._mgen = (el._mgen || 0) + 1;
 	if (ms instanceof MediaSource && !el._ms) {
 		ms._attach(el);
+		if (el._wantPlay)
+			addTimer(() => { if (el._wantPlay) el.play().catch(() => {}); }, 30, [], false);
 		return;
 	}
 	if (src && /^(blob|data):/i.test(src)) {
@@ -5772,20 +5814,20 @@ function mediaLoad(el, reload) {
 				dispatch(el, new Event('loadeddata'));
 				dispatch(el, new Event('canplay'));
 				dispatch(el, new Event('canplaythrough'));
-				if ((el.isConnected || api.name(el) === 'audio') && el.hasAttribute('autoplay'))
+				if ((el.isConnected || api.name(el) === 'audio') && (el.hasAttribute('autoplay') || el._wantPlay))
 					el.play().catch(() => {});
 			}, 10, [], false);
-		} else if (el.hasAttribute('autoplay')) {
+		} else if ((el.hasAttribute('autoplay') || el._wantPlay)) {
 			addTimer(() => {
 				if (el._mgen !== mgen) return;
-				if ((el.isConnected || api.name(el) === 'audio') && el.hasAttribute('autoplay') && !api.playerState(el))
+				if ((el.isConnected || api.name(el) === 'audio') && (el.hasAttribute('autoplay') || el._wantPlay) && !api.playerState(el))
 					el.play().catch(() => {});
 			}, 20, [], false);
 		}
-	} else if (src && el.hasAttribute('autoplay')) {
+	} else if (src && (el.hasAttribute('autoplay') || el._wantPlay)) {
 		addTimer(() => {
 			if (el._mgen !== mgen) return;
-			if ((el.isConnected || api.name(el) === 'audio') && el.hasAttribute('autoplay') && !api.playerState(el))
+			if ((el.isConnected || api.name(el) === 'audio') && (el.hasAttribute('autoplay') || el._wantPlay) && !api.playerState(el))
 				el.play().catch(() => {});
 		}, 20, [], false);
 	}
@@ -8027,39 +8069,37 @@ class Request {
 }
 
 /* A data: or blob: URL's bytes and type, or null */
-function localURL(url) {
-	const r = _localURL_orig(url);
-	if (r) return r;
-	if (typeof url === 'string' && /^blob:/i.test(url) && api.blobGet) {
-		const raw = api.blobGet(url.replace(/#.*/, ''));
-		const u = asBytes(raw);
-		if (u && u.length)
-			return { body: u, type: 'application/octet-stream' };
-	}
-	return null;
+function _sniffBlobType(u) {
+	if (!u || u.length < 4) return 'application/octet-stream';
+	if (u[0] === 0x4f && u[1] === 0x67 && u[2] === 0x67 && u[3] === 0x53) return 'audio/ogg';
+	if ((u[0] === 0x49 && u[1] === 0x44 && u[2] === 0x33) || (u[0] === 0xff && (u[1] & 0xe0) === 0xe0)) return 'audio/mpeg';
+	if (u.length >= 12 && u[4] === 0x66 && u[5] === 0x74 && u[6] === 0x79 && u[7] === 0x70)
+		return (u[8] === 0x4d && u[9] === 0x34 && u[10] === 0x41) ? 'audio/mp4' : 'video/mp4';
+	if (u[0] === 0x1a && u[1] === 0x45 && u[2] === 0xdf && u[3] === 0xa3) return 'video/webm';
+	if (u.length >= 12 && u[0] === 0x52 && u[1] === 0x49 && u[2] === 0x46 && u[3] === 0x46 &&
+	    u[8] === 0x57 && u[9] === 0x41 && u[10] === 0x56 && u[11] === 0x45) return 'audio/wav';
+	if (u[0] === 0x66 && u[1] === 0x4c && u[2] === 0x61 && u[3] === 0x43) return 'audio/flac';
+	if (u[0] === 0x89 && u[1] === 0x50 && u[2] === 0x4e && u[3] === 0x47) return 'image/png';
+	if (u[0] === 0xff && u[1] === 0xd8 && u[2] === 0xff) return 'image/jpeg';
+	if (u.length >= 12 && u[0] === 0x52 && u[1] === 0x49 && u[2] === 0x46 && u[3] === 0x46 &&
+	    u[8] === 0x57 && u[9] === 0x45 && u[10] === 0x42 && u[11] === 0x50) return 'image/webp';
+	if (u[0] === 0x47 && u[1] === 0x49 && u[2] === 0x46 && u[3] === 0x38) return 'image/gif';
+	if (u[0] === 0x3c) return 'image/svg+xml';
+	return 'application/octet-stream';
 }
-function _localURL_orig(url) {
+function localURL(url) {
 	if (!/^blob:/i.test(url))
 		return dataURL(url);
-	const b = objectURLs.get(url.replace(/#.*/, ''));
+	const clean = String(url).replace(/#.*/, '');
+	const b = objectURLs.get(clean);
 	if (b && (b instanceof Blob || b._b instanceof Uint8Array))
-		return { body: b._b, type: b.type || 'application/octet-stream' };
-
-	if (url && String(url).startsWith('blob:') && api.blobGet) {
+		return { body: b._b, type: b.type || _sniffBlobType(b._b) };
+	if (api.blobGet) {
 		try {
-			const ab = api.blobGet(String(url));
-			if (ab && ab.byteLength) {
-				const u8 = new Uint8Array(ab);
-				let tp = 'application/octet-stream';
-				if (u8.length > 3 && u8[0] === 0xff && u8[1] === 0xd8) tp = 'image/jpeg';
-				else if (u8.length > 4 && u8[0] === 0x89 && u8[1] === 0x50) tp = 'image/png';
-				else if (u8.length > 12 && u8[0] === 0x52 && u8[8] === 0x57 && u8[9] === 0x45) tp = 'image/webp';
-				else if (u8.length > 4 && u8[0] === 0x47 && u8[1] === 0x49) tp = 'image/gif';
-				else if (u8.length > 8 && u8[4] === 0x66 && u8[5] === 0x74 && u8[6] === 0x79) tp = 'video/mp4';
-				else if (u8.length > 4 && u8[0] === 0x1a && u8[1] === 0x45) tp = 'video/webm';
-				else if (u8.length > 4 && u8[0] === 0x3c) tp = 'image/svg+xml';
-				return { body: u8, type: tp };
-			}
+			const raw = api.blobGet(clean);
+			const u = asBytes(raw);
+			if (u && u.length)
+				return { body: u, type: _sniffBlobType(u) };
 		} catch (e) {}
 	}
 	return null;
@@ -11473,14 +11513,24 @@ const old = this._entries.get(key);
 this._bytes = Math.max(0, (this._bytes || 0) - (old && old.body ? old.body.byteLength : 0));
 this._entries.delete(key);
 }
-this._entries.set(key, {
+const rec = {
 url: key,
 status: (response && typeof response.status === 'number') ? response.status : 200,
 statusText: (response && typeof response.statusText === 'string') ? response.statusText : 'OK',
 headers: hdrs,
 body: bytes,
-});
+};
+this._entries.set(key, rec);
 this._bytes = (this._bytes || 0) + bytes.byteLength;
+if (api.blobPut) {
+try {
+const meta = new TextEncoder().encode(JSON.stringify({
+status: rec.status, statusText: rec.statusText, headers: rec.headers,
+}));
+api.blobPut('blob:__soie_cm__/' + this._name + '/' + key, bufferOf(meta));
+api.blobPut('blob:__soie_cb__/' + this._name + '/' + key, bytes.byteLength ? bytes : new ArrayBuffer(0));
+} catch (_) {}
+}
 while (this._bytes > 67108864 && this._entries.size > 1) {
 const fk = this._entries.keys().next().value;
 const fe = this._entries.get(fk);
@@ -11498,11 +11548,29 @@ return this.put(request, res);
 addAll(requests) {
 return Promise.all(Array.from(requests || [], (r) => this.add(r))).then(() => undefined);
 }
+_sharedGet(key) {
+if (!api.blobGet) return null;
+try {
+const mb = api.blobGet('blob:__soie_cm__/' + this._name + '/' + key);
+if (!mb || !mb.byteLength) return null;
+const meta = JSON.parse(api.utf8Decode(new Uint8Array(mb)));
+const bb = api.blobGet('blob:__soie_cb__/' + this._name + '/' + key);
+const body = bb instanceof ArrayBuffer ? bb.slice(0) : new ArrayBuffer(0);
+return {
+url: key,
+status: meta.status || 200,
+statusText: meta.statusText || 'OK',
+headers: Array.isArray(meta.headers) ? meta.headers : [],
+body,
+};
+} catch (_) { return null; }
+}
 match(request, opts) {
 const ignoreSearch = !!(opts && opts.ignoreSearch);
 const key = _cacheUrl(request, ignoreSearch);
 if (!ignoreSearch) {
-const ent = this._entries.get(key);
+let ent = this._entries.get(key);
+if (!ent) ent = this._sharedGet(key);
 return Promise.resolve(ent ? this._makeResponse(ent) : undefined);
 }
 for (const [k, ent] of this._entries.entries()) {
@@ -11528,8 +11596,16 @@ return Promise.resolve(out);
 delete(request, opts) {
 const ignoreSearch = !!(opts && opts.ignoreSearch);
 const key = _cacheUrl(request, ignoreSearch);
-if (!ignoreSearch)
-return Promise.resolve(this._entries.delete(key));
+if (!ignoreSearch) {
+const had = this._entries.delete(key);
+if (api.blobDel) {
+try {
+api.blobDel('blob:__soie_cm__/' + this._name + '/' + key);
+api.blobDel('blob:__soie_cb__/' + this._name + '/' + key);
+} catch (_) {}
+}
+return Promise.resolve(had);
+}
 let deleted = false;
 for (const k of Array.from(this._entries.keys())) {
 if (_cacheUrl(k, true) === key) {

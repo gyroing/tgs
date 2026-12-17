@@ -282,7 +282,8 @@ static int fetch_range(struct source *s, int64_t pos)
 		/* the range must start where we asked */
 		cr = soie_response_header(&res, "content-range");
 		if (!cr || sscanf(cr, "bytes %lld-", &from) != 1 ||
-		    from != pos) {
+		    from < 0 || from > pos ||
+		    from + (long long)res.len <= pos) {
 			free(cr);
 			soie_response_free(&res);
 			return -1;
@@ -292,7 +293,7 @@ static int fetch_range(struct source *s, int64_t pos)
 		free(cr);
 		free(s->buf);
 		s->buf = (unsigned char *)res.body;
-		s->buf_pos = pos;
+		s->buf_pos = from;
 		s->buf_len = res.len;
 		res.body = NULL;
 	} else if (res.status == 200) {
@@ -880,7 +881,11 @@ static int open_media(struct player *p)
 		return -1;
 	p->fmt->pb = io;
 	p->fmt->flags |= AVFMT_FLAG_CUSTOM_IO;
-	if (avformat_open_input(&p->fmt, p->src.url, NULL, NULL) < 0) {
+	p->fmt->probesize = 2 * 1024 * 1024;
+	p->fmt->max_analyze_duration = 5 * AV_TIME_BASE;
+	if (avformat_open_input(&p->fmt,
+	    (p->src.url && !strncmp(p->src.url, "blob:", 5)) ? NULL : p->src.url,
+	    NULL, NULL) < 0) {
 		p->fmt = NULL;	/* freed by the failure */
 		av_freep(&io->buffer);
 		avio_context_free(&io);
