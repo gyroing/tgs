@@ -2084,6 +2084,8 @@ void net_blocking(int on)
 	__atomic_store_n(&blocking, !!on, __ATOMIC_RELAXED);
 }
 
+extern int soie_blob_get(const char *url, char **buf, size_t *len);
+
 int net_fetch(const soie_request *rq, struct response *r)
 {
 	const char *url = rq->url, *method, *body = rq->body;
@@ -2095,6 +2097,33 @@ int net_fetch(const soie_request *rq, struct response *r)
 
 	memset(r, 0, sizeof(*r));
 	r->dl = dl;
+if (url && !strncasecmp(url, "blob:", 5)) {
+char *bbuf = NULL;
+size_t blen = 0;
+
+if (soie_blob_get(url, &bbuf, &blen) == 0 && bbuf) {
+const unsigned char *u8 = (const unsigned char *)bbuf;
+const char *tp = "application/octet-stream";
+
+if (blen > 3 && u8[0] == 0xff && u8[1] == 0xd8) tp = "image/jpeg";
+else if (blen > 8 && !memcmp(u8, "\x89PNG", 4)) tp = "image/png";
+else if (blen > 12 && !memcmp(u8, "RIFF", 4) && !memcmp(u8 + 8, "WEBP", 4)) tp = "image/webp";
+else if (blen > 6 && !memcmp(u8, "GIF8", 4)) tp = "image/gif";
+else if (blen > 8 && !memcmp(u8 + 4, "ftyp", 4)) tp = "video/mp4";
+else if (blen > 4 && u8[0] == 0x1a && u8[1] == 0x45) tp = "video/webm";
+else if (blen > 4 && !memcmp(u8, "OggS", 4)) tp = "audio/ogg";
+else if (blen > 3 && (!memcmp(u8, "ID3", 3) || (u8[0] == 0xff && (u8[1] & 0xe0) == 0xe0))) tp = "audio/mpeg";
+else if (blen > 4 && u8[0] == '<') tp = "image/svg+xml";
+r->status = 200;
+r->body = bbuf;
+r->len = r->cap = blen;
+snprintf(r->url, sizeof(r->url), "%s", url);
+snprintf(r->type, sizeof(r->type), "%s", tp);
+return 0;
+}
+set_error(r, N_("blob not found"));
+return -1;
+}
 	if (__atomic_load_n(&blocking, __ATOMIC_RELAXED) &&
 	    soie_ext_blocked(rq)) {
 		set_error(r, N_("blocked"));

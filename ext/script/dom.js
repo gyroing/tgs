@@ -290,9 +290,12 @@ class InputEvent extends UIEvent {
 	constructor(type, init = {}) {
 		super(type, init);
 		this.data = init.data === undefined ? null : init.data;
+		this.dataTransfer = init.dataTransfer || null;
 		this.inputType = init.inputType || '';
-		this.isComposing = false;
+		this.isComposing = !!init.isComposing;
+		this._targetRanges = init.targetRanges ? Array.from(init.targetRanges) : [];
 	}
+	getTargetRanges() { return this._targetRanges.slice(); }
 }
 class SubmitEvent extends Event {
 	constructor(type, init = {}) {
@@ -431,6 +434,12 @@ class EventTarget {
 			return;
 		const entry = { fn, capture, once, passive };
 		l.push(entry);
+		if (type === 'transitionend' && typeof Element === 'function' &&
+		    this instanceof Element) {
+			transEls.add(this);
+			transSig.set(this, null);
+			scheduleTransitionEnd();
+		}
 		if (opts && typeof opts === 'object' && opts.signal)
 			opts.signal.addEventListener('abort',
 				() => this.removeEventListener(type, fn, opts));
@@ -502,6 +511,10 @@ if (v instanceof ArrayBuffer || ArrayBuffer.isView(v) || v instanceof Date)
 return v;
 if (v instanceof RegExp)
 return { __soie_w__: 'RegExp', s: v.source, f: v.flags };
+if (typeof File !== 'undefined' && v instanceof File)
+return { __soie_w__: 'File', b: v._b, t: v.type || '', n: v.name || '', m: v.lastModified || 0 };
+if (typeof Blob !== 'undefined' && v instanceof Blob)
+return { __soie_w__: 'Blob', b: v._b, t: v.type || '' };
 if (seen.has(v))
 return seen.get(v);
 if (v instanceof Map) {
@@ -573,6 +586,16 @@ if (tag === 'RegExp') {
 const r = new RegExp(v.s, v.f);
 seen.set(v, r);
 return r;
+}
+if (tag === 'File') {
+const f = new File([v.b || new Uint8Array(0)], v.n || '', { type: v.t || '', lastModified: v.m || 0 });
+seen.set(v, f);
+return f;
+}
+if (tag === 'Blob') {
+const bl = new Blob([v.b || new Uint8Array(0)], { type: v.t || '' });
+seen.set(v, bl);
+return bl;
 }
 if (tag === 'Map') {
 const m = new Map();
@@ -1397,6 +1420,11 @@ api.dispatch = function (target, type, init) {
 		api.names();
 	animationCheck();
 	let t = target || g;
+	if (type === '__soie_hist' && !target) {
+		if (init.key === 'back' && stateIndex > 0) { history.back(); return true; }
+		if (init.key === 'fwd' && stateIndex + 1 < states.length) { history.forward(); return true; }
+		return false;
+	}
 	if (type === 'visibilitychange' && !target) {
 		pageHidden = init.key === 'hidden';
 		hiddenTick = 0;
@@ -1409,7 +1437,7 @@ api.dispatch = function (target, type, init) {
 		composed: COMPOSED.test(type),
 		clientX: init.clientX, clientY: init.clientY,
 		/* a move's init.button is the buttons held (the host's) */
-		button: MOVE.test(type) ? 0 : init.button,
+		button: type === 'contextmenu' ? 2 : (MOVE.test(type) ? 0 : init.button),
 		buttons: MOVE.test(type) ? init.button :
 			/down$/.test(type) ? 1 : 0,
 		shiftKey: !!(init.mods & 1), ctrlKey: !!(init.mods & 2),
@@ -1435,9 +1463,19 @@ api.dispatch = function (target, type, init) {
 		ev = new KeyboardEvent(type, opts);
 	else if (/^focus|^blur/.test(type))
 		ev = new FocusEvent(type, opts);
-	else if (type === 'input')
-		ev = new InputEvent(type, Object.assign(opts,
-			{ inputType: 'insertText' }));
+	else if (type === 'input' || type === 'beforeinput')
+		ev = new InputEvent(type, Object.assign(opts, {
+			inputType: init.key === 'Backspace' ? 'deleteContentBackward' :
+				init.key === 'Delete' ? 'deleteContentForward' :
+				init.key === 'Enter' ? 'insertLineBreak' : 'insertText',
+			data: init.key && init.key !== 'Backspace' && init.key !== 'Delete' && init.key !== 'Enter' ? init.key : null,
+		}));
+	else if (type === 'paste' || type === 'cut' || type === 'copy') {
+		const dt = new DataTransfer();
+		if (type === 'paste' && init.key)
+			dt.setData('text/plain', String(init.key));
+		ev = new ClipboardEvent(type, Object.assign(opts, { clipboardData: dt }));
+	}
 	else if (type === 'submit')
 		ev = new SubmitEvent(type, opts);
 	else if (/^(drag(enter|over|leave|start|end)?|drop)$/.test(type)) {
@@ -1455,6 +1493,21 @@ api.dispatch = function (target, type, init) {
 	if (type === 'blur' && t === activeElement)
 		activeElement = null;
 	const ok = dispatch(t, ev);
+	if (type === 'resize' && !target && typeof visualViewport !== 'undefined')
+		dispatch(visualViewport, new Event('resize'));
+	if (ok && t instanceof Element && t.isContentEditable) {
+		const ce = _ceHost(t);
+		if (ce) {
+			if (type === 'mousedown')
+				_ceHitPoint(ce, t, opts.clientX, opts.clientY, opts.shiftKey);
+			else if (type === 'keydown')
+				_ceKeyDefault(ce, ev);
+			else if (type === 'paste' && init.key)
+				_ceApplyEdit(ce, 'insertFromPaste', String(init.key));
+			else if (type === 'cut')
+				_ceApplyEdit(ce, 'deleteByCut', null);
+		}
+	}
 	/* a link saved here: the host does not follow it */
 	if (ok && type === 'click' && t instanceof Element &&
 	    activation(t, true))
@@ -1582,6 +1635,56 @@ function animationEvents() {
 				dispatch(el, new AnimationEvent('animationend', init));
 		});
 	}
+	if (transEls.size)
+		scheduleTransitionEnd();
+}
+const transEls = new Set();
+const transSig = new WeakMap();
+let transTimer = 0;
+function transState(el) {
+	const cs = getComputedStyle(el);
+	return (el.getAttribute('class') || '') + '\0' +
+		(el.getAttribute('style') || '') + '\0' +
+		cs.getPropertyValue('opacity') + '\0' +
+		cs.getPropertyValue('transform') + '\0' +
+		cs.getPropertyValue('visibility');
+}
+function hasTransListener(el) {
+	const m = el[LISTENERS];
+	return !!(m && m.transitionend && m.transitionend.length);
+}
+function scheduleTransitionEnd() {
+	if (api.worker || transTimer || !transEls.size)
+		return;
+	transTimer = addTimer(() => {
+		transTimer = 0;
+		if (!document.documentElement)
+			return;
+		getComputedStyle(document.documentElement).getPropertyValue('display');
+		for (const el of Array.from(transEls)) {
+			if (!hasTransListener(el)) {
+				transEls.delete(el);
+				transSig.delete(el);
+				continue;
+			}
+			if (!el.isConnected)
+				continue;
+			const prev = transSig.get(el);
+			const cur = transState(el);
+			if (prev === null || prev !== cur) {
+				transSig.set(el, cur);
+				dispatch(el, new TransitionEvent('transitionend', {
+					propertyName: 'opacity',
+					elapsedTime: 0,
+					bubbles: true,
+					cancelable: false,
+				}));
+				if (el.isConnected && hasTransListener(el) &&
+				    transSig.get(el) !== null)
+					transSig.set(el, transState(el));
+			}
+		}
+	}, 30, [], false);
 }
 function animationCheck() {
 	/* not in a worker: no document there */
@@ -2698,13 +2801,24 @@ class Element extends Node {
 		api.setAttr(this, n, str(v));
 		if (n === 'src' && this._loadOnSrc)
 			this._loadOnSrc();
+		if ((n === 'href' || n === 'rel') && api.name(this) === 'link')
+			linkLoad(this, false);
+		if (n === 'src' && typeof HTMLMediaElement === 'function' && this instanceof HTMLMediaElement)
+			mediaLoad(this);
+		if (n === 'muted' && typeof HTMLMediaElement === 'function' && this instanceof HTMLMediaElement)
+			api.player(this, M_MUTE, 1);
 		if ((n === 'width' || n === 'height') && this._resized)
 			this._resized();
 	}
 	setAttributeNS(ns, n, v) {
 		this.setAttribute(String(n).replace(/^xlink:|^xml:/, ''), v);
 	}
-	removeAttribute(n) { api.removeAttr(this, lowerHTML(this, n)); }
+	removeAttribute(n) {
+		n = lowerHTML(this, n);
+		api.removeAttr(this, n);
+		if (n === 'muted' && typeof HTMLMediaElement === 'function' && this instanceof HTMLMediaElement)
+			api.player(this, M_MUTE, 0);
+	}
 	removeAttributeNS(ns, n) { api.removeAttr(this, String(n)); }
 	hasAttribute(n) { return api.getAttr(this, lowerHTML(this, n)) !== null; }
 	hasAttributeNS(ns, n) { return api.getAttr(this, String(n)) !== null; }
@@ -3038,11 +3152,49 @@ class Element extends Node {
 		return r;
 	}
 	get shadowRoot() { return api.shadowRoot(this); }
+	get contentEditable() {
+		const v = this.getAttribute('contenteditable');
+		if (v === null) return 'inherit';
+		const l = String(v).toLowerCase();
+		if (l === '' || l === 'true') return 'true';
+		if (l === 'plaintext-only') return 'plaintext-only';
+		if (l === 'false') return 'false';
+		return 'inherit';
+	}
+	set contentEditable(v) {
+		const l = String(v).toLowerCase();
+		if (l === 'inherit') this.removeAttribute('contenteditable');
+		else if (l === 'true' || l === '' || l === 'false' || l === 'plaintext-only')
+			this.setAttribute('contenteditable', l === '' ? 'true' : l);
+	}
+	get isContentEditable() {
+		for (let n = this; n && n.nodeType === 1; n = n.parentNode) {
+			const v = n.getAttribute('contenteditable');
+			if (v !== null) {
+				const l = String(v).toLowerCase();
+				if (l === 'false') return false;
+				if (l === '' || l === 'true' || l === 'plaintext-only') return true;
+			}
+		}
+		return false;
+	}
 	get assignedSlot() { return assignedSlot(this); }
-	animate() {
-		return { finished: Promise.resolve(), cancel() {}, play() {},
-			pause() {}, finish() {}, onfinish: null,
-			addEventListener() {} };
+	animate(kf, opts) {
+		const dur = typeof opts === 'number' ? opts : (opts && typeof opts.duration === 'number' ? opts.duration : 0);
+		const eff = {
+			target: this,
+			getTiming() { return { duration: dur, delay: 0, endDelay: 0, iterations: 1, fill: 'none', direction: 'normal', easing: 'linear' }; },
+			getComputedTiming() { return { duration: dur, activeDuration: dur, endTime: dur, localTime: dur, progress: 1, currentIteration: 0 }; },
+			updateTiming() {},
+		};
+		const p = Promise.resolve();
+		return {
+			effect: eff, finished: p, ready: p, playState: 'finished',
+			currentTime: dur, startTime: 0, playbackRate: 1,
+			onfinish: null, oncancel: null,
+			cancel() {}, finish() {}, play() {}, pause() {}, reverse() {},
+			addEventListener() {}, removeEventListener() {},
+		};
 	}
 	getAnimations() { return []; }
 	requestFullscreen() { return Promise.reject(new DOMException('',
@@ -3170,10 +3322,6 @@ class HTMLElement extends Element {
 		const r = api.rect(this);
 		return r ? Math.round(r[3]) : 0;
 	}
-	get isContentEditable() {
-		return this.getAttribute('contenteditable') === 'true' ||
-			this.getAttribute('contenteditable') === '';
-	}
 	/* blur, focusout, focus, focusin; each with the other element as
 	 * relatedTarget: a move inside one shadow tree stops at its host */
 	focus() {
@@ -3247,7 +3395,24 @@ class SVGElement extends Element {
 }
 /* What scripts test SVG support by (Modernizr: createSVGRect; a site
  * told it has none hides its icons), and the plain objects they give */
-class SVGSVGElement extends SVGElement {
+class SVGGraphicsElement extends SVGElement {}
+class SVGGeometryElement extends SVGGraphicsElement {}
+class SVGImageElement extends SVGGraphicsElement {}
+class SVGGElement extends SVGGraphicsElement {}
+class SVGPathElement extends SVGGeometryElement {}
+class SVGCircleElement extends SVGGeometryElement {}
+class SVGRectElement extends SVGGeometryElement {}
+class SVGLineElement extends SVGGeometryElement {}
+class SVGPolygonElement extends SVGGeometryElement {}
+class SVGPolylineElement extends SVGGeometryElement {}
+class SVGTextElement extends SVGGraphicsElement {}
+class SVGUseElement extends SVGGraphicsElement {}
+class SVGDefsElement extends SVGGraphicsElement {}
+class SVGClipPathElement extends SVGElement {}
+class SVGMaskElement extends SVGElement {}
+class SVGSymbolElement extends SVGGraphicsElement {}
+class SVGForeignObjectElement extends SVGGraphicsElement {}
+class SVGSVGElement extends SVGGraphicsElement {
 	createSVGRect() { return new DOMRect(0, 0, 0, 0); }
 	createSVGPoint() {
 		return { x: 0, y: 0, matrixTransform() { return this; } };
@@ -4676,6 +4841,10 @@ class CanvasRenderingContext2D {
 		if (!c2dSource(image))
 			throw new TypeError('not an image nor a canvas');
 		a = a.map(Number);
+		if (typeof HTMLVideoElement === 'function' && image instanceof HTMLVideoElement) {
+			const vs = api.c2dSize(image);
+			if (!vs || vs[0] <= 0 || vs[1] <= 0) return;
+		}
 		const size = c2dSize(image);
 		if (!size)
 			return;
@@ -4736,7 +4905,8 @@ for (const k of Object.keys(pathMethods))
 /* What drawImage() and createPattern() take */
 function c2dSource(el) {
 	return el instanceof HTMLImageElement ||
-		el instanceof HTMLCanvasElement;
+		el instanceof HTMLCanvasElement ||
+		(typeof HTMLVideoElement === 'function' && el instanceof HTMLVideoElement);
 }
 /* Its size when it has pixels now, else null; an image not asked for
  * yet is, for a later call */
@@ -5358,7 +5528,8 @@ html('HTMLMediaElement', [], (B) => class extends B {
 		if (this._ms)
 			return this._ms.duration;
 		const s = this._st;
-		return s && s.duration > 0 ? s.duration : NaN;
+		if (s && s.duration > 0) return s.duration;
+		return this._meta && this._meta.duration > 0 ? this._meta.duration : NaN;
 	}
 	get readyState() {
 		const s = this._st;
@@ -5373,16 +5544,17 @@ html('HTMLMediaElement', [], (B) => class extends B {
 						this._ms.readyState === 'ended' ? 4 : 2;
 			return 1;
 		}
-		return s && (s.duration > 0 || s.width) ? 4 : 0;
+		if (s && (s.duration > 0 || s.width)) return 4;
+		return this._meta ? 4 : 0;
 	}
-	get networkState() { return this._st ? 1 : 0; }
+	get networkState() { return (this._st || this._meta) ? 1 : 0; }
 	get videoWidth() {
 		const s = this._st;
-		return s ? s.width : 0;
+		return (s && s.width) ? s.width : (this._meta ? this._meta.width : 0);
 	}
 	get videoHeight() {
 		const s = this._st;
-		return s ? s.height : 0;
+		return (s && s.height) ? s.height : (this._meta ? this._meta.height : 0);
 	}
 	get volume() { return this._volume === undefined ? 1 : this._volume; }
 	set volume(v) {
@@ -5390,10 +5562,13 @@ html('HTMLMediaElement', [], (B) => class extends B {
 		api.player(this, M_VOLUME, this._volume);
 		dispatch(this, new Event('volumechange'));
 	}
-	get muted() { return this.hasAttribute('muted'); }
+	get defaultMuted() { return this.hasAttribute('muted'); }
+	set defaultMuted(v) { this.toggleAttribute('muted', !!v); }
+	get muted() { return this._muted !== undefined ? this._muted : this.hasAttribute('muted'); }
 	set muted(v) {
+		this._muted = !!v;
 		this.toggleAttribute('muted', !!v);
-		api.player(this, M_MUTE, v ? 1 : 0);
+		api.player(this, M_MUTE, this._muted ? 1 : 0);
 		dispatch(this, new Event('volumechange'));
 	}
 	get playbackRate() { return 1; }
@@ -5445,9 +5620,18 @@ html('HTMLMediaElement', [], (B) => class extends B {
 	canPlayType(t) { return api.canPlay(String(t)) ? 'maybe' : ''; }
 	load() { mediaLoad(this, true); }
 	play() {
-		if (!api.player(this, M_PLAY, 0))
+		if (!api.player(this, M_PLAY, 0)) {
+			if (!this.isConnected && api.name(this) === 'video' && this._meta) {
+				dispatch(this, new Event('play'));
+				dispatch(this, new Event('playing'));
+				return Promise.resolve();
+			}
 			return Promise.reject(new DOMException('cannot play',
 				'NotSupportedError'));
+		}
+		api.player(this, M_MUTE, this.muted ? 1 : 0);
+		if (this._volume !== undefined)
+			api.player(this, M_VOLUME, this._volume);
 		if (this._seekTo)
 			api.player(this, M_SEEK, this._seekTo);
 		this._seekTo = 0;
@@ -5510,6 +5694,50 @@ function invalid(what) { return new DOMException(what, 'InvalidStateError'); }
 
 /* The element's source: srcObject, else a src from createObjectURL();
  * a new one closes the player of the old one */
+function _probeMediaMeta(u8, type, isVideo) {
+	const meta = { duration: 1, width: isVideo ? 640 : 0, height: isVideo ? 360 : 0 };
+	if (!u8 || u8.length < 16) return meta;
+	const u32 = (o) => ((u8[o] << 24) | (u8[o + 1] << 16) | (u8[o + 2] << 8) | u8[o + 3]) >>> 0;
+	const tag4 = (o) => String.fromCharCode(u8[o], u8[o + 1], u8[o + 2], u8[o + 3]);
+	const walkIso = (start, end, depth) => {
+		if (depth > 4) return;
+		for (let p = start; p + 8 <= end; ) {
+			let sz = u32(p), hdr = 8;
+			const tp = tag4(p + 4);
+			if (sz === 1 && p + 16 <= end) {
+				sz = u32(p + 8) * 4294967296 + u32(p + 12);
+				hdr = 16;
+			} else if (sz === 0) {
+				sz = end - p;
+			}
+			if (sz < hdr || p + sz > end) break;
+			const body = p + hdr, next = p + sz;
+			if (tp === 'moov' || tp === 'trak') {
+				walkIso(body, next, depth + 1);
+			} else if (tp === 'mvhd' && body + 20 <= next) {
+				const ver = u8[body];
+				if (ver === 0 && body + 20 <= next) {
+					const ts = u32(body + 12), dur = u32(body + 16);
+					if (ts > 0 && dur > 0) meta.duration = dur / ts;
+				} else if (ver === 1 && body + 32 <= next) {
+					const ts = u32(body + 20), dur = u32(body + 24) * 4294967296 + u32(body + 28);
+					if (ts > 0 && dur > 0) meta.duration = dur / ts;
+				}
+			} else if (tp === 'tkhd' && isVideo) {
+				const ver = u8[body];
+				const wo = ver === 1 ? body + 88 : body + 76;
+				if (wo + 8 <= next) {
+					const w = u32(wo) >>> 16, h = u32(wo + 4) >>> 16;
+					if (w > 0 && h > 0) { meta.width = w; meta.height = h; }
+				}
+			}
+			p = next;
+		}
+	};
+	if (tag4(4) === 'ftyp' || (type && /mp4|quicktime|m4v|m4a/i.test(type)))
+		walkIso(0, u8.length, 0);
+	return meta;
+}
 function mediaLoad(el, reload) {
 	const src = el.getAttribute('src');
 	const ms = el._srcObject instanceof MediaSource ? el._srcObject :
@@ -5523,8 +5751,44 @@ function mediaLoad(el, reload) {
 	}
 	el._loaded = src;
 	el._seekMark = undefined;
-	if (ms instanceof MediaSource && !el._ms)
+	el._meta = null;
+	const mgen = el._mgen = (el._mgen || 0) + 1;
+	if (ms instanceof MediaSource && !el._ms) {
 		ms._attach(el);
+		return;
+	}
+	if (src && /^(blob|data):/i.test(src)) {
+		const d = localURL(src);
+		if (d && d.body && d.body.length) {
+			const isVid = el.localName === 'video';
+			const meta = _probeMediaMeta(d.body, d.type, isVid);
+			addTimer(() => {
+				if (el._mgen !== mgen) return;
+				if (api.playerState(el)) return;
+				el._meta = meta;
+				dispatch(el, new Event('loadstart'));
+				dispatch(el, new Event('durationchange'));
+				dispatch(el, new Event('loadedmetadata'));
+				dispatch(el, new Event('loadeddata'));
+				dispatch(el, new Event('canplay'));
+				dispatch(el, new Event('canplaythrough'));
+				if ((el.isConnected || api.name(el) === 'audio') && el.hasAttribute('autoplay'))
+					el.play().catch(() => {});
+			}, 10, [], false);
+		} else if (el.hasAttribute('autoplay')) {
+			addTimer(() => {
+				if (el._mgen !== mgen) return;
+				if ((el.isConnected || api.name(el) === 'audio') && el.hasAttribute('autoplay') && !api.playerState(el))
+					el.play().catch(() => {});
+			}, 20, [], false);
+		}
+	} else if (src && el.hasAttribute('autoplay')) {
+		addTimer(() => {
+			if (el._mgen !== mgen) return;
+			if ((el.isConnected || api.name(el) === 'audio') && el.hasAttribute('autoplay') && !api.playerState(el))
+				el.play().catch(() => {});
+		}, 20, [], false);
+	}
 }
 
 class TextTrackCueList {
@@ -6091,9 +6355,15 @@ api.protoFor = function (type, name, ns) {
 	case S_TEXT: return Text.prototype;
 	case S_COMMENT: return Comment.prototype;
 	}
-	if (ns === NS_SVG)
-		return name === 'svg' ? SVGSVGElement.prototype :
-			SVGElement.prototype;
+	if (ns === NS_SVG) {
+		const svgMap = { svg: SVGSVGElement, image: SVGImageElement, g: SVGGElement,
+			path: SVGPathElement, circle: SVGCircleElement, rect: SVGRectElement,
+			line: SVGLineElement, polygon: SVGPolygonElement, polyline: SVGPolylineElement,
+			text: SVGTextElement, use: SVGUseElement, defs: SVGDefsElement,
+			clippath: SVGClipPathElement, mask: SVGMaskElement, symbol: SVGSymbolElement,
+			foreignobject: SVGForeignObjectElement };
+		return (svgMap[name.toLowerCase()] || SVGElement).prototype;
+	}
 	if (ns !== NS_HTML)
 		return ns === 3 ? MathMLElement.prototype : Element.prototype;
 	const c = customs.get(name);
@@ -6410,8 +6680,22 @@ class Document extends Node {
 		return r;
 	}
 	getSelection() { return g.getSelection(); }
-	execCommand() { return false; }
-	queryCommandSupported() { return false; }
+	execCommand(cmd, ui, val) {
+		if (!activeElement || !activeElement.isContentEditable)
+			return false;
+		const ce = _ceHost(activeElement);
+		if (!ce) return false;
+		const c = String(cmd || '').toLowerCase();
+		if (c === 'inserttext') { _ceApplyEdit(ce, 'insertText', val == null ? '' : String(val)); return true; }
+		if (c === 'delete') { _ceApplyEdit(ce, 'deleteContentBackward', null); return true; }
+		if (c === 'forwarddelete') { _ceApplyEdit(ce, 'deleteContentForward', null); return true; }
+		if (c === 'insertlinebreak') { _ceApplyEdit(ce, 'insertLineBreak', null); return true; }
+		if (c === 'selectall') { selection.selectAllChildren(ce); _ceFireSelChange(); return true; }
+		return false;
+	}
+	queryCommandSupported(cmd) {
+		return /^(inserttext|delete|forwarddelete|insertlinebreak|selectall)$/i.test(String(cmd || ''));
+	}
 	exitFullscreen() { return Promise.resolve(); }
 	startViewTransition(cb) {
 		const p = Promise.resolve().then(() => cb && cb());
@@ -6530,7 +6814,41 @@ const NodeFilter = { FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3,
 	SHOW_DOCUMENT: 256, SHOW_DOCUMENT_TYPE: 512,
 	SHOW_DOCUMENT_FRAGMENT: 1024 };
 
-/* A minimal Range: enough for createContextualFragment and friends */
+function _nodeLen(n) {
+	if (!n) return 0;
+	const t = api.type(n);
+	if (t === S_TEXT || t === S_COMMENT) return api.data(n).length;
+	return api.children(n, false).length;
+}
+function _childIdx(n) {
+	let i = 0;
+	for (let p = api.prev(n); p; p = api.prev(p)) i++;
+	return i;
+}
+function _commonAnc(a, b) {
+	if (!a) return b || document;
+	if (!b || a === b) return a;
+	const s = new Set();
+	for (let n = a; n; n = api.parent(n)) s.add(n);
+	for (let n = b; n; n = api.parent(n)) if (s.has(n)) return n;
+	return a;
+}
+function _cmpPoint(n1, o1, n2, o2) {
+	if (n1 === n2) return o1 < o2 ? -1 : o1 > o2 ? 1 : 0;
+	if (!n1 || !n2) return 0;
+	const pos = n1.compareDocumentPosition(n2);
+	if (pos & 16) {
+		let c = n2;
+		while (c && api.parent(c) !== n1) c = api.parent(c);
+		return c && _childIdx(c) < o1 ? 1 : -1;
+	}
+	if (pos & 8) {
+		let c = n1;
+		while (c && api.parent(c) !== n2) c = api.parent(c);
+		return c && _childIdx(c) < o2 ? -1 : 1;
+	}
+	return (pos & 4) ? -1 : 1;
+}
 class Range {
 	constructor() {
 		this.startContainer = this.endContainer = document;
@@ -6538,35 +6856,163 @@ class Range {
 		this.collapsed = true;
 		this.commonAncestorContainer = document;
 	}
-	setStart(n, o) { this.startContainer = n; this.startOffset = o; }
-	setEnd(n, o) { this.endContainer = n; this.endOffset = o; }
-	setStartBefore(n) { this.startContainer = n; }
-	setStartAfter(n) { this.startContainer = n; }
-	setEndBefore(n) { this.endContainer = n; }
-	setEndAfter(n) { this.endContainer = n; }
-	selectNode(n) { this.startContainer = this.endContainer = n; }
-	selectNodeContents(n) { this.startContainer = this.endContainer = n; }
-	collapse() { this.collapsed = true; }
-	cloneRange() { return Object.assign(new Range(), this); }
+	_sync() {
+		this.collapsed = (this.startContainer === this.endContainer && this.startOffset === this.endOffset);
+		this.commonAncestorContainer = _commonAnc(this.startContainer, this.endContainer);
+	}
+	setStart(n, o) {
+		if (!n) return;
+		o = Math.max(0, Math.min(o | 0, _nodeLen(n)));
+		this.startContainer = n;
+		this.startOffset = o;
+		if (!this.endContainer || rootOf(n) !== rootOf(this.endContainer) ||
+		    _cmpPoint(this.startContainer, this.startOffset, this.endContainer, this.endOffset) > 0) {
+			this.endContainer = n;
+			this.endOffset = o;
+		}
+		this._sync();
+	}
+	setEnd(n, o) {
+		if (!n) return;
+		o = Math.max(0, Math.min(o | 0, _nodeLen(n)));
+		this.endContainer = n;
+		this.endOffset = o;
+		if (!this.startContainer || rootOf(n) !== rootOf(this.startContainer) ||
+		    _cmpPoint(this.startContainer, this.startOffset, this.endContainer, this.endOffset) > 0) {
+			this.startContainer = n;
+			this.startOffset = o;
+		}
+		this._sync();
+	}
+	setStartBefore(n) { const p = n && api.parent(n); if (p) this.setStart(p, _childIdx(n)); }
+	setStartAfter(n) { const p = n && api.parent(n); if (p) this.setStart(p, _childIdx(n) + 1); }
+	setEndBefore(n) { const p = n && api.parent(n); if (p) this.setEnd(p, _childIdx(n)); }
+	setEndAfter(n) { const p = n && api.parent(n); if (p) this.setEnd(p, _childIdx(n) + 1); }
+	selectNode(n) { this.setStartBefore(n); this.setEndAfter(n); }
+	selectNodeContents(n) { if (!n) return; this.startContainer = this.endContainer = n; this.startOffset = 0; this.endOffset = _nodeLen(n); this._sync(); }
+	collapse(toStart = false) {
+		if (toStart) {
+			this.endContainer = this.startContainer;
+			this.endOffset = this.startOffset;
+		} else {
+			this.startContainer = this.endContainer;
+			this.startOffset = this.endOffset;
+		}
+		this._sync();
+	}
+	compareBoundaryPoints(how, src) {
+		if (!src) return 0;
+		const aN = (how === 0 || how === 3) ? this.startContainer : this.endContainer;
+		const aO = (how === 0 || how === 3) ? this.startOffset : this.endOffset;
+		const bN = (how === 0 || how === 1) ? src.startContainer : src.endContainer;
+		const bO = (how === 0 || how === 1) ? src.startOffset : src.endOffset;
+		return _cmpPoint(aN, aO, bN, bO);
+	}
+	cloneRange() {
+		const r = new Range();
+		r.startContainer = this.startContainer; r.startOffset = this.startOffset;
+		r.endContainer = this.endContainer; r.endOffset = this.endOffset;
+		r._sync();
+		return r;
+	}
 	detach() {}
 	createContextualFragment(html) {
 		const c = this.startContainer;
-		return api.parse(c && api.type(c) === S_EL ? c : null,
-			String(html));
+		const el = c && api.type(c) === S_EL ? c : (c && api.parent(c) && api.type(api.parent(c)) === S_EL ? api.parent(c) : null);
+		return api.parse(el, String(html));
 	}
-	getBoundingClientRect() { return new DOMRect(); }
-	getClientRects() { return list([]); }
-	toString() { return ''; }
-	deleteContents() {}
-	extractContents() { return api.createFragment(); }
+	getBoundingClientRect() {
+		let el = this.startContainer;
+		if (el && api.type(el) === S_EL) {
+			const ch = api.children(el, false)[this.startOffset];
+			if (ch && api.type(ch) === S_EL) el = ch;
+		} else if (el) {
+			el = el.parentElement;
+		}
+		return el && el.getBoundingClientRect ? el.getBoundingClientRect() : new DOMRect();
+	}
+	getClientRects() {
+		const r = this.getBoundingClientRect();
+		return list(r && (r.width > 0 || r.height > 0) ? [r] : []);
+	}
+	toString() {
+		if (this.collapsed || !this.startContainer || !this.endContainer) return '';
+		if (this.startContainer === this.endContainer && api.type(this.startContainer) === S_TEXT)
+			return api.data(this.startContainer).slice(this.startOffset, this.endOffset);
+		const anc = this.commonAncestorContainer;
+		if (!anc) return '';
+		let out = '';
+		const tw = new TreeWalker(anc, NodeFilter.SHOW_TEXT, null);
+		for (let tn = tw.nextNode(); tn; tn = tw.nextNode()) {
+			const d = api.data(tn);
+			const cStart = _cmpPoint(tn, d.length, this.startContainer, this.startOffset);
+			const cEnd = _cmpPoint(tn, 0, this.endContainer, this.endOffset);
+			if (cStart <= 0 || cEnd >= 0) continue;
+			const lo = tn === this.startContainer ? this.startOffset : 0;
+			const hi = tn === this.endContainer ? this.endOffset : d.length;
+			if (hi > lo) out += d.slice(lo, hi);
+		}
+		return out;
+	}
+	deleteContents() {
+		if (this.collapsed || !this.startContainer || !this.endContainer) return;
+		if (this.startContainer === this.endContainer) {
+			const c = this.startContainer;
+			if (api.type(c) === S_TEXT || api.type(c) === S_COMMENT) {
+				c.deleteData(this.startOffset, this.endOffset - this.startOffset);
+			} else {
+				const ch = api.children(c, false);
+				for (let i = this.endOffset - 1; i >= this.startOffset; i--)
+					if (ch[i]) api.remove(ch[i]);
+			}
+			this.collapse(true);
+			return;
+		}
+		const anc = this.commonAncestorContainer;
+		const toRemove = [];
+		if (anc) {
+			const tw = new TreeWalker(anc, NodeFilter.SHOW_ALL, null);
+			for (let n = tw.nextNode(); n; n = tw.nextNode()) {
+				if (n === this.startContainer || n === this.endContainer ||
+				    n.contains(this.startContainer) || n.contains(this.endContainer))
+					continue;
+				if (_cmpPoint(n, 0, this.startContainer, this.startOffset) >= 0 &&
+				    _cmpPoint(n, _nodeLen(n), this.endContainer, this.endOffset) <= 0)
+					toRemove.push(n);
+			}
+		}
+		if (api.type(this.startContainer) === S_TEXT) {
+			const len = api.data(this.startContainer).length;
+			if (this.startOffset < len)
+				this.startContainer.deleteData(this.startOffset, len - this.startOffset);
+		}
+		if (api.type(this.endContainer) === S_TEXT && this.endOffset > 0) {
+			this.endContainer.deleteData(0, this.endOffset);
+		}
+		for (const n of toRemove) if (api.parent(n)) api.remove(n);
+		this.collapse(true);
+	}
+	extractContents() { const f = api.createFragment(); this.deleteContents(); return f; }
 	cloneContents() { return api.createFragment(); }
 	insertNode(n) {
 		const c = this.startContainer;
-		if (c && api.type(c) !== S_TEXT)
-			c.insertBefore(n, c.childNodes[this.startOffset] || null);
+		if (!c) return;
+		if (api.type(c) === S_TEXT) {
+			const p = api.parent(c);
+			if (!p) return;
+			if (this.startOffset <= 0) insert(p, n, c);
+			else if (this.startOffset >= api.data(c).length) insert(p, n, api.next(c));
+			else { const rest = c.splitText(this.startOffset); insert(p, n, rest); }
+		} else {
+			const ch = api.children(c, false);
+			insert(c, n, ch[this.startOffset] || null);
+		}
 	}
 	surroundContents() {}
 }
+Range.START_TO_START = 0; Range.START_TO_END = 1; Range.END_TO_END = 2; Range.END_TO_START = 3;
+Range.prototype.START_TO_START = 0; Range.prototype.START_TO_END = 1;
+Range.prototype.END_TO_END = 2; Range.prototype.END_TO_START = 3;
 
 /* Location */
 let href = api.url;
@@ -6615,17 +7061,32 @@ function newWindow(target) {
 	return !!target && !/^_(self|top|parent)$/i.test(target);
 }
 
+function _syncHist(push) {
+	const flags = (push ? 1 : 0) | (stateIndex > 0 ? 2 : 0) |
+		(stateIndex + 1 < states.length ? 4 : 0) | 8;
+	api.showURL(href, flags);
+}
 function navigate(url, replace) {
 	const to = api.resolve(href, url) || url;
 	const strip = (u) => u.replace(/#.*$/, '');
-	if (strip(to) === strip(href) && to.includes('#')) {
-		/* a fragment: no load, a hashchange */
+	if (strip(to) === strip(href) && (to.includes('#') || href.includes('#'))) {
 		const old = href;
 		href = to;
-		api.navigate(to, replace);
-		if (old !== to)
+		if (old !== to) {
+			if (replace) {
+				states[stateIndex] = { state: null, url: href };
+			} else {
+				states.splice(stateIndex + 1);
+				states.push({ state: null, url: href });
+				stateIndex++;
+			}
+			_syncHist(!replace);
+			const h = to.includes('#') ? to.slice(to.indexOf('#') + 1) : '';
+			const el = h && document ? document.getElementById(h) : null;
+			if (el && el.scrollIntoView) el.scrollIntoView();
 			addTimer(() => dispatch(g, new HashChangeEvent('hashchange',
 				{ oldURL: old, newURL: to })), 0, [], false);
+		}
 		return;
 	}
 	api.navigate(to, replace);
@@ -6636,7 +7097,7 @@ function navigate(url, replace) {
  * origin only, as browsers (a SecurityError: the address bar would
  * lie, and the host would take the page for that URL's) */
 function rewrite(url) {
-	if (url === undefined || url === null)
+	if (url === undefined || url === null || url === '')
 		return href;
 	const to = api.resolve(href, String(url));
 	if (!to)
@@ -6659,23 +7120,27 @@ const history = {
 		states.splice(stateIndex + 1);
 		states.push({ state, url: href });
 		stateIndex++;
-		api.showURL(href, true);
+		_syncHist(true);
 	},
 	replaceState(state, title, url) {
 		href = rewrite(url);
 		states[stateIndex] = { state, url: href };
-		api.showURL(href, false);
+		_syncHist(false);
 	},
 	go(n) {
 		n = n | 0;
 		const to = stateIndex + n;
 		if (!n || to < 0 || to >= states.length)
 			return;
+		const old = href;
 		stateIndex = to;
 		href = states[to].url;
-		api.showURL(href, false);
-		addTimer(() => dispatch(g, new PopStateEvent('popstate',
-			{ state: states[to].state })), 0, [], false);
+		_syncHist(false);
+		addTimer(() => {
+			dispatch(g, new PopStateEvent('popstate', { state: states[to].state }));
+			if (old !== href && (old.includes('#') || href.includes('#')))
+				dispatch(g, new HashChangeEvent('hashchange', { oldURL: old, newURL: href }));
+		}, 0, [], false);
 	},
 	back() { this.go(-1); },
 	forward() { this.go(1); },
@@ -6887,17 +7352,38 @@ class URL {
 			h.slice(8, 12) + '-' + h.slice(12, 16) + '-' + h.slice(16, 20) +
 			'-' + h.slice(20);
 		objectURLs.set(u, o);
+		try {
+			const l = localURL(u);
+			if (l && l.body && l.body.length && api.blobPut)
+				api.blobPut(u, bufferOf(l.body));
+		} catch (e) {}
 		return u;
 	}
-	static revokeObjectURL(u) { objectURLs.delete(String(u)); }
+	static revokeObjectURL(u) {
+		const s = String(u);
+		objectURLs.delete(s);
+		try { if (api.blobDel) api.blobDel(s); } catch (e) {}
+	}
 }
 
 /* Text encoding */
 /* Bytes are Uint8Arrays; UTF-8 is native */
 function asBytes(b) {
-	return b instanceof Uint8Array ? b : b instanceof ArrayBuffer ?
-		new Uint8Array(b) : ArrayBuffer.isView(b) ?
-		new Uint8Array(b.buffer, b.byteOffset, b.byteLength) : null;
+	if (!b || typeof b !== 'object') return null;
+	if (b instanceof Uint8Array) return b;
+	if (typeof Blob !== 'undefined' && b instanceof Blob) return b._b;
+	if (b._b && b._b !== b) {
+		const inner = asBytes(b._b);
+		if (inner) return inner;
+	}
+	if (b instanceof ArrayBuffer) return new Uint8Array(b);
+	if (ArrayBuffer.isView(b))
+		return new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+	if (b.buffer && typeof b.byteLength === 'number') {
+		const off = typeof b.byteOffset === 'number' ? b.byteOffset : 0;
+		try { return new Uint8Array(b.buffer, off, b.byteLength); } catch (_) {}
+	}
+	return null;
 }
 /* A latin1 string's bytes (data: URLs, atob()); UTF-8 beyond latin1 */
 function latin1Bytes(s) {
@@ -7008,8 +7494,11 @@ function atob(s) {
 /* Blobs and form data, enough for the usual uses */
 class Blob {
 	constructor(parts = [], opts = {}) {
-		const l = [...parts].map((p) => p instanceof Blob ? p._b :
-			asBytes(p) || new TextEncoder().encode(p));
+		const l = [...parts].map((p) => {
+			if (p instanceof Blob || (p && p._b instanceof Uint8Array)) return p._b;
+			const u = asBytes(p);
+			return u || new TextEncoder().encode(p);
+		});
 		this._b = new Uint8Array(l.reduce((n, b) => n + b.length, 0));
 		let n = 0;
 		for (const b of l) {
@@ -7024,6 +7513,7 @@ class Blob {
 	bytes() { return Promise.resolve(this._b.slice()); }
 	slice(a, b, type) { return new Blob([this._b.slice(a, b)], { type }); }
 	stream() { return new Response(this._b).body; }
+	get [Symbol.toStringTag]() { return 'Blob'; }
 }
 class File extends Blob {
 	constructor(parts, name, opts = {}) {
@@ -7032,40 +7522,78 @@ class File extends Blob {
 		this.lastModified = opts.lastModified || Date.now();
 	}
 }
+function _blobBytes(blob) {
+	return blob && blob._b ? blob._b : (asBytes(blob) || new Uint8Array(0));
+}
 class FileReader extends EventTarget {
 	constructor() {
 		super();
 		this.readyState = 0;
 		this.result = null;
 		this.error = null;
+		this._aborted = false;
 	}
-	_finish(val) {
-		this.readyState = 2;
-		this.result = val;
+	_finish(val, total) {
+		this._aborted = false;
 		addTimer(() => {
-			dispatch(this, new ProgressEvent('load'));
-			dispatch(this, new ProgressEvent('loadend'));
+			if (this._aborted) return;
+			const pe = { lengthComputable: true, loaded: total, total };
+			dispatch(this, new ProgressEvent('loadstart', pe));
+			this.readyState = 2;
+			this.result = val;
+			dispatch(this, new ProgressEvent('progress', pe));
+			dispatch(this, new ProgressEvent('load', pe));
+			dispatch(this, new ProgressEvent('loadend', pe));
 		}, 0, [], false);
 	}
 	readAsArrayBuffer(blob) {
+		const b = _blobBytes(blob);
 		this.readyState = 1;
-		this._finish(blob instanceof Blob ? bufferOf(blob._b) : new ArrayBuffer(0));
+		this._finish(bufferOf(b), b.length);
 	}
 	readAsText(blob) {
+		const b = _blobBytes(blob);
 		this.readyState = 1;
-		this._finish(blob instanceof Blob ? api.utf8Decode(blob._b) : '');
+		this._finish(api.utf8Decode(b), b.length);
+	}
+	readAsBinaryString(blob) {
+		const b = _blobBytes(blob);
+		this.readyState = 1;
+		let s = '';
+		for (let i = 0; i < b.length; i += 8192)
+			s += String.fromCharCode.apply(null, b.subarray(i, i + 8192));
+		this._finish(s, b.length);
 	}
 	readAsDataURL(blob) {
-		this.readyState = 1;
-		const b = blob instanceof Blob ? blob._b : new Uint8Array(0);
-		let bin = '';
-		for (let i = 0; i < b.length; i++) bin += String.fromCharCode(b[i]);
+		const b = _blobBytes(blob);
 		const mime = (blob && blob.type) || 'application/octet-stream';
-		this._finish('data:' + mime + ';base64,' + btoa(bin));
+		this.readyState = 1;
+		this._finish('data:' + mime + ';base64,' + bytesB64(b), b.length);
 	}
-	abort() { this.readyState = 2; }
+	abort() {
+		this._aborted = true;
+		this.readyState = 2;
+		dispatch(this, new ProgressEvent('abort'));
+		dispatch(this, new ProgressEvent('loadend'));
+	}
 }
 FileReader.EMPTY = 0; FileReader.LOADING = 1; FileReader.DONE = 2;
+class FileReaderSync {
+	readAsArrayBuffer(blob) { return bufferOf(_blobBytes(blob)); }
+	readAsText(blob) { return api.utf8Decode(_blobBytes(blob)); }
+	readAsBinaryString(blob) {
+		const b = _blobBytes(blob);
+		let s = '';
+		for (let i = 0; i < b.length; i += 8192)
+			s += String.fromCharCode.apply(null, b.subarray(i, i + 8192));
+		return s;
+	}
+	readAsDataURL(blob) {
+		const b = _blobBytes(blob);
+		const mime = (blob && blob.type) || 'application/octet-stream';
+		return 'data:' + mime + ';base64,' + bytesB64(b);
+	}
+}
 for (const ev of ['loadstart', 'progress', 'abort', 'error', 'load', 'loadend'])
 	Object.defineProperty(FileReader.prototype, 'on' + ev, {
 		get() { return (this[HANDLERS] && this[HANDLERS][ev]) || null; },
@@ -7192,7 +7720,7 @@ function bodyString(b) {
 		return String(b);
 	if (b instanceof FormData)
 		return multipart(b);
-	if (b instanceof Blob)
+	if (b instanceof Blob || (b && b._b instanceof Uint8Array))
 		return b._b;
 	return asBytes(b) || String(b);
 }
@@ -7205,7 +7733,8 @@ function bodyType(b) {
 		return 'multipart/form-data; boundary=' + boundary(b);
 	if (b instanceof Blob)
 		return b.type || null;
-	if (b === undefined || b === null || asBytes(b))
+	if (b === undefined || b === null || asBytes(b) ||
+	    (typeof b === 'object' && typeof b.getReader === 'function'))
 		return null;
 	return 'text/plain;charset=UTF-8';
 }
@@ -7334,10 +7863,34 @@ const STATUS_TEXT = { 200: 'OK', 201: 'Created', 204: 'No Content',
 	400: 'Bad Request', 401: 'Unauthorized', 403: 'Forbidden',
 	404: 'Not Found', 500: 'Internal Server Error' };
 
+function _readStreamBytes(rs) {
+	const reader = rs.getReader();
+	const chunks = [];
+	let total = 0;
+	function pump() {
+		return reader.read().then((res) => {
+			if (res.done) {
+				const out = new Uint8Array(total);
+				let off = 0;
+				for (const c of chunks) { out.set(c, off); off += c.length; }
+				return out;
+			}
+			const v = res.value;
+			const u = asBytes(v);
+			const b = u || (v !== undefined && v !== null ? new TextEncoder().encode(v) : null);
+			if (b && b.length) { chunks.push(b); total += b.length; }
+			return pump();
+		});
+	}
+	return pump();
+}
 class Response {
 	constructor(body = null, init = {}) {
-		this._body = body === null ? '' : bodyString(body);
-		this._stream = null;
+		const isRS = !!(body && typeof body === 'object' && typeof body.getReader === 'function');
+		this._body = isRS ? null : (body === null ? '' : bodyString(body));
+		this._stream = isRS ? body : null;
+		this._srcStream = isRS ? body : null;
+		this._bufP = null;
 		this.status = init.status === undefined ? 200 : init.status;
 		this.statusText = init.statusText ||
 			STATUS_TEXT[this.status] || '';
@@ -7351,16 +7904,26 @@ class Response {
 		this.bodyUsed = false;
 	}
 	get ok() { return this.status >= 200 && this.status < 300; }
-	/* the whole body as one chunk */
 	get body() {
 		if (!this._stream) {
-			const b = this._body;
-			this._stream = new ReadableStream({ start: (c) => {
-				this.bodyUsed = true;
-				if (b.length)
-					c.enqueue(bodyBytes(b));
-				c.close();
-			} });
+			if (this._bufP) {
+				const p = this._bufP;
+				this._stream = new ReadableStream({ start: (c) => {
+					this.bodyUsed = true;
+					p.then((u) => {
+						if (u && u.length) c.enqueue(u.slice());
+						c.close();
+					}, (e) => c.error(e));
+				} });
+			} else {
+				const b = this._body;
+				this._stream = new ReadableStream({ start: (c) => {
+					this.bodyUsed = true;
+					if (b && b.length)
+						c.enqueue(bodyBytes(b));
+					c.close();
+				} });
+			}
 		}
 		return this._stream;
 	}
@@ -7368,6 +7931,15 @@ class Response {
 		if (this.bodyUsed)
 			return Promise.reject(new TypeError('body used'));
 		this.bodyUsed = true;
+		if (this._bufP)
+			return this._bufP;
+		if (this._srcStream) {
+			this._bufP = _readStreamBytes(this._srcStream).then((u) => {
+				this._body = u;
+				return u;
+			});
+			return this._bufP;
+		}
 		return Promise.resolve(this._body);
 	}
 	text() { return this._take().then(bodyText); }
@@ -7388,6 +7960,17 @@ class Response {
 		});
 	}
 	clone() {
+		if (this._srcStream) {
+			if (!this._bufP)
+				this._bufP = _readStreamBytes(this._srcStream).then((u) => {
+					this._body = u;
+					return u;
+				});
+			const r = new Response(null, this);
+			r.url = this.url;
+			r._bufP = this._bufP;
+			return r;
+		}
 		const r = new Response(this._body, this);
 		r.url = this.url;
 		return r;
@@ -7445,11 +8028,41 @@ class Request {
 
 /* A data: or blob: URL's bytes and type, or null */
 function localURL(url) {
+	const r = _localURL_orig(url);
+	if (r) return r;
+	if (typeof url === 'string' && /^blob:/i.test(url) && api.blobGet) {
+		const raw = api.blobGet(url.replace(/#.*/, ''));
+		const u = asBytes(raw);
+		if (u && u.length)
+			return { body: u, type: 'application/octet-stream' };
+	}
+	return null;
+}
+function _localURL_orig(url) {
 	if (!/^blob:/i.test(url))
 		return dataURL(url);
 	const b = objectURLs.get(url.replace(/#.*/, ''));
-	return b instanceof Blob ? { body: b._b, type: b.type ||
-		'application/octet-stream' } : null;
+	if (b && (b instanceof Blob || b._b instanceof Uint8Array))
+		return { body: b._b, type: b.type || 'application/octet-stream' };
+
+	if (url && String(url).startsWith('blob:') && api.blobGet) {
+		try {
+			const ab = api.blobGet(String(url));
+			if (ab && ab.byteLength) {
+				const u8 = new Uint8Array(ab);
+				let tp = 'application/octet-stream';
+				if (u8.length > 3 && u8[0] === 0xff && u8[1] === 0xd8) tp = 'image/jpeg';
+				else if (u8.length > 4 && u8[0] === 0x89 && u8[1] === 0x50) tp = 'image/png';
+				else if (u8.length > 12 && u8[0] === 0x52 && u8[8] === 0x57 && u8[9] === 0x45) tp = 'image/webp';
+				else if (u8.length > 4 && u8[0] === 0x47 && u8[1] === 0x49) tp = 'image/gif';
+				else if (u8.length > 8 && u8[4] === 0x66 && u8[5] === 0x74 && u8[6] === 0x79) tp = 'video/mp4';
+				else if (u8.length > 4 && u8[0] === 0x1a && u8[1] === 0x45) tp = 'video/webm';
+				else if (u8.length > 4 && u8[0] === 0x3c) tp = 'image/svg+xml';
+				return { body: u8, type: tp };
+			}
+		} catch (e) {}
+	}
+	return null;
 }
 /* A data: URL's bytes and type, or null */
 function dataURL(url) {
@@ -9388,12 +10001,519 @@ function matchMedia(q) {
 }
 
 
+const visualViewport = Object.assign(new EventTarget(), {
+	get offsetLeft() { return 0; },
+	get offsetTop() { return 0; },
+	get pageLeft() { return api.viewport()[2]; },
+	get pageTop() { return api.viewport()[3]; },
+	get width() { return api.viewport()[0]; },
+	get height() { return api.viewport()[1]; },
+	get scale() { return 1; },
+	onresize: null,
+	onscroll: null,
+});
+
+const _CE_VOID = /^(img|br|hr|input|svg|canvas|video|audio|iframe)$/;
+const _CE_SPECIAL_KEYS = new Set(['Shift','Control','Alt','Meta','Escape','Tab',
+	'CapsLock','Insert','PageUp','PageDown','Pause','PrintScreen','ScrollLock',
+	'NumLock','ContextMenu','Dead','Unidentified','Backspace','Delete','Enter',
+	'ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Home','End']);
+let _ceMeasureCtx = null;
+function _ceMeasure(el, text) {
+	try {
+		if (!_ceMeasureCtx && document) {
+			const cv = document.createElement('canvas');
+			_ceMeasureCtx = cv.getContext('2d');
+		}
+		if (_ceMeasureCtx) {
+			const cs = el ? getComputedStyle(el) : null;
+			const sz = (cs && cs.fontSize) || '15px';
+			const fam = (cs && cs.fontFamily) || 'sans-serif';
+			_ceMeasureCtx.font = sz + ' ' + fam;
+			const w = _ceMeasureCtx.measureText(text).width;
+			if (w > 0 || !text.length) return w;
+		}
+	} catch (_) {}
+	const fs = el ? (parseFloat(getComputedStyle(el).fontSize) || 15) : 15;
+	return text.length * fs * 0.55;
+}
+function _ceHost(n) {
+	if (!n) return null;
+	if (api.type(n) !== S_EL) n = api.parent(n);
+	let host = null;
+	while (n && api.type(n) === S_EL) {
+		if (!n.isContentEditable) break;
+		host = n;
+		n = api.parent(n);
+	}
+	return host;
+}
+function _ceFireSelChange() {
+	if (document) dispatch(document, new Event('selectionchange'));
+}
+function _ceLeafPoint(root, atEnd) {
+	const r = new Range();
+	if (!root) return r;
+	const tw = new TreeWalker(root, NodeFilter.SHOW_TEXT, null);
+	let first = null, last = null;
+	for (let tn = tw.nextNode(); tn; tn = tw.nextNode()) {
+		if (!first) first = tn;
+		last = tn;
+	}
+	if (atEnd && last) { r.setStart(last, api.data(last).length); r.collapse(true); return r; }
+	if (!atEnd && first) { r.setStart(first, 0); r.collapse(true); return r; }
+	let target = root;
+	while (target && api.type(target) === S_EL) {
+		const ch = api.children(target, true);
+		if (!ch.length) break;
+		const pick = atEnd ? ch[ch.length - 1] : ch[0];
+		if (_CE_VOID.test(api.name(pick))) break;
+		target = pick;
+	}
+	const kids = api.children(target, false);
+	if (kids.length === 1 && api.type(kids[0]) === S_EL && api.name(kids[0]) === 'br') {
+		r.setStart(target, 0);
+	} else {
+		r.setStart(target, atEnd ? kids.length : 0);
+	}
+	r.collapse(true);
+	return r;
+}
+function _ceValidRange(ce) {
+	const r = selection._ranges[0];
+	if (r && r.startContainer && r.startContainer.isConnected &&
+	    r.endContainer && r.endContainer.isConnected &&
+	    ce.contains(r.startContainer) && ce.contains(r.endContainer))
+		return r;
+	const nr = _ceLeafPoint(ce, true);
+	selection._ranges = [nr];
+	selection._backward = false;
+	return nr;
+}
+function _ceSyncFieldSel(ce, r) {
+	if (!ce || !r || typeof api.setFieldSel !== 'function') return;
+	let pos = 0, aOff = -1, cOff = -1;
+	const tw = new TreeWalker(ce, NodeFilter.SHOW_TEXT, null);
+	for (let tn = tw.nextNode(); tn; tn = tw.nextNode()) {
+		const d = api.data(tn);
+		if (tn === r.startContainer) aOff = pos + utf8Len(d, r.startOffset);
+		if (tn === r.endContainer) cOff = pos + utf8Len(d, r.endOffset);
+		pos += utf8Len(d, d.length);
+	}
+	if (cOff < 0) cOff = pos;
+	if (aOff < 0) aOff = cOff;
+	api.setFieldSel(ce, aOff, cOff);
+}
+function _ceHitPoint(ce, hitEl, cx, cy, shift) {
+	let block = (hitEl && ce.contains(hitEl) && hitEl !== ce) ? hitEl : ce;
+	if (block === ce) {
+		let best = null, bestDist = 1e9;
+		for (const ch of api.children(ce, true)) {
+			const br = ch.getBoundingClientRect();
+			if (br.height <= 0) continue;
+			const dist = cy < br.top ? br.top - cy : cy > br.bottom ? cy - br.bottom : 0;
+			if (dist < bestDist) { bestDist = dist; best = ch; }
+		}
+		if (best && !_CE_VOID.test(api.name(best))) block = best;
+	}
+	if (api.type(block) === S_EL && _CE_VOID.test(api.name(block))) {
+		const p = api.parent(block);
+		if (p && ce.contains(p)) {
+			const br = block.getBoundingClientRect();
+			const off = _childIdx(block) + (cx >= br.left + br.width * 0.5 ? 1 : 0);
+			if (shift && selection._ranges[0]) selection.extend(p, off);
+			else selection.collapse(p, off);
+			_ceSyncFieldSel(ce, selection._ranges[0]);
+			_ceFireSelChange();
+			return;
+		}
+	}
+	const items = [];
+	const tw = new TreeWalker(block, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, null);
+	for (let n = tw.nextNode(); n; n = tw.nextNode()) {
+		if (api.type(n) === S_TEXT && api.data(n).length > 0) items.push(n);
+		else if (api.type(n) === S_EL && api.name(n) === 'img') items.push(n);
+	}
+	if (!items.length) {
+		const nr = _ceLeafPoint(block, false);
+		if (shift && selection._ranges[0]) selection.extend(nr.startContainer, nr.startOffset);
+		else { selection._ranges = [nr]; selection._backward = false; }
+		_ceSyncFieldSel(ce, selection._ranges[0]);
+		_ceFireSelChange();
+		return;
+	}
+	const br = block.getBoundingClientRect();
+	const cs = getComputedStyle(block);
+	const padL = parseFloat(cs.paddingLeft) || 0;
+	const padR = parseFloat(cs.paddingRight) || 0;
+	const rtl = cs.direction === 'rtl';
+	let x = rtl ? (br.right - padR) : (br.left + padL);
+	let bestNode = items[items.length - 1], bestOff = api.type(bestNode) === S_TEXT ? api.data(bestNode).length : _childIdx(bestNode) + 1;
+	if (api.type(bestNode) !== S_TEXT) bestNode = api.parent(bestNode) || block;
+	let bestDist = 1e9;
+	for (const it of items) {
+		if (api.type(it) === S_EL) {
+			const ir = it.getBoundingClientRect();
+			const p = api.parent(it) || block, idx = _childIdx(it);
+			const dL = Math.abs(cx - ir.left), dR = Math.abs(cx - ir.right);
+			if (dL < bestDist) { bestDist = dL; bestNode = p; bestOff = rtl ? idx + 1 : idx; }
+			if (dR < bestDist) { bestDist = dR; bestNode = p; bestOff = rtl ? idx : idx + 1; }
+			x = rtl ? ir.left : ir.right;
+			continue;
+		}
+		const txt = api.data(it);
+		const pel = it.parentElement || block;
+		for (let i = 0; i <= txt.length; i++) {
+			if (i > 0 && i < txt.length) {
+				const cc = txt.charCodeAt(i);
+				if (cc >= 0xdc00 && cc <= 0xdfff) continue;
+			}
+			const w = _ceMeasure(pel, txt.slice(0, i));
+			const px = rtl ? (x - w) : (x + w);
+			const d = Math.abs(cx - px);
+			if (d < bestDist) { bestDist = d; bestNode = it; bestOff = i; }
+		}
+		const fullW = _ceMeasure(pel, txt);
+		x = rtl ? (x - fullW) : (x + fullW);
+	}
+	if (shift && selection._ranges[0]) selection.extend(bestNode, bestOff);
+	else selection.collapse(bestNode, bestOff);
+	_ceSyncFieldSel(ce, selection._ranges[0]);
+	_ceFireSelChange();
+}
+function _cePrevUnit(s, o) {
+	if (o <= 0) return 0;
+	let n = o - 1;
+	if (n > 0) {
+		const lo = s.charCodeAt(n), hi = s.charCodeAt(n - 1);
+		if (lo >= 0xdc00 && lo <= 0xdfff && hi >= 0xd800 && hi <= 0xdbff) n--;
+	}
+	return n;
+}
+function _ceNextUnit(s, o) {
+	if (o >= s.length) return s.length;
+	let n = o + 1;
+	if (n < s.length) {
+		const hi = s.charCodeAt(o), lo = s.charCodeAt(n);
+		if (hi >= 0xd800 && hi <= 0xdbff && lo >= 0xdc00 && lo <= 0xdfff) n++;
+	}
+	return n;
+}
+function _ceWordStart(s, o) {
+	let i = o;
+	while (i > 0 && /\s/.test(s[i - 1])) i--;
+	while (i > 0 && !/\s/.test(s[i - 1])) i--;
+	return i;
+}
+function _ceWordEnd(s, o) {
+	let i = o;
+	while (i < s.length && /\s/.test(s[i])) i++;
+	while (i < s.length && !/\s/.test(s[i])) i++;
+	return i;
+}
+function _ceStepCaret(ce, node, off, dir, ctrl) {
+	if (api.type(node) === S_TEXT) {
+		const d = api.data(node);
+		if (dir < 0 && off > 0) return [node, ctrl ? _ceWordStart(d, off) : _cePrevUnit(d, off)];
+		if (dir > 0 && off < d.length) return [node, ctrl ? _ceWordEnd(d, off) : _ceNextUnit(d, off)];
+	}
+	const leaves = [];
+	const tw = new TreeWalker(ce, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, null);
+	for (let n = tw.nextNode(); n; n = tw.nextNode()) {
+		if (api.type(n) === S_TEXT) leaves.push(n);
+		else if (api.type(n) === S_EL && _CE_VOID.test(api.name(n))) leaves.push(n);
+	}
+	if (!leaves.length) return [node, off];
+	if (dir < 0) {
+		for (let i = leaves.length - 1; i >= 0; i--) {
+			const l = leaves[i];
+			if (l === node) continue;
+			if (_cmpPoint(l, api.type(l) === S_TEXT ? api.data(l).length : 0, node, off) <= 0) {
+				if (api.type(l) === S_TEXT) {
+					const d = api.data(l);
+					return [l, d.length > 0 ? _cePrevUnit(d, d.length) : 0];
+				}
+				const p = api.parent(l);
+				if (p) return [p, _childIdx(l)];
+			}
+		}
+	} else {
+		for (let i = 0; i < leaves.length; i++) {
+			const l = leaves[i];
+			if (l === node) continue;
+			if (_cmpPoint(l, 0, node, off) >= 0) {
+				if (api.type(l) === S_TEXT) {
+					const d = api.data(l);
+					return [l, d.length > 0 ? _ceNextUnit(d, 0) : 0];
+				}
+				const p = api.parent(l);
+				if (p) return [p, _childIdx(l) + 1];
+			}
+		}
+	}
+	return [node, off];
+}
+function _ceMoveCaret(ce, key, shift, ctrl) {
+	if (ctrl && (key === 'a' || key === 'A')) {
+		selection.selectAllChildren(ce);
+		_ceSyncFieldSel(ce, selection._ranges[0]);
+		_ceFireSelChange();
+		return;
+	}
+	const r = _ceValidRange(ce);
+	if (key === 'Home' || key === 'ArrowUp') {
+		const p = _ceLeafPoint(ce, false);
+		if (shift) selection.extend(p.startContainer, p.startOffset);
+		else selection.collapse(p.startContainer, p.startOffset);
+	} else if (key === 'End' || key === 'ArrowDown') {
+		const p = _ceLeafPoint(ce, true);
+		if (shift) selection.extend(p.startContainer, p.startOffset);
+		else selection.collapse(p.startContainer, p.startOffset);
+	} else if (key === 'ArrowLeft' || key === 'ArrowRight') {
+		const dir = key === 'ArrowRight' ? 1 : -1;
+		if (!r.collapsed && !shift) {
+			r.collapse(dir < 0);
+			selection._backward = false;
+		} else {
+			const curN = selection.focusNode || r.endContainer;
+			const curO = selection.focusOffset;
+			const [nn, no] = _ceStepCaret(ce, curN, curO, dir, ctrl);
+			if (shift) selection.extend(nn, no);
+			else selection.collapse(nn, no);
+		}
+	}
+	_ceSyncFieldSel(ce, selection._ranges[0]);
+	_ceFireSelChange();
+}
+function _ceApplyEdit(ce, inputType, data) {
+	const r = _ceValidRange(ce);
+	const bev = new InputEvent('beforeinput', {
+		bubbles: true, cancelable: true, composed: true,
+		inputType, data: data === undefined ? null : data,
+		targetRanges: [r.cloneRange()],
+	});
+	bev.isTrusted = true;
+	if (!dispatch(ce, bev))
+		return;
+	const wasCollapsed = r.collapsed;
+	if (!wasCollapsed)
+		r.deleteContents();
+	if (inputType === 'insertText' || inputType === 'insertFromPaste') {
+		const txt = data == null ? '' : String(data);
+		if (txt.length) {
+			if (api.type(r.startContainer) === S_TEXT) {
+				const o = r.startOffset;
+				r.startContainer.insertData(o, txt);
+				r.setStart(r.startContainer, o + txt.length);
+				r.collapse(true);
+			} else {
+				let host = r.startContainer, off = r.startOffset;
+				if (host === ce) {
+					const kids = api.children(ce, true);
+					if (kids.length && !_CE_VOID.test(api.name(kids[kids.length - 1]))) {
+						const lp = _ceLeafPoint(kids[Math.min(off, kids.length - 1)], true);
+						host = lp.startContainer; off = lp.startOffset;
+					}
+				}
+				if (api.type(host) === S_TEXT) {
+					host.insertData(off, txt);
+					r.setStart(host, off + txt.length);
+					r.collapse(true);
+				} else {
+					const ch = api.children(host, false);
+					const prev = off > 0 ? ch[off - 1] : null;
+					if (prev && api.type(prev) === S_TEXT) {
+						const po = api.data(prev).length;
+						prev.insertData(po, txt);
+						r.setStart(prev, po + txt.length);
+						r.collapse(true);
+					} else {
+						const tn = document.createTextNode(txt);
+						const ref = ch[off] || null;
+						insert(host, tn, ref);
+						if (ref && api.type(ref) === S_EL && api.name(ref) === 'br' && ch.length === 1)
+							api.remove(ref);
+						r.setStart(tn, txt.length);
+						r.collapse(true);
+					}
+				}
+			}
+		}
+	} else if (inputType === 'deleteContentBackward' || inputType === 'deleteWordBackward') {
+		if (wasCollapsed) {
+			const word = inputType === 'deleteWordBackward';
+			if (api.type(r.startContainer) === S_TEXT && r.startOffset > 0) {
+				const d = api.data(r.startContainer);
+				const lo = word ? _ceWordStart(d, r.startOffset) : _cePrevUnit(d, r.startOffset);
+				r.startContainer.deleteData(lo, r.startOffset - lo);
+				r.setStart(r.startContainer, lo);
+				r.collapse(true);
+			} else {
+				let target = null;
+				if (api.type(r.startContainer) === S_EL && r.startOffset > 0)
+					target = api.children(r.startContainer, false)[r.startOffset - 1] || null;
+				else {
+					const tw = new TreeWalker(ce, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, null);
+					for (let n = tw.nextNode(); n; n = tw.nextNode()) {
+						if (n === r.startContainer) break;
+						if (api.type(n) === S_TEXT && api.data(n).length > 0) target = n;
+						else if (api.type(n) === S_EL && _CE_VOID.test(api.name(n))) target = n;
+					}
+				}
+				if (target && api.type(target) === S_TEXT) {
+					const d = api.data(target);
+					if (d.length > 0) {
+						const lo = word ? _ceWordStart(d, d.length) : _cePrevUnit(d, d.length);
+						target.deleteData(lo, d.length - lo);
+						r.setStart(target, lo);
+						r.collapse(true);
+					}
+				} else if (target && api.parent(target)) {
+					const p = api.parent(target), idx = _childIdx(target);
+					api.remove(target);
+					r.setStart(p, idx);
+					r.collapse(true);
+				}
+			}
+		}
+	} else if (inputType === 'deleteContentForward' || inputType === 'deleteWordForward') {
+		if (wasCollapsed) {
+			const word = inputType === 'deleteWordForward';
+			if (api.type(r.startContainer) === S_TEXT && r.startOffset < api.data(r.startContainer).length) {
+				const d = api.data(r.startContainer);
+				const hi = word ? _ceWordEnd(d, r.startOffset) : _ceNextUnit(d, r.startOffset);
+				r.startContainer.deleteData(r.startOffset, hi - r.startOffset);
+				r.collapse(true);
+			} else {
+				let target = null;
+				if (api.type(r.startContainer) === S_EL)
+					target = api.children(r.startContainer, false)[r.startOffset] || null;
+				else {
+					const tw = new TreeWalker(ce, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, null);
+					let seen = false;
+					for (let n = tw.nextNode(); n; n = tw.nextNode()) {
+						if (n === r.startContainer) { seen = true; continue; }
+						if (!seen) continue;
+						if ((api.type(n) === S_TEXT && api.data(n).length > 0) ||
+						    (api.type(n) === S_EL && _CE_VOID.test(api.name(n)))) { target = n; break; }
+					}
+				}
+				if (target && api.type(target) === S_TEXT) {
+					const d = api.data(target);
+					if (d.length > 0) {
+						const hi = word ? _ceWordEnd(d, 0) : _ceNextUnit(d, 0);
+						target.deleteData(0, hi);
+					}
+				} else if (target && api.parent(target)) {
+					api.remove(target);
+				}
+			}
+		}
+	} else if (inputType === 'insertLineBreak' || inputType === 'insertParagraph') {
+		const br = document.createElement('br');
+		r.insertNode(br);
+		r.setStartAfter(br);
+		r.collapse(true);
+	}
+	selection._ranges = [r];
+	selection._backward = false;
+	_ceSyncFieldSel(ce, r);
+	_ceFireSelChange();
+	const iev = new InputEvent('input', {
+		bubbles: true, cancelable: false, composed: true,
+		inputType, data: data === undefined ? null : data,
+	});
+	iev.isTrusted = true;
+	dispatch(ce, iev);
+}
+function _ceKeyDefault(ce, ev) {
+	const k = ev.key;
+	if (!k) return;
+	if (k === 'ArrowLeft' || k === 'ArrowRight' || k === 'ArrowUp' || k === 'ArrowDown' ||
+	    k === 'Home' || k === 'End' || (ev.ctrlKey && !ev.altKey && (k === 'a' || k === 'A'))) {
+		_ceMoveCaret(ce, k, ev.shiftKey, ev.ctrlKey);
+		return;
+	}
+	if (k === 'Backspace') {
+		_ceApplyEdit(ce, ev.ctrlKey ? 'deleteWordBackward' : 'deleteContentBackward', null);
+		return;
+	}
+	if (k === 'Delete') {
+		_ceApplyEdit(ce, ev.ctrlKey ? 'deleteWordForward' : 'deleteContentForward', null);
+		return;
+	}
+	if (k === 'Enter' && !ev.ctrlKey && !ev.altKey && !ev.metaKey) {
+		_ceApplyEdit(ce, ev.shiftKey ? 'insertLineBreak' : 'insertParagraph', null);
+		return;
+	}
+	if (!ev.ctrlKey && !ev.altKey && !ev.metaKey && !_CE_SPECIAL_KEYS.has(k) && !/^F\d{1,2}$/.test(k)) {
+		_ceApplyEdit(ce, 'insertText', k);
+	}
+}
+
 const selection = {
-	rangeCount: 0, isCollapsed: true, type: 'None', anchorNode: null,
-	focusNode: null, anchorOffset: 0, focusOffset: 0,
-	removeAllRanges() {}, addRange() {}, getRangeAt() { return new Range(); },
-	collapse() {}, collapseToEnd() {}, selectAllChildren() {},
-	toString() { return ''; }, empty() {}, extend() {}, setBaseAndExtent() {},
+	_ranges: [],
+	_backward: false,
+	_active() {
+		const r = this._ranges[0];
+		if (r && r.startContainer && r.startContainer.isConnected &&
+		    r.endContainer && r.endContainer.isConnected)
+			return r;
+		if (this._ranges.length) this._ranges.length = 0;
+		return this._fallback();
+	},
+	_fallback() {
+		if (activeElement && activeElement.isContentEditable) {
+			const ce = _ceHost(activeElement) || activeElement;
+			return _ceLeafPoint(ce, true);
+		}
+		return null;
+	},
+	get rangeCount() { return this._active() ? 1 : 0; },
+	get isCollapsed() { const r = this._active(); return r ? r.collapsed : true; },
+	get type() { return this.rangeCount ? (this.isCollapsed ? 'Caret' : 'Range') : 'None'; },
+	get anchorNode() { const r = this._active(); return r ? (this._backward ? r.endContainer : r.startContainer) : null; },
+	get focusNode() { const r = this._active(); return r ? (this._backward ? r.startContainer : r.endContainer) : null; },
+	get anchorOffset() { const r = this._active(); return r ? (this._backward ? r.endOffset : r.startOffset) : 0; },
+	get focusOffset() { const r = this._active(); return r ? (this._backward ? r.startOffset : r.endOffset) : 0; },
+	removeAllRanges() { this._ranges.length = 0; this._backward = false; },
+	addRange(r) { if (r) { this._ranges = [r]; this._backward = false; } },
+	getRangeAt(i) { return (i === 0 ? this._active() : this._ranges[i]) || new Range(); },
+	collapse(n, o = 0) {
+		if (!n) { this._ranges.length = 0; this._backward = false; return; }
+		const r = new Range();
+		r.setStart(n, o); r.collapse(true);
+		this._ranges = [r]; this._backward = false;
+	},
+	collapseToStart() { const r = this._active(); if (r) { r.collapse(true); this._ranges = [r]; this._backward = false; } },
+	collapseToEnd() { const r = this._active(); if (r) { r.collapse(false); this._ranges = [r]; this._backward = false; } },
+	selectAllChildren(n) { if (!n) return; const r = new Range(); r.selectNodeContents(n); this._ranges = [r]; this._backward = false; },
+	setBaseAndExtent(an, ao, fn, fo) {
+		if (!an) return;
+		fn = fn || an; ao = ao || 0; fo = fo || 0;
+		const r = new Range();
+		if (_cmpPoint(an, ao, fn, fo) > 0) {
+			r.setStart(fn, fo); r.setEnd(an, ao);
+			this._backward = true;
+		} else {
+			r.setStart(an, ao); r.setEnd(fn, fo);
+			this._backward = false;
+		}
+		this._ranges = [r];
+	},
+	extend(n, o = 0) {
+		if (!n) return;
+		const an = this.anchorNode || n, ao = this.anchorNode ? this.anchorOffset : o;
+		this.setBaseAndExtent(an, ao, n, o);
+	},
+	deleteFromDocument() { const r = this._active(); if (r) r.deleteContents(); },
+	containsNode(n) {
+		const r = this._active();
+		return !!(r && n && (r.startContainer === n || r.endContainer === n ||
+			(r.commonAncestorContainer && r.commonAncestorContainer.contains(n))));
+	},
+	toString() { const r = this._active(); return r ? r.toString() : ''; },
+	empty() { this._ranges.length = 0; this._backward = false; },
 };
 
 /*
@@ -9904,7 +11024,7 @@ _bindOn(BroadcastChannel.prototype, ['message', 'messageerror']);
 const _idbDbs = new Map();
 function _idbClone(v) {
 if (v === undefined || v === null || typeof v !== 'object') return v;
-try { return api.cloneValue(v); } catch (_) {}
+try { return decodeTransferData(api.cloneValue(encodeTransferData(v, null)), null); } catch (_) {}
 if (v instanceof Date) return new Date(v.getTime());
 if (v instanceof Uint8Array) return new Uint8Array(v);
 if (v instanceof ArrayBuffer) return v.slice(0);
@@ -10348,6 +11468,11 @@ const bytes = buf instanceof ArrayBuffer ? buf.slice(0) :
 (ArrayBuffer.isView(buf) ?
 buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) :
 new ArrayBuffer(0));
+if (this._entries.has(key)) {
+const old = this._entries.get(key);
+this._bytes = Math.max(0, (this._bytes || 0) - (old && old.body ? old.body.byteLength : 0));
+this._entries.delete(key);
+}
 this._entries.set(key, {
 url: key,
 status: (response && typeof response.status === 'number') ? response.status : 200,
@@ -10355,6 +11480,13 @@ statusText: (response && typeof response.statusText === 'string') ? response.sta
 headers: hdrs,
 body: bytes,
 });
+this._bytes = (this._bytes || 0) + bytes.byteLength;
+while (this._bytes > 67108864 && this._entries.size > 1) {
+const fk = this._entries.keys().next().value;
+const fe = this._entries.get(fk);
+this._entries.delete(fk);
+this._bytes = Math.max(0, this._bytes - (fe && fe.body ? fe.body.byteLength : 0));
+}
 });
 }
 add(request) {
@@ -10461,7 +11593,7 @@ const globals = {
 	frames: g, opener: null,
 	frameElement: null, closed: false, length: 0, name: initialWindowName,
 	status: '', origin: '', isSecureContext: true, crossOriginIsolated: false,
-	location, history, navigator, screen, performance, console, CSS,
+	location, history, navigator, screen, visualViewport, performance, console, CSS,
 	crypto, CryptoKey,
 	CSSStyleSheet, CSSRule, CSSStyleRule: CSSRule, CSSMediaRule: CSSRule,
 	CSSFontFaceRule: CSSRule, CSSKeyframesRule: CSSRule,
@@ -10479,7 +11611,11 @@ const globals = {
 	ProcessingInstruction,
 	DocumentType, DocumentFragment, ShadowRoot, Document,
 	HTMLDocument: Document,
-	Element, SVGElement, SVGSVGElement, MathMLElement, Attr,
+	Element, SVGElement, SVGGraphicsElement, SVGGeometryElement, SVGSVGElement,
+	SVGImageElement, SVGGElement, SVGPathElement, SVGCircleElement, SVGRectElement,
+	SVGLineElement, SVGPolygonElement, SVGPolylineElement, SVGTextElement,
+	SVGUseElement, SVGDefsElement, SVGClipPathElement, SVGMaskElement,
+	SVGSymbolElement, SVGForeignObjectElement, MathMLElement, Attr,
 	DOMTokenList, CSSStyleDeclaration, DOMRect, DOMRectReadOnly,
 	DOMMatrix, DOMMatrixReadOnly, CanvasRenderingContext2D,
 	CanvasGradient, CanvasPattern, Path2D, ImageData, TextMetrics,
@@ -10488,7 +11624,7 @@ const globals = {
 	IDBRequest, IDBOpenDBRequest, IDBKeyRange, caches, CacheStorage, Cache, DOMParser, XMLSerializer,
 	TreeWalker, NodeIterator: TreeWalker, Range,
 	NodeList: Array, HTMLCollection: Array, URL, URLSearchParams,
-	TextEncoder, TextDecoder, Blob, File, FileReader, DataTransfer, DragEvent, ClipboardEvent, FormData, Headers, Request,
+	TextEncoder, TextDecoder, Blob, File, FileReader, FileReaderSync, DataTransfer, DragEvent, ClipboardEvent, FormData, Headers, Request,
 	ReadableStream, WebSocket, Worker,
 	Response, fetch, XMLHttpRequest, XMLHttpRequestEventTarget,
 	XMLHttpRequestUpload, AbortController, AbortSignal,
@@ -10673,7 +11809,7 @@ if (api.worker) {
 		'MessageChannel', 'MessagePort', 'BroadcastChannel', 'DOMStringList',
 		'indexedDB', 'IDBFactory', 'IDBDatabase', 'IDBObjectStore', 'IDBTransaction',
 		'IDBRequest', 'IDBOpenDBRequest', 'IDBKeyRange', 'caches', 'CacheStorage', 'Cache', 'URL', 'URLSearchParams',
-		'TextEncoder', 'TextDecoder', 'Blob', 'File', 'FormData',
+		'TextEncoder', 'TextDecoder', 'Blob', 'File', 'FileReader', 'FileReaderSync', 'FormData',
 		'Headers', 'Request', 'Response', 'ReadableStream', 'WebSocket', 'fetch',
 		'XMLHttpRequest', 'XMLHttpRequestEventTarget',
 		'XMLHttpRequestUpload', 'AbortController', 'AbortSignal', 'btoa',

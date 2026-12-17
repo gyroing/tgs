@@ -281,21 +281,42 @@ static int shape_into(const struct style *st, const char *s, size_t len,
 	if (fonts_cell_min_adv() > 0) {
 		float cw = fonts_cell_min_adv();
 		while (i < len) {
-			struct glyph *gl = add_glyph(&g, n, &cap);
 			size_t start = i;
 			unsigned long cp = utf8_cp(s, len, &i);
-			float adv = cp_is_zero_w(cp) ? 0.0f :
-				(cp_is_wide_cell(cp) ? cw * 2.0f : cw);
+			if (((cp >= 0xE000UL && cp <= 0xF8FFUL) ||
+			     (cp >= 0xF0000UL && cp <= 0x10FFFFUL)) &&
+			    !fonts_stub()) {
+				int fi = font_pick(st, cp);
+				if (fi >= 0 && fi < nfaces && faces[fi].data &&
+				    faces[fi].len > 0 && face_open(&faces[fi])) {
+					float mlh = fonts_cell_min_lh();
+					float iem = st->v[P_FONT_SIZE].u.len.px;
+					if (iem <= 0)
+						iem = em;
+					if (mlh > 0 && iem < mlh * 1.4f)
+						iem = mlh * 1.4f;
+					if (iem > 48.0f)
+						iem = 48.0f;
+					n = shape_run(fi, iem, s, len,
+						start, i, &g, n, &cap, &pen);
+					continue;
+				}
+			}
+			{
+				struct glyph *gl = add_glyph(&g, n, &cap);
+				float adv = cp_is_zero_w(cp) ? 0.0f :
+					(cp_is_wide_cell(cp) ? cw * 2.0f : cw);
 
-			gl->face = -1;
-			gl->id = (unsigned)cp;
-			gl->cluster = (unsigned)start;
-			gl->x = pen;
-			gl->y = 0;
-			gl->em = small && small[start] ? em * SMALL_CAP : em;
-			gl->adv = adv;
-			pen += adv;
-			n++;
+				gl->face = -1;
+				gl->id = (unsigned)cp;
+				gl->cluster = (unsigned)start;
+				gl->x = pen;
+				gl->y = 0;
+				gl->em = small && small[start] ? em * SMALL_CAP : em;
+				gl->adv = adv;
+				pen += adv;
+				n++;
+			}
 		}
 	} else if (fonts_stub()) {
 		while (i < len) {
@@ -435,6 +456,24 @@ float text_width(const struct style *st, const char *s, size_t len)
 			unsigned long cp = utf8_cp(s, len, &pos);
 			if (cp_is_zero_w(cp))
 				continue;
+			if (((cp >= 0xE000UL && cp <= 0xF8FFUL) ||
+			     (cp >= 0xF0000UL && cp <= 0x10FFFFUL)) &&
+			    !fonts_stub()) {
+				int fi = font_pick(st, cp);
+				if (fi >= 0 && fi < nfaces && faces[fi].data &&
+				    faces[fi].len > 0) {
+					float mlh = fonts_cell_min_lh();
+					float iem = st->v[P_FONT_SIZE].u.len.px;
+					if (iem <= 0)
+						iem = font_size(st);
+					if (mlh > 0 && iem < mlh * 1.4f)
+						iem = mlh * 1.4f;
+					if (iem > 48.0f)
+						iem = 48.0f;
+					w += iem;
+					continue;
+				}
+			}
 			w += cp_is_wide_cell(cp) ? cw * 2.0f : cw;
 		}
 		return w;

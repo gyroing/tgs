@@ -1236,8 +1236,12 @@ float layout_grid(struct box *gb, float cbh)
 			dy = v[i].bl == 1 ? la[0] - v[i].asc :
 				ah - la[1] - v[i].asc;
 		} else if (aal == 's' && is_auto(b->style, P_HEIGHT) &&
-		    b->type != B_REPLACED && !box_has_ratio(b))
-			b->h = box_clamp_h(b, ah - eh, ah);
+		    b->type != B_REPLACED && !box_has_ratio(b)) {
+			float nh = box_clamp_h(b, ah - eh, ah);
+			if (b->first && nh > 0 && (nh - b->h > 0.5f || b->h - nh > 0.5f))
+				layout_alone(b, b->x, b->y, b->w, ah, nh);
+			b->h = nh;
+		}
 		else if (aal == 'c')
 			dy = (ah - b->h - eh) / 2;
 		else if (aal == 'e')

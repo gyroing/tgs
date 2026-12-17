@@ -1,3 +1,5 @@
+#include <pthread.h>
+int soie_blob_get(const char *url, char **buf, size_t *len);
 /*
  * Images: PNG (libpng), JPEG (libjpeg), GIF (first frame) and SVG
  * decoding, the per-document cache, drawing with bilinear scaling,
@@ -461,7 +463,10 @@ static void image_fetch(struct images *im, struct image *x)
 	int r;
 
 	x->failed = 0;
-	r = im->fetch ? im->fetch(im->data, x->url, &buf, &len) : -1;
+	if (x->url && !strncasecmp(x->url, "blob:", 5))
+		r = soie_blob_get(x->url, &buf, &len) == 0 ? 0 : SOIE_FETCH_LATER;
+	else
+		r = im->fetch ? im->fetch(im->data, x->url, &buf, &len) : -1;
 	if (r == SOIE_FETCH_LATER) {
 		x->failed = LATER;
 	} else if (r || !buf) {
@@ -1005,6 +1010,9 @@ static void paint_frame(struct canvas *c, const struct box *b)
 static void paint_canvas(struct canvas *c, const struct box *b)
 {
 	struct image im;
+
+	if (c->alpha <= 0.001f)
+		return;
 
 	memset(&im, 0, sizeof(im));
 	im.rgba = (unsigned char *)canvas_bitmap(b->node, &im.w, &im.h);
@@ -2353,4 +2361,155 @@ void paint_bg_canvas(struct canvas *c, const struct box *b)
 	paint_layers(c, b, P_BACKGROUND_IMAGE, b->x - b->p[3] - b->b[3],
 		b->y - b->p[0] - b->b[0], b->w + b->p[1] + b->p[3] + b->b[1] +
 		b->b[3], b->h + b->p[0] + b->p[2] + b->b[0] + b->b[2], 1);
+}
+
+
+/* In-memory blob: URL registry shared between JS createObjectURL and fetches */
+struct soie_blob_entry {
+char *url;
+unsigned char *data;
+size_t len;
+int revoked;
+};
+static struct soie_blob_entry *soie_blobs;
+static int soie_nblobs, soie_cblobs;
+static size_t soie_blob_bytes;
+static pthread_mutex_t soie_blob_mu = PTHREAD_MUTEX_INITIALIZER;
+static unsigned long soie_blob_gen;
+#define SOIE_BLOB_MAX_BYTES (64u * 1024u * 1024u)
+
+static size_t blob_url_len(const char *url)
+{
+const char *h = strchr(url, '#');
+return h ? (size_t)(h - url) : strlen(url);
+}
+
+static void blob_evict_one(void)
+{
+int idx = -1, i;
+if (soie_nblobs <= 0)
+return;
+for (i = 0; i < soie_nblobs; i++) {
+if (soie_blobs[i].revoked) { idx = i; break; }
+}
+if (idx < 0)
+idx = 0;
+soie_blob_bytes -= soie_blobs[idx].len;
+free(soie_blobs[idx].url);
+free(soie_blobs[idx].data);
+memmove(&soie_blobs[idx], &soie_blobs[idx + 1],
+(size_t)(soie_nblobs - idx - 1) * sizeof(*soie_blobs));
+soie_nblobs--;
+}
+
+static void soie_blob_put_locked(const char *url, const void *data, size_t len)
+{
+size_t ulen;
+unsigned char *copy;
+int i;
+
+if (!url || !*url || !data || !len || len > SOIE_BLOB_MAX_BYTES)
+return;
+ulen = blob_url_len(url);
+for (i = 0; i < soie_nblobs; i++) {
+if (strlen(soie_blobs[i].url) == ulen &&
+    !memcmp(soie_blobs[i].url, url, ulen)) {
+copy = malloc(len);
+if (!copy) return;
+memcpy(copy, data, len);
+soie_blob_bytes -= soie_blobs[i].len;
+free(soie_blobs[i].data);
+soie_blobs[i].data = copy;
+soie_blobs[i].len = len;
+soie_blobs[i].revoked = 0;
+soie_blob_bytes += len;
+return;
+}
+}
+while (soie_nblobs > 0 && soie_blob_bytes + len > SOIE_BLOB_MAX_BYTES)
+blob_evict_one();
+if (soie_nblobs == soie_cblobs) {
+int nc = soie_cblobs ? soie_cblobs * 2 : 32;
+struct soie_blob_entry *nb = realloc(soie_blobs, (size_t)nc * sizeof(*nb));
+if (!nb) return;
+soie_blobs = nb;
+soie_cblobs = nc;
+}
+copy = malloc(len);
+if (!copy) return;
+memcpy(copy, data, len);
+soie_blobs[soie_nblobs].url = malloc(ulen + 1);
+if (!soie_blobs[soie_nblobs].url) { free(copy); return; }
+memcpy(soie_blobs[soie_nblobs].url, url, ulen);
+soie_blobs[soie_nblobs].url[ulen] = '\0';
+soie_blobs[soie_nblobs].data = copy;
+soie_blobs[soie_nblobs].len = len;
+soie_blobs[soie_nblobs].revoked = 0;
+soie_nblobs++;
+soie_blob_bytes += len;
+}
+
+static void soie_blob_del_locked(const char *url)
+{
+size_t ulen;
+int i;
+if (!url || !*url)
+return;
+ulen = blob_url_len(url);
+for (i = 0; i < soie_nblobs; i++) {
+if (strlen(soie_blobs[i].url) == ulen &&
+    !memcmp(soie_blobs[i].url, url, ulen)) {
+soie_blobs[i].revoked = 1;
+return;
+}
+}
+}
+
+static int soie_blob_get_locked(const char *url, char **buf, size_t *len)
+{
+size_t ulen;
+int i;
+if (!url || !*url || !buf || !len)
+return -1;
+ulen = blob_url_len(url);
+for (i = soie_nblobs - 1; i >= 0; i--) {
+if (strlen(soie_blobs[i].url) == ulen &&
+    !memcmp(soie_blobs[i].url, url, ulen)) {
+char *out = malloc(soie_blobs[i].len + 1);
+if (!out) return -1;
+memcpy(out, soie_blobs[i].data, soie_blobs[i].len);
+out[soie_blobs[i].len] = '\0';
+*buf = out;
+*len = soie_blobs[i].len;
+return 0;
+}
+}
+return -1;
+}
+
+void soie_blob_put(const char *url, const void *data, size_t len)
+{
+	pthread_mutex_lock(&soie_blob_mu);
+	soie_blob_put_locked(url, data, len);
+	__atomic_add_fetch(&soie_blob_gen, 1, __ATOMIC_RELEASE);
+	pthread_mutex_unlock(&soie_blob_mu);
+}
+void soie_blob_del(const char *url)
+{
+	pthread_mutex_lock(&soie_blob_mu);
+	soie_blob_del_locked(url);
+	pthread_mutex_unlock(&soie_blob_mu);
+}
+int soie_blob_get(const char *url, char **buf, size_t *len)
+{
+	int r;
+	pthread_mutex_lock(&soie_blob_mu);
+	r = soie_blob_get_locked(url, buf, len);
+	pthread_mutex_unlock(&soie_blob_mu);
+	return r;
+}
+
+unsigned long soie_blob_generation(void)
+{
+	return __atomic_load_n(&soie_blob_gen, __ATOMIC_ACQUIRE);
 }

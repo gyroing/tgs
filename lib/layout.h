@@ -183,6 +183,8 @@ int stacking_context(const struct box *b);
  * CSS px, for lengths read past the cascade (intrinsic sizes,
  * transforms, backgrounds) */
 float doc_zoom(void);
+float doc_vw(void);
+float doc_vh(void);
 /* How far a box's outer shadows reach out of its border box (paint.c),
  * at most: damage takes it with the box */
 float shadow_reach(const struct style *st);
@@ -267,3 +269,6 @@ int line_clamp(const struct box *b);
 int is_auto(const struct style *st, int prop);
 
 #endif
+
+void layout_alone(struct box *b, float x, float y, float w,
+	float cbh, float defh);

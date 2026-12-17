@@ -52,6 +52,8 @@ struct player {
 	void *p;
 	soie_media_state last;	/* for events and repaints */
 	double reported;	/* time of the last timeupdate */
+	double volume;
+	int muted;
 	/* What a paint shows, asked once per paint (pass): the extension
 	 * may give another frame at each call, the bands of one paint
 	 * show the same. fr: the pixels the frame goes to, x0, y0, x1,
@@ -140,7 +142,9 @@ static struct player *add_player(soie_node *el,
 	p->ext = e;
 	p->p = h;
 	p->last.paused = 1;
-	p->ext->volume(p->p, 1, soie_element_get_attr(el, "muted") != NULL);
+	p->volume = 1.0;
+	p->muted = soie_element_get_attr(el, "muted") != NULL;
+	p->ext->volume(p->p, p->volume, p->muted);
 	return p;
 }
 
@@ -253,11 +257,12 @@ int soie_media_control(soie_node *el, int op, double value)
 		p->ext->seek(p->p, value);
 		break;
 	case SOIE_MEDIA_VOLUME:
-		p->ext->volume(p->p, value, soie_element_get_attr(el, "muted") !=
-			NULL);
+		p->volume = value < 0 ? 0 : value > 1 ? 1 : value;
+		p->ext->volume(p->p, p->volume, p->muted);
 		break;
 	case SOIE_MEDIA_MUTE:
-		p->ext->volume(p->p, 1, value != 0);
+		p->muted = value != 0;
+		p->ext->volume(p->p, p->volume, p->muted);
 		break;
 	}
 	return 0;

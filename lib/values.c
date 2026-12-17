@@ -557,6 +557,77 @@ static int color_func(const struct cvlist *l, struct color *col)
 	return set_alpha(col, &a[3], has_alpha);
 }
 
+void color_to_rgba(const struct color *col, unsigned char rgba[4]);
+static int color_mix_part(struct cur *c, struct color *col, double *pct, int *has_pct)
+{
+	const struct cv *v;
+	*has_pct = 0;
+	v = cur_peek(c);
+	if (v && v->type == CT_PERCENT) {
+		*pct = v->num;
+		*has_pct = 1;
+		cur_next(c);
+		if (!parse_color(c, col)) return 0;
+		return 1;
+	}
+	if (!parse_color(c, col)) return 0;
+	v = cur_peek(c);
+	if (v && v->type == CT_PERCENT) {
+		*pct = v->num;
+		*has_pct = 1;
+		cur_next(c);
+	}
+	return 1;
+}
+
+static int color_mix_func(const struct cvlist *l, struct color *out)
+{
+	struct cur in;
+	struct color c1, c2;
+	double p1 = 50.0, p2 = 50.0, sum, amult = 1.0, a1, a2, a;
+	int hp1 = 0, hp2 = 0;
+	unsigned char b1[4] = {0,0,0,0}, b2[4] = {0,0,0,0};
+	const struct cv *v;
+
+	cur_init(&in, l);
+	v = cur_peek(&in);
+	if (!v || v->type != CT_IDENT || !ascii_ieq(v->str, "in"))
+		return 0;
+	while ((v = cur_peek(&in)) != NULL && v->type != CT_COMMA)
+		cur_next(&in);
+	if (!v || v->type != CT_COMMA) return 0;
+	cur_next(&in);
+	if (!color_mix_part(&in, &c1, &p1, &hp1)) return 0;
+	v = cur_peek(&in);
+	if (!v || v->type != CT_COMMA) return 0;
+	cur_next(&in);
+	if (!color_mix_part(&in, &c2, &p2, &hp2)) return 0;
+	if (!cur_end(&in)) return 0;
+	if ((hp1 && (p1 < 0 || p1 > 100)) || (hp2 && (p2 < 0 || p2 > 100))) return 0;
+	if (!hp1 && !hp2) { p1 = 50.0; p2 = 50.0; }
+	else if (hp1 && !hp2) p2 = 100.0 - p1;
+	else if (!hp1 && hp2) p1 = 100.0 - p2;
+	sum = p1 + p2;
+	if (sum <= 0.0) return 0;
+	if (sum < 100.0) amult = sum / 100.0;
+	p1 /= sum;
+	p2 /= sum;
+	color_to_rgba(&c1, b1);
+	color_to_rgba(&c2, b2);
+	a1 = b1[3] / 255.0;
+	a2 = b2[3] / 255.0;
+	a = p1 * a1 + p2 * a2;
+	memset(out, 0, sizeof(*out));
+	out->space = CS_RGB_LEGACY;
+	if (a > 1e-6) {
+		out->c[0] = clampf((p1 * a1 * b1[0] + p2 * a2 * b2[0]) / a, 0, 255);
+		out->c[1] = clampf((p1 * a1 * b1[1] + p2 * a2 * b2[1]) / a, 0, 255);
+		out->c[2] = clampf((p1 * a1 * b1[2] + p2 * a2 * b2[2]) / a, 0, 255);
+	}
+	out->alpha = clampf(a * amult, 0, 1);
+	return 1;
+}
+
 int parse_color(struct cur *c, struct color *out)
 {
 	const struct cv *v = cur_peek(c);
@@ -584,6 +655,8 @@ int parse_color(struct cur *c, struct color *out)
 		ok = lab_func(&v->kids, out, CS_OKLCH);
 	else if (cv_func(v, "color"))
 		ok = color_func(&v->kids, out);
+	else if (cv_func(v, "color-mix"))
+		ok = color_mix_func(&v->kids, out);
 	else if (cv_func(v, "light-dark")) {
 		/* CSS Color 5: the one of the element's color scheme */
 		struct cur in;

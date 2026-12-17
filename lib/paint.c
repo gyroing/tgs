@@ -132,7 +132,7 @@ static void paint_scrollbars(struct canvas *c, const struct box *b)
 	float t, n;
 
 	if (b->oh > h + 0.5f && h > 12 && (kw(b->style, P_OVERFLOW_Y,
-	    "auto") || kw(b->style, P_OVERFLOW_Y, "scroll"))) {
+	    "auto") || kw(b->style, P_OVERFLOW_Y, "scroll") || kw(b->style, P_OVERFLOW_Y, "overlay"))) {
 		t = h - 4;
 		n = t * h / b->oh;
 		n = n < 16 ? 16 : n;
@@ -140,7 +140,7 @@ static void paint_scrollbars(struct canvas *c, const struct box *b)
 			(b->oh - h), 5, n, grey);
 	}
 	if (b->ow > w + 0.5f && w > 12 && (kw(b->style, P_OVERFLOW_X,
-	    "auto") || kw(b->style, P_OVERFLOW_X, "scroll"))) {
+	    "auto") || kw(b->style, P_OVERFLOW_X, "scroll") || kw(b->style, P_OVERFLOW_X, "overlay"))) {
 		t = w - 4;
 		n = t * w / b->ow;
 		n = n < 16 ? 16 : n;
@@ -781,6 +781,28 @@ int glyph_outline(int fi, float size, unsigned id, int bold, int italic,
 	return !FT_Outline_Decompose(&s->outline, fn, data);
 }
 
+static int span_has_pua_webfont(const struct style *st, const char *s, size_t len)
+{
+	size_t i = 0;
+	if (fonts_stub() || !st || !s)
+		return 0;
+	while (i < len) {
+		unsigned long cp = (unsigned char)s[i++];
+		int nb = cp >= 0xf0 ? 3 : cp >= 0xe0 ? 2 : cp >= 0xc0 ? 1 : 0;
+		if (nb)
+			cp &= (unsigned long)(0x3f >> nb);
+		while (nb-- && i < len)
+			cp = (cp << 6) | ((unsigned char)s[i++] & 0x3f);
+		if ((cp >= 0xE000UL && cp <= 0xF8FFUL) ||
+		    (cp >= 0xF0000UL && cp <= 0x10FFFFUL)) {
+			int fi = font_pick(st, cp);
+			if (fi >= 0 && fi < nfaces && faces[fi].data && faces[fi].len > 0)
+				return 1;
+		}
+	}
+	return 0;
+}
+
 
 static void draw_text(struct canvas *c, const struct style *st,
 	const char *s, size_t len, float x, float base, float jspace)
@@ -829,7 +851,7 @@ static void draw_text(struct canvas *c, const struct style *st,
 	}
 	if (!rgba[3] || kw(st, P_VISIBILITY, "hidden") || em > 2000)
 		return;
-	if (text_sink && c->is_viewport && !text_mask_pass && len > 0 && text_tf_upright()) {
+	if ((text_sink && c->is_viewport && !text_mask_pass && len > 0 && text_tf_upright()) && !span_has_pua_webfont(st, s, len)) {
 		struct soie_text_span sp;
 		struct fontm fm;
 		int dlines = (int)st->v[P_TEXT_DECORATION_LINE].u.num;
@@ -940,6 +962,30 @@ static void draw_text(struct canvas *c, const struct style *st,
 		    (k + 1 == n || gs[k + 1].cluster != g->cluster))
 			extra += jspace;
 		if (g->face < 0) {
+			if (!fonts_stub() && g->id != ' ') {
+				int rfi = font_pick(st, g->id);
+				if (rfi >= 0 && rfi < nfaces && face_open(&faces[rfi])) {
+					FT_UInt rgid = FT_Get_Char_Index(faces[rfi].ft, g->id);
+					if (rgid) {
+						struct face *rf = &faces[rfi];
+						const struct gcache *b = glyph(rfi, g->em, rgid,
+							want >= 600 && rf->weight < 600,
+							italic && !rf->italic);
+						if (b) {
+							int i, j, x0, y0;
+							x0 = ifloor(gx - c->ox + 0.5f) + b->left;
+							y0 = ifloor(base + g->y - c->oy + 0.5f) - b->top;
+							for (j = 0; j < b->h; j++)
+								for (i = 0; i < b->w; i++) {
+									int cov = b->bits[j * b->pitch + i];
+									if (cov)
+										blend(c, x0 + i, y0 + j, rgba, cov);
+								}
+							continue;
+						}
+					}
+				}
+			}
 			/* stub font: a box per visible character */
 			if (g->id != ' ')
 				fill_rect(c, gx + g->em * 0.1f,
@@ -956,7 +1002,10 @@ static void draw_text(struct canvas *c, const struct style *st,
 			if (!b)
 				continue;
 			x0 = ifloor(gx - c->ox + 0.5f) + b->left;
-			y0 = ifloor(base + g->y - c->oy + 0.5f) - b->top;
+			if (fonts_cell_min_lh() > 0 && faces[g->face].data && faces[g->face].len > 0)
+				y0 = ifloor(base - fonts_cell_min_lh() * 0.28f - (float)b->h * 0.5f - c->oy + 0.5f);
+			else
+				y0 = ifloor(base + g->y - c->oy + 0.5f) - b->top;
 			for (j = 0; j < b->h; j++)
 				for (i = 0; i < b->w; i++) {
 					int cov = b->bits[j * b->pitch + i];
@@ -2356,6 +2405,21 @@ static struct zent *zlist;
 static int nz, capz;
 static const struct box *bg_done;	/* its background is painted */
 
+static int honors_zindex(const struct box *b)
+{
+	if (!b->style || b->style->v[P_Z_INDEX].kw)
+		return 0;
+	if (positioned(b))
+		return 1;
+	if (b->parent && b->parent->style &&
+	    (kw(b->parent->style, P_DISPLAY, "flex") ||
+	     kw(b->parent->style, P_DISPLAY, "inline-flex") ||
+	     kw(b->parent->style, P_DISPLAY, "grid") ||
+	     kw(b->parent->style, P_DISPLAY, "inline-grid")))
+		return 1;
+	return 0;
+}
+
 static void zadd(struct box *b)
 {
 	if (text_mask_pass)
@@ -2365,8 +2429,8 @@ static void zadd(struct box *b)
 		zlist = xrealloc(zlist, (size_t)capz * sizeof(*zlist));
 	}
 	zlist[nz].box = b;
-	zlist[nz].z = b->style->v[P_Z_INDEX].kw ? 0 :
-		(int)b->style->v[P_Z_INDEX].u.num;
+	zlist[nz].z = honors_zindex(b) ?
+		(int)b->style->v[P_Z_INDEX].u.num : 0;
 	zlist[nz].order = nz;
 	nz++;
 }
@@ -2548,8 +2612,8 @@ static int transformed(const struct box *b)
 
 static int zindex(const struct box *b)
 {
-	return b->style->v[P_Z_INDEX].kw ? 0 :
-		(int)b->style->v[P_Z_INDEX].u.num;
+	return honors_zindex(b) ?
+		(int)b->style->v[P_Z_INDEX].u.num : 0;
 }
 
 /*
@@ -2941,7 +3005,7 @@ static void paint_box(struct canvas *c, struct box *b, int stacking)
 
 	if (culled(c, b))
 		return;
-	if (!stacking && positioned(b) && b->parent) {
+	if (!stacking && (positioned(b) || stacking_context(b)) && b->parent) {
 		zadd(b);
 		return;
 	}
@@ -3035,7 +3099,7 @@ static void negatives(const struct canvas *c, struct box *b,
 	for (k = b->first; k; k = k->next) {
 		if (culled(c, k))
 			continue;	/* nor a layer below it: none shows */
-		if (positioned(k)) {
+		if (positioned(k) || stacking_context(k)) {
 			if (zindex(k) < 0) {
 				if (*n == *cap) {
 					*cap = *cap ? *cap * 2 : 8;
@@ -3064,8 +3128,33 @@ static void paint_layers(struct canvas *c)
 	int i;
 
 	for (i = 0; i < nz; i++) {
-		qsort(zlist + i, (size_t)(nz - i), sizeof(*zlist), zcmp);
-		if (zlist[i].z >= 0)
+		int before, added;
+
+		if (zlist[i].z != 0)
+			continue;
+		before = nz;
+		paint_layer(c, zlist[i].box);
+		added = nz - before;
+		if (added > 0 && before > i + 1) {
+			struct zent stack[32], *tmp = added <= 32 ? stack :
+				xrealloc(NULL, (size_t)added * sizeof(*tmp));
+
+			memcpy(tmp, zlist + before,
+				(size_t)added * sizeof(*tmp));
+			memmove(zlist + i + 1 + added, zlist + i + 1,
+				(size_t)(before - (i + 1)) * sizeof(*zlist));
+			memcpy(zlist + i + 1, tmp,
+				(size_t)added * sizeof(*tmp));
+			if (tmp != stack)
+				free(tmp);
+		}
+	}
+	for (i = 0; i < nz; i++)
+		zlist[i].order = i;
+	if (nz > 1)
+		qsort(zlist, (size_t)nz, sizeof(*zlist), zcmp);
+	for (i = 0; i < nz; i++) {
+		if (zlist[i].z > 0)
 			paint_layer(c, zlist[i].box);
 	}
 }

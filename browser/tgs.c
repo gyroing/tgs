@@ -170,6 +170,7 @@ typedef struct {
 
 	/* Mouse pointer, hover & drag-selection state */
 	bool          mouse_dragging;
+	bool          tab_focus_ring;
 	bool          mouse_visible;
 	int           mouse_col;
 	int           mouse_row;
@@ -862,6 +863,7 @@ static void app_tab_switch(TSoieApp *app, int idx) {
 	app->hover_url[0] = '\0';
 	app->overlay = OVERLAY_NONE;
 	app->focus = FOCUS_PAGE;
+	app->tab_focus_ring = false;
 	app->dirty_rect_only = false;
 	app->need_paint = true;
 	app->need_present = true;
@@ -1263,9 +1265,6 @@ static void app_render(TSoieApp *app) {
 			term_renderer_set_selection(&app->tr, srects, nsel);
 
 			float frect[4];
-			bool has_foc = (shell_focus_rect(sh, frect) != 0);
-			term_renderer_set_focus_rect(&app->tr, has_foc, frect);
-
 			if (app->dirty_rect_only && app->prev_grid.cells &&
 			    app->overlay == OVERLAY_NONE &&
 			    app->dirty_rect[2] > 0 && app->dirty_rect[3] > 0) {
@@ -1284,6 +1283,8 @@ static void app_render(TSoieApp *app) {
 			if (dw > 0 && dh > 0) {
 				term_renderer_begin_paint(&app->tr);
 				shell_paint_rect(sh, app->tr.rgba_buf, pw * 4, dx, dy, dw, dh);
+				bool has_foc = app->tab_focus_ring && (shell_focus_rect(sh, frect) != 0);
+				term_renderer_set_focus_rect(&app->tr, has_foc, frect);
 				term_renderer_composite_rect(&app->tr, &app->grid, 0, 1,
 				                             app->term_cols, prows, dx, dy, dw, dh);
 			}
@@ -1292,6 +1293,8 @@ static void app_render(TSoieApp *app) {
 				term_renderer_begin_paint(&app->tr);
 				shell_paint(sh, app->tr.rgba_buf, pw * 4);
 				shell_collect_iframe_texts(sh);
+				bool has_foc = app->tab_focus_ring && (shell_focus_rect(sh, frect) != 0);
+				term_renderer_set_focus_rect(&app->tr, has_foc, frect);
 				term_renderer_composite(&app->tr, &app->grid, 0, 1, app->term_cols, prows);
 			}
 		}
@@ -1835,12 +1838,17 @@ static void app_handle_mouse(TSoieApp *app, const OctEdKey *k) {
 		if (base_btn == 2) {
 			/* Right-click: context menu */
 			app->mouse_dragging = false;
+			if (!(mods & 1) && sh && shell_context_menu(sh, px, py, mods)) {
+				app->need_paint = true;
+				return;
+			}
 			app_open_context_menu(app, col, row, px, py);
 			return;
 		}
 
 		if (base_btn == 0) {
 			app->focus = FOCUS_PAGE;
+			app->tab_focus_ring = false;
 			long long tnow = now_ms();
 			if (tnow - app->last_click_ms < 420 &&
 			    abs(col - app->last_click_col) <= 1 &&
@@ -2070,6 +2078,10 @@ static void app_handle_key(TSoieApp *app, const OctEdKey *k) {
 	    k->kind == OCT_KEY_F7) {
 		int c, r, px, py;
 		app_current_target_pos(app, &c, &r, &px, &py);
+		if (sh && shell_context_menu(sh, px, py, 0)) {
+			app->need_paint = true;
+			return;
+		}
 		app_open_context_menu(app, c, r, px, py);
 		return;
 	}
@@ -2304,6 +2316,11 @@ static void app_handle_key(TSoieApp *app, const OctEdKey *k) {
 		return;
 	}
 	if (k->kind == OCT_KEY_CTRL_CHAR && k->ch == 'a') {
+		if (shell_field(sh) != NULL) {
+			shell_key(sh, "a", "", SOIE_MOD_CTRL);
+			app->need_paint = true;
+			return;
+		}
 		shell_select_all(sh);
 		app_status(app, "Selected all (Ctrl+C to copy, Esc to clear)");
 		app->need_paint = true;
@@ -2313,6 +2330,7 @@ static void app_handle_key(TSoieApp *app, const OctEdKey *k) {
 	/* --- Tab / Shift+Tab Page Focus Navigation --- */
 	if (k->kind == OCT_KEY_TAB && !k->ctrl && !k->alt) {
 		if (shell_tab_focus(sh, k->shift ? -1 : 1)) {
+			app->tab_focus_ring = true;
 			app->need_paint = true;
 			return;
 		}
@@ -2323,6 +2341,7 @@ static void app_handle_key(TSoieApp *app, const OctEdKey *k) {
 
 	if (has_field) {
 		if (k->kind == OCT_KEY_ESC) {
+			app->tab_focus_ring = false;
 			shell_blur(sh);
 			app->need_paint = true;
 			return;
@@ -2365,6 +2384,9 @@ static void app_handle_key(TSoieApp *app, const OctEdKey *k) {
 			app_status(app, "");
 			app->need_paint = true;
 		} else {
+			app->tab_focus_ring = false;
+			shell_key(sh, "Escape", "", mods);
+			shell_key_up(sh, "Escape", mods);
 			shell_blur(sh);
 			app->need_paint = true;
 		}

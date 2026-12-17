@@ -158,9 +158,9 @@ PROP(OUTLINE_WIDTH, "outline-width", 0, K_BWIDTH, 0, "", "medium")
 PROP(OUTLINE_COLOR, "outline-color", 0, K_COLOR, 0, "", "currentcolor")
 PROP(OUTLINE_OFFSET, "outline-offset", 0, K_LEN, L_NOPCT, "", "0")
 PROP(OVERFLOW_X, "overflow-x", 0, K_KW, 0,
-	"visible|hidden|clip|scroll|auto", "visible")
+	"visible|hidden|clip|scroll|auto|overlay", "visible")
 PROP(OVERFLOW_Y, "overflow-y", 0, K_KW, 0,
-	"visible|hidden|clip|scroll|auto", "visible")
+	"visible|hidden|clip|scroll|auto|overlay", "visible")
 PROP(TEXT_OVERFLOW, "text-overflow", 0, K_KW, 0, "clip|ellipsis", "clip")
 /* The old WebKit box, for its line clamp: display: -webkit-box;
  * -webkit-box-orient: vertical; -webkit-line-clamp: 2 (cascade.c) */

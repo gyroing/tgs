@@ -128,6 +128,9 @@ char *soie_url_resolve(const char *base, const char *ref)
 	size_t n, i;
 	const char *s;
 
+	if (ref && !strncasecmp(ref, "blob:", 5))
+		return strdup(ref);
+
 	/* Trim C0 controls and spaces, drop tabs and newlines. */
 	while (*ref && (unsigned char)*ref <= ' ')
 		ref++;

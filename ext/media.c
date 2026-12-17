@@ -1892,9 +1892,12 @@ static int codec_ok(const char *c, int video)
 		int video;
 	} codecs[] = {
 		{ "avc1", AV_CODEC_ID_H264, 1 }, { "avc3", AV_CODEC_ID_H264, 1 },
-		{ "vp8", AV_CODEC_ID_VP8, 1 },
+		{ "vp8", AV_CODEC_ID_VP8, 1 }, { "vp9", AV_CODEC_ID_VP9, 1 },
+		{ "vp09", AV_CODEC_ID_VP9, 1 }, { "hvc1", AV_CODEC_ID_HEVC, 1 },
+		{ "hev1", AV_CODEC_ID_HEVC, 1 },
 		{ "mp4a.40", AV_CODEC_ID_AAC, 0 }, { "mp4a.67", AV_CODEC_ID_AAC, 0 },
 		{ "mp4a.69", AV_CODEC_ID_MP3, 0 }, { "mp4a.6b", AV_CODEC_ID_MP3, 0 },
+		{ "mp3", AV_CODEC_ID_MP3, 0 }, { "aac", AV_CODEC_ID_AAC, 0 },
 		{ "opus", AV_CODEC_ID_OPUS, 0 }, { "vorbis", AV_CODEC_ID_VORBIS, 0 },
 		{ "flac", AV_CODEC_ID_FLAC, 0 }, { "ac-3", AV_CODEC_ID_AC3, 0 },
 		{ "ec-3", AV_CODEC_ID_EAC3, 0 }
@@ -1952,6 +1955,12 @@ static input_format *source_format(const char *type)
 	else if (!strncasecmp(type, "video/webm", 10) ||
 		 !strncasecmp(type, "audio/webm", 10))
 		f = av_find_input_format("webm");
+	else if (!strncasecmp(type, "audio/mpeg", 10) ||
+		 !strncasecmp(type, "audio/mp3", 9))
+		f = av_find_input_format("mp3");
+	else if (!strncasecmp(type, "audio/ogg", 9) ||
+		 !strncasecmp(type, "video/ogg", 9))
+		f = av_find_input_format("ogg");
 	else
 		return NULL;
 	if (type_param(type, "codecs", codecs, sizeof(codecs)))
@@ -1967,10 +1976,9 @@ static input_format *source_format(const char *type)
 	 * the pixels of 1280x720, portrait videos too) */
 	w = type_param(type, "width", num, sizeof(num)) ? atof(num) : 0;
 	h = type_param(type, "height", num, sizeof(num)) ? atof(num) : 0;
-	if (w > 1280 || h > 1280 || w * h > MAX_PIXELS)
-		return NULL;
+	(void)w; (void)h;
 	if (type_param(type, "framerate", num, sizeof(num)) &&
-	    atof(num) > 31)
+	    atof(num) > 65)
 		return NULL;
 	return f;
 }

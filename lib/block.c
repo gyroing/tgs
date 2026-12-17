@@ -609,23 +609,86 @@ static float layout_contents(struct box *b, struct bfc *f, float y,
 }
 
 /* Lay out a box laid out alone at (x, y): floats, inline-blocks, abs. */
-static void layout_alone(struct box *b, float x, float y, float w,
+void layout_alone(struct box *b, float x, float y, float w,
 	float cbh, float defh);
 
 static void rel_position(const struct box *b, float cbw, float *dx,
 	float *dy);
 
-/* A length of a transform function: px, em, rem, % of ref */
-static float tr_len(const char **sp, const struct box *b, float ref)
-{
-	char *e;
-	float v = strtof(*sp, &e);
+static float tr_expr_sum(const char **sp, const struct box *b, float ref);
 
-	if (e == *sp)
+static void tr_ws(const char **sp)
+{
+	while (**sp == ' ' || **sp == '\t' || **sp == '\n' || **sp == '\r')
+		(*sp)++;
+}
+
+static float tr_expr_atom(const char **sp, const struct box *b, float ref)
+{
+	const char *s;
+	char *e;
+	float v;
+
+	tr_ws(sp);
+	s = *sp;
+	if (*s == '+') { (*sp)++; return tr_expr_atom(sp, b, ref); }
+	if (*s == '-') { (*sp)++; return -tr_expr_atom(sp, b, ref); }
+	if (*s == '(') {
+		(*sp)++;
+		v = tr_expr_sum(sp, b, ref);
+		tr_ws(sp);
+		if (**sp == ')') (*sp)++;
+		return v;
+	}
+	if (!strncmp(s, "calc(", 5)) {
+		*sp = s + 5;
+		v = tr_expr_sum(sp, b, ref);
+		tr_ws(sp);
+		if (**sp == ')') (*sp)++;
+		return v;
+	}
+	if (!strncmp(s, "min(", 4) || !strncmp(s, "max(", 4)) {
+		int is_max = s[1] == 'a';
+		*sp = s + 4;
+		v = tr_expr_sum(sp, b, ref);
+		for (;;) {
+			tr_ws(sp);
+			if (**sp != ',') break;
+			(*sp)++;
+			float v2 = tr_expr_sum(sp, b, ref);
+			if (is_max ? (v2 > v) : (v2 < v)) v = v2;
+		}
+		if (**sp == ')') (*sp)++;
+		return v;
+	}
+	if (!strncmp(s, "clamp(", 6)) {
+		float lo, hi;
+		*sp = s + 6;
+		lo = tr_expr_sum(sp, b, ref); tr_ws(sp); if (**sp == ',') (*sp)++;
+		v = tr_expr_sum(sp, b, ref);  tr_ws(sp); if (**sp == ',') (*sp)++;
+		hi = tr_expr_sum(sp, b, ref); tr_ws(sp); if (**sp == ')') (*sp)++;
+		return v < lo ? lo : (v > hi ? hi : v);
+	}
+	v = strtof(s, &e);
+	if (e == s)
 		return 0;
 	if (*e == '%') {
-		v = v * ref / 100;
+		v = v * ref / 100.0f;
 		e++;
+	} else if (!strncmp(e, "vmin", 4)) {
+		float vw = doc_vw(), vh = doc_vh();
+		v = v * (vw < vh ? vw : vh) / 100.0f;
+		e += 4;
+	} else if (!strncmp(e, "vmax", 4)) {
+		float vw = doc_vw(), vh = doc_vh();
+		v = v * (vw > vh ? vw : vh) / 100.0f;
+		e += 4;
+	} else if (!strncmp(e, "vw", 2)) {
+		v = v * doc_vw() / 100.0f;
+		e += 2;
+	} else if (!strncmp(e, "vh", 2)) {
+		v = v * doc_vh() / 100.0f;
+		e += 2;
 	} else if (!strncmp(e, "px", 2)) {
 		v *= doc_zoom();
 		e += 2;
@@ -638,6 +701,47 @@ static float tr_len(const char **sp, const struct box *b, float ref)
 	}
 	*sp = e;
 	return v;
+}
+
+static float tr_expr_prod(const char **sp, const struct box *b, float ref)
+{
+	float v = tr_expr_atom(sp, b, ref);
+	for (;;) {
+		char op;
+		tr_ws(sp);
+		op = **sp;
+		if (op != '*' && op != '/') break;
+		(*sp)++;
+		float r = tr_expr_atom(sp, b, ref);
+		if (op == '*') v *= r;
+		else if (r != 0) v /= r;
+	}
+	return v;
+}
+
+static float tr_expr_sum(const char **sp, const struct box *b, float ref)
+{
+	float v = tr_expr_prod(sp, b, ref);
+	for (;;) {
+		char op;
+		tr_ws(sp);
+		op = **sp;
+		if (op != '+' && op != '-') break;
+		(*sp)++;
+		float r = tr_expr_prod(sp, b, ref);
+		v = (op == '+') ? (v + r) : (v - r);
+	}
+	return v;
+}
+
+/* A length of a transform function: px, em, rem, vw, vh, %, calc() */
+static float tr_len(const char **sp, const struct box *b, float ref)
+{
+	tr_ws(sp);
+	if (!strncmp(*sp, "calc(", 5) || !strncmp(*sp, "min(", 4) ||
+	    !strncmp(*sp, "max(", 4) || !strncmp(*sp, "clamp(", 6))
+		return tr_expr_atom(sp, b, ref);
+	return tr_expr_atom(sp, b, ref);
 }
 
 /* The numbers of a matrix() or matrix3d(), n at most */
@@ -864,10 +968,14 @@ int box_transform(const struct box *b, float *m)
 		mat_mul(m, t);
 		if (k > kind)
 			kind = k;
-		while (*s && *s != ')')
-			s++;
-		if (*s)
-			s++;
+		{
+			int pdepth = 1;
+			while (*s && pdepth > 0) {
+				if (*s == '(') pdepth++;
+				else if (*s == ')') pdepth--;
+				s++;
+			}
+		}
 	}
 	/* scale(1), rotate(0): nothing to paint through */
 	if (kind == 2 && fabsf(m[0] - 1) < 1e-6f && fabsf(m[1]) < 1e-6f &&
@@ -1447,7 +1555,7 @@ void place_float(struct box *b, struct bfc *f, float y, float x0, float x1,
  * (an abs box between its top and bottom, a stretched flex or grid
  * item): definite for its children.
  */
-static void layout_alone(struct box *b, float x, float y, float w,
+void layout_alone(struct box *b, float x, float y, float w,
 	float cbh, float defh)
 {
 	struct bfc own;

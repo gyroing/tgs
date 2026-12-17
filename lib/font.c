@@ -31,6 +31,22 @@ float doc_zoom(void)
 	return d && d->type == SOIE_DOCUMENT && d->u.doc->zoom > 0 ?
 		d->u.doc->zoom : 1;
 }
+
+float doc_vw(void)
+{
+	const soie_node *d = font_doc;
+
+	return d && d->type == SOIE_DOCUMENT && d->u.doc->lay_w > 0 ?
+		(float)d->u.doc->lay_w * 1.0f : 0;
+}
+
+float doc_vh(void)
+{
+	const soie_node *d = font_doc;
+
+	return d && d->type == SOIE_DOCUMENT && d->u.doc->lay_h > 0 ?
+		(float)d->u.doc->lay_h * 1.0f : 0;
+}
 int nfaces;
 static int scanned;
 static int stub_mode;
@@ -231,6 +247,8 @@ int soie_fonts_add_dir(const char *dir)
 }
 
 /* Web fonts: bytes kept with the face, which is per document. */
+void font_cache_clear(void);
+
 struct face *font_add_memory(const void *doc, const char *family,
 	unsigned char *data, size_t len, int weight, int italic)
 {
@@ -253,6 +271,7 @@ struct face *font_add_memory(const void *doc, const char *family,
 	x->doc = doc;
 	x->ft = f;
 	x->upem = f->units_per_EM ? f->units_per_EM : 1000;
+	font_cache_clear();
 	return x;
 }
 
@@ -483,6 +502,8 @@ static int pick_last_face = -1;
 void font_cache_clear(void)
 {
 	nchains = 0;
+	pick_last_face = -1;
+	pick_last_cp = 0;
 	pick_last_cp = (unsigned long)-1;
 	pick_last_face = -1;
 	width_cache_clear();
@@ -564,6 +585,25 @@ int font_pick(const struct style *st, unsigned long cp)
 {
 	const struct chain *c = chain_for(st);
 	int i;
+
+	if ((cp >= 0xE000UL && cp <= 0xF8FFUL) ||
+	    (cp >= 0xF0000UL && cp <= 0x10FFFFUL)) {
+		for (i = 0; i < c->n; i++)
+			if (c->face[i] >= 0 && c->face[i] < nfaces &&
+			    faces[c->face[i]].doc &&
+			    (!font_doc || faces[c->face[i]].doc == font_doc) &&
+			    has_glyph(c->face[i], cp))
+				return c->face[i];
+		for (i = 0; i < nfaces; i++)
+			if (faces[i].doc &&
+			    (!font_doc || faces[i].doc == font_doc) &&
+			    has_glyph(i, cp))
+				return i;
+		for (i = 0; i < c->n; i++)
+			if (c->face[i] >= 0 && c->face[i] < nfaces &&
+			    has_glyph(c->face[i], cp))
+				return c->face[i];
+	}
 
 	if (override_face >= 0 && override_face < nfaces &&
 	    has_glyph(override_face, cp))

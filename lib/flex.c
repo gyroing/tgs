@@ -170,8 +170,8 @@ static void base_size(struct item *it, int row, float W, float H,
 			box_pct_seen();
 	}
 	if (sz >= 0 && kw(st, P_BOX_SIZING, "border-box"))
-		sz -= row ? it->mbefore + it->mafter -
-			(b->m[3] + b->m[1]) : 0;
+		sz -= row ? it->mbefore + it->mafter - (b->m[3] + b->m[1]) :
+			it->mbefore + it->mafter - (b->m[0] + b->m[2]);
 	if (sz < 0 || (fb->kw && kw(st, P_FLEX_BASIS, "auto")))
 		sz = row ? box_spec_w(b, P_WIDTH, W) :
 			box_spec_h(b, P_HEIGHT, H);
@@ -728,13 +728,23 @@ float layout_flex(struct box *f, float cbh)
 				cpos = lcross[i] - cross - it->cbefore -
 					it->cafter - cpos;
 			if (row) {
+				float old_h = b->h;
+				if (b->type != B_REPLACED && b->first && cross > 0 && (cross - old_h > 0.5f || old_h - cross > 0.5f))
+					layout_alone(b, b->x, b->y, b->w, H >= 0 ? H : cross, cross);
 				b->h = cross;
 				mx = f->x + mpos + it->mbefore;
 				my = f->y + ly + cpos + it->cbefore;
 			} else {
-				b->w = cross;
+				float old_w = b->w, old_h = b->h;
+				int dh = (it->main > 0 && (it->main - old_h > 0.5f || old_h - it->main > 0.5f));
+				int dw = (cross > 0 && (cross - old_w > 0.5f || old_w - cross > 0.5f));
 				mx = f->x + ly + cpos + it->cbefore;
 				my = f->y + mpos + it->mbefore;
+				if (b->type != B_REPLACED && b->first && (dh || dw))
+					layout_alone(b, b->x, b->y, cross,
+						H >= 0 ? H : (it->main > 0 ? it->main : -1),
+						dh ? it->main : -1);
+				b->w = cross;
 				b->h = it->main;
 			}
 			dx = mx - b->x;

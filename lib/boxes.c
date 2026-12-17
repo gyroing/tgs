@@ -16,6 +16,7 @@
 #include "font.h"
 #include "image.h"
 
+extern int box_transform(const struct box *b, float *m);
 /* Keyword test with a small cache: callers pass string literals, the
  * slot is a hash of the literal's address and prop. */
 int kw(const struct style *st, int prop, const char *name)
@@ -1580,15 +1581,29 @@ own:
 int stacking_context(const struct box *b)
 {
 	const char *m, *k;
+	float _tm[6];
 
-	if (!positioned(b))
+	if (!b || !b->style || b->type == B_TEXT || b->type == B_BREAK)
 		return 0;
+	if (b->type != B_INLINE && box_transform(b, _tm))
+		return 1;
+	if (kw(b->style, P_POSITION, "fixed") || kw(b->style, P_POSITION, "sticky"))
+		return 1;
+	if (b->style->v[P_OPACITY].u.num < 1)
+		return 1;
 	m = b->style->v[P_MASK_IMAGE].u.str;
 	k = b->style->v[P_CLIP_PATH].u.str;
-	return !b->style->v[P_Z_INDEX].kw ||
-		kw(b->style, P_POSITION, "fixed") ||
-		b->style->v[P_OPACITY].u.num < 1 ||
-		(m && strcmp(m, "none")) || (k && strcmp(k, "none"));
+	if ((m && strcmp(m, "none")) || (k && strcmp(k, "none")))
+		return 1;
+	if (!b->style->v[P_Z_INDEX].kw && b->parent && b->parent->style &&
+	    (kw(b->parent->style, P_DISPLAY, "flex") ||
+	     kw(b->parent->style, P_DISPLAY, "inline-flex") ||
+	     kw(b->parent->style, P_DISPLAY, "grid") ||
+	     kw(b->parent->style, P_DISPLAY, "inline-grid")))
+		return 1;
+	if (!positioned(b))
+		return 0;
+	return !b->style->v[P_Z_INDEX].kw;
 }
 
 struct layer {
@@ -1603,14 +1618,19 @@ static void layers(struct box *b, struct layer **v, int *n, int *cap)
 	struct box *c;
 
 	for (c = b->first; c; c = c->next) {
-		if (positioned(c)) {
+		if (positioned(c) || stacking_context(c)) {
 			if (*n == *cap) {
 				*cap = *cap ? *cap * 2 : 32;
 				*v = xrealloc(*v, (size_t)*cap * sizeof(**v));
 			}
 			(*v)[*n].box = c;
-			(*v)[*n].z = c->style->v[P_Z_INDEX].kw ? 0 :
-				(int)c->style->v[P_Z_INDEX].u.num;
+			(*v)[*n].z = (!c->style->v[P_Z_INDEX].kw &&
+				(positioned(c) || (c->parent && c->parent->style &&
+				 (kw(c->parent->style, P_DISPLAY, "flex") ||
+				  kw(c->parent->style, P_DISPLAY, "inline-flex") ||
+				  kw(c->parent->style, P_DISPLAY, "grid") ||
+				  kw(c->parent->style, P_DISPLAY, "inline-grid"))))) ?
+				(int)c->style->v[P_Z_INDEX].u.num : 0;
 			(*v)[*n].order = *n;
 			(*n)++;
 			if (stacking_context(c))
@@ -1737,7 +1757,7 @@ static int wheel_room(const struct box *b, int axis, float d)
 	float max = axis ? b->oh - (b->h + b->p[0] + b->p[2]) :
 		b->ow - (b->w + b->p[1] + b->p[3]);
 
-	if (!d || !(kw(b->style, p, "auto") || kw(b->style, p, "scroll")))
+	if (!d || !(kw(b->style, p, "auto") || kw(b->style, p, "scroll") || kw(b->style, p, "overlay")))
 		return 0;
 	return d < 0 ? at > 0 : at < max - 0.5f;
 }
@@ -2259,4 +2279,35 @@ soie_node *soie_get_focus(const soie_node *doc, int *caret)
 int soie_get_focus_anchor(const soie_node *doc)
 {
 	return doc->type == SOIE_DOCUMENT ? doc->u.doc->anchor : 0;
+}
+
+int soie_viewport_scrolls_y(const soie_node *doc)
+{
+	const soie_node *html;
+	struct box *hb, *c;
+	if (!doc || doc->type != SOIE_DOCUMENT)
+		return 1;
+	html = soie_document_element(doc);
+	if (!html)
+		return 1;
+	hb = element_box(html);
+	if (!hb)
+		return 1;
+	if (hb->style) {
+		if (kw(hb->style, P_OVERFLOW_Y, "hidden") || kw(hb->style, P_OVERFLOW_Y, "clip"))
+			return 0;
+		if (!kw(hb->style, P_OVERFLOW_Y, "visible"))
+			return 1;
+	}
+	for (c = hb->first; c; c = c->next) {
+		if (c->node && c->node->type == SOIE_ELEMENT &&
+		    c->node->ns == SOIE_NS_HTML &&
+		    !strcmp(c->node->name, "body")) {
+			if (c->style && (kw(c->style, P_OVERFLOW_Y, "hidden") ||
+			    kw(c->style, P_OVERFLOW_Y, "clip")))
+				return 0;
+			break;
+		}
+	}
+	return 1;
 }

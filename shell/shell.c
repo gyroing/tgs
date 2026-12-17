@@ -167,6 +167,7 @@ struct shell {
 		int level;		/* NET_*: where the page came from */
 		int play;		/* a film opened by its address: to
 					 * start once laid out */
+		int js_can_back, js_can_fwd;
 	} page;
 	struct shell_ui ui;
 	void *ui_data;
@@ -335,6 +336,7 @@ static int has_node(soie_node *root, const soie_node *want);
 static void xmsg_free_list(struct xmsg *m);
 static void xports_drop_owner(unsigned int win_id);
 static void deliver_messages(struct shell *s);
+static void deliver_ws_events(struct shell *s);
 static unsigned int js_frame_info(void *data, unsigned int *parent_win,
 	unsigned int *top_win, char *name, size_t name_sz,
 	char *referrer, size_t ref_sz);
@@ -548,10 +550,17 @@ static int res_pending(struct shell *s, int kind)
  * The engine's fetch: what has arrived, or "later" while it is on its
  * way (the engine asks again after the next restyle or relayout).
  */
+extern int soie_blob_get(const char *url, char **buf, size_t *len);
+extern unsigned long soie_blob_generation(void);
+
 static int page_fetch(void *data, const char *url, char **buf, size_t *len)
 {
 	struct shell *s = data;
-	struct res *r = res_find(s, url);
+	struct res *r;
+
+	if (!strncasecmp(url, "blob:", 5))
+		return soie_blob_get(url, buf, len);
+	r = res_find(s, url);
 
 	if (r && r->state == R_GIVEN) {
 		/* asked twice: fetch it again */
@@ -654,9 +663,78 @@ static void text_of(soie_node *n, char *out, size_t size)
 
 /* A text field's value, kept in its value attribute: a <textarea> not
  * edited yet starts from the text inside it */
+static int ce_state(soie_node *n)
+{
+	const char *ce;
+
+	if (!n || soie_node_get_type(n) != SOIE_ELEMENT)
+		return 0;
+	ce = soie_element_get_attr(n, "contenteditable");
+	if (!ce)
+		return 0;
+	if (!strcasecmp(ce, "false"))
+		return -1;
+	if (!*ce || !strcasecmp(ce, "true") || !strcasecmp(ce, "plaintext-only"))
+		return 1;
+	return 0;
+}
+
+static soie_node *editable_host(soie_node *n)
+{
+	soie_node *host = NULL, *p = n;
+
+	while (p) {
+		if (soie_node_get_type(p) == SOIE_ELEMENT) {
+			int st = ce_state(p);
+
+			if (st < 0)
+				break;
+			if (st > 0)
+				host = p;
+		}
+		p = soie_node_parent(p);
+	}
+	return host;
+}
+
+static int is_editable_host(soie_node *n)
+{
+	return n && editable_host(n) == n;
+}
+
+static void set_editable_text(soie_node *doc, soie_node *el, const char *txt)
+{
+	soie_node *ch;
+
+	while ((ch = soie_node_first_child(el)))
+		soie_node_remove(ch);
+	if (txt && *txt) {
+		soie_node *tn = soie_text_new(doc, txt, strlen(txt));
+
+		if (tn)
+			soie_node_append(el, tn);
+	}
+}
+
 static const char *field_value(soie_node *el)
 {
-	const char *v = soie_element_get_attr(el, "value");
+	const char *v;
+
+	if (is_editable_host(el)) {
+		static char *ce_buf;
+		static size_t ce_cap;
+
+		if (!ce_buf) {
+			ce_cap = 1 << 20;
+			ce_buf = malloc(ce_cap);
+			if (!ce_buf)
+				abort();
+		}
+		ce_buf[0] = '\0';
+		text_of(el, ce_buf, ce_cap);
+		return ce_buf;
+	}
+	v = soie_element_get_attr(el, "value");
 
 	if (!v && !strcmp(soie_element_name(el), "textarea")) {
 		size_t max = 4 << 20;
@@ -772,21 +850,22 @@ static void hist_note(struct shell *s, int push)
 static void js_url(void *data, const char *url, int push)
 {
 	struct shell *s = data;
+	int has_flags = (push & 8) != 0;
+	int do_push = (push & 1) != 0;
 
+	if (has_flags) {
+		s->page.js_can_back = (push & 2) != 0;
+		s->page.js_can_fwd = (push & 4) != 0;
+	}
 	if (!strcmp(url, s->page.url))
 		return;
-	/* another origin's address on this page would be a lie in the
-	 * address bar, and let the page pass for it: about:settings,
-	 * file:// (dom.js throws before, this is the host's word) */
 	if (!soie_url_rewritable(s->page.url, url)) {
 		debug(1, "not this page's address: %s", url);
 		return;
 	}
-	debug(2, "url %s%s", url, push ? "" : " (replaced)");
-	if (push && s->hist.cur >= 0)
-		s->hist.scroll[s->hist.cur] = s->page.scroll;
+	debug(2, "url %s%s", url, do_push ? "" : " (replaced)");
 	snprintf(s->page.url, sizeof(s->page.url), "%s", url);
-	hist_note(s, push ? 1 : 2);
+	hist_note(s, has_flags ? 2 : (do_push ? 1 : 2));
 	debug_page(s->page.url);
 	s->ui.address(s->ui_data, s->page.url);
 }
@@ -1117,8 +1196,9 @@ static int page_request(void *data, const soie_request *req,
 	while (r->state == R_PENDING) {
 		p.fd = fetch_fd;
 		p.events = POLLIN;
-		poll(&p, 1, 1000);
+		poll(&p, 1, 50);
 		collect_jobs(s, 1);
+		deliver_ws_events(s);
 		r = res_find(s, req->url);	/* the table may have moved */
 	}
 	if (r->state == R_FAILED)
@@ -1256,11 +1336,85 @@ static int scripts_on(struct shell *s);
 
 /* The players' requests, from their threads: data holds the page's
  * flags (page_flags()) */
+static const char *sniff_media_mime(const unsigned char *b, size_t n)
+{
+	if (n >= 12 && !memcmp(b + 4, "ftyp", 4)) return "video/mp4";
+	if (n >= 4 && b[0] == 0x1a && b[1] == 0x45 && b[2] == 0xdf && b[3] == 0xa3) return "video/webm";
+	if (n >= 4 && !memcmp(b, "OggS", 4)) return "audio/ogg";
+	if (n >= 3 && !memcmp(b, "ID3", 3)) return "audio/mpeg";
+	if (n >= 12 && !memcmp(b, "RIFF", 4) && !memcmp(b + 8, "WAVE", 4)) return "audio/wav";
+	return "application/octet-stream";
+}
+
 static int player_request(void *data, const soie_request *req,
 	soie_response *res)
 {
 	soie_request q = *req;
 
+	if (req && req->url && !strncasecmp(req->url, "blob:", 5)) {
+		char *buf = NULL;
+		size_t len = 0;
+		if (soie_blob_get(req->url, &buf, &len) != 0 || !buf)
+			return -1;
+		memset(res, 0, sizeof(*res));
+		const char *mime = sniff_media_mime((const unsigned char *)buf, len);
+		const char *rp = req->headers ? strcasestr(req->headers, "range:") : NULL;
+		size_t start = 0, end = len ? len - 1 : 0;
+		int is_range = 0;
+		if (rp && len > 0) {
+			const char *bp = strcasestr(rp, "bytes=");
+			if (bp) {
+				bp += 6;
+				char *e1 = NULL, *e2 = NULL;
+				unsigned long long s0 = strtoull(bp, &e1, 10);
+				if (e1 && *e1 == '-') {
+					start = (size_t)s0;
+					if (e1[1] >= '0' && e1[1] <= '9') {
+						unsigned long long s1 = strtoull(e1 + 1, &e2, 10);
+						end = (size_t)s1;
+					}
+					if (start >= len) start = len - 1;
+					if (end >= len) end = len - 1;
+					if (end < start) end = start;
+					is_range = 1;
+				}
+			}
+		}
+		size_t out_len = len ? (end - start + 1) : 0;
+		int is_head = req->method && !strcasecmp(req->method, "HEAD");
+		char hdr[256];
+		if (is_range) {
+			res->status = 206;
+			snprintf(hdr, sizeof(hdr),
+				"Content-Type: %s\r\nAccept-Ranges: bytes\r\n"
+				"Content-Range: bytes %zu-%zu/%zu\r\nContent-Length: %zu\r\n",
+				mime, start, end, len, out_len);
+		} else {
+			res->status = 200;
+			snprintf(hdr, sizeof(hdr),
+				"Content-Type: %s\r\nAccept-Ranges: bytes\r\nContent-Length: %zu\r\n",
+				mime, len);
+		}
+		res->url = strdup(req->url);
+		res->headers = strdup(hdr);
+		if (is_head) {
+			free(buf);
+			res->body = NULL;
+			res->len = 0;
+		} else if (is_range && (start > 0 || out_len < len)) {
+			char *slice = malloc(out_len + 1);
+			if (!slice) { free(buf); free(res->url); free(res->headers); return -1; }
+			memcpy(slice, buf + start, out_len);
+			slice[out_len] = '\0';
+			free(buf);
+			res->body = slice;
+			res->len = out_len;
+		} else {
+			res->body = buf;
+			res->len = len;
+		}
+		return 0;
+	}
 	q.flags |= (int)(intptr_t)data;
 	return net_request(NULL, &q, res);
 }
@@ -1281,6 +1435,16 @@ static void paint_cost(struct shell *s, double t0)
 	s->page.cost_open = 0;
 	s->page.laid_out = now_s();
 	s->page.cost += s->page.laid_out - t0;
+}
+
+static void relayout(struct shell *s);
+
+static void ce_sync_dom(struct shell *s)
+{
+	if (!s || !s->page.doc)
+		return;
+	relayout(s);
+	s->damage_full = 1;
 }
 
 static void relayout(struct shell *s)
@@ -1331,9 +1495,13 @@ static void stick(struct shell *s)
 		soie_layout_scroll(s->page.doc, 0, (float)s->page.scroll);
 }
 
+extern int soie_viewport_scrolls_y(const soie_node *doc);
+
 static void clamp_scroll(struct shell *s)
 {
 	int max = (int)s->page.height - s->view_h;
+	if (s->page.doc && !soie_viewport_scrolls_y(s->page.doc))
+		max = 0;
 
 	if (s->page.scroll > max)
 		s->page.scroll = max;
@@ -1572,6 +1740,8 @@ static void doc_arrived(struct shell *s, struct job *j)
 	drop_resources(s);
 	s->focus = NULL;
 	s->page.play = 0;
+	s->page.js_can_back = 0;
+	s->page.js_can_fwd = 0;
 	if (s->page.old)
 		soie_node_free(s->page.old);
 	s->page.old = s->page.doc;
@@ -3558,8 +3728,21 @@ static int apply_late(struct shell *s, int *repaint)
 
 static void go_history(struct shell *s, int delta)
 {
-	int to = s->hist.cur + delta;
+	int to;
 
+	if (delta < 0 && s->page.js_can_back && s->page.doc && soie_script_active(s->page.doc)) {
+		if (fire(s, NULL, "__soie_hist", 0, 0, "back", 0)) {
+			after_scripts(s);
+			return;
+		}
+	}
+	if (delta > 0 && s->page.js_can_fwd && s->page.doc && soie_script_active(s->page.doc)) {
+		if (fire(s, NULL, "__soie_hist", 0, 0, "fwd", 0)) {
+			after_scripts(s);
+			return;
+		}
+	}
+	to = s->hist.cur + delta;
 	if (to < 0 || to >= s->hist.n)
 		return;
 	s->hist.scroll[s->hist.cur] = s->page.scroll;
@@ -4198,6 +4381,8 @@ static int is_text_control(soie_node *n)
 
 	if (!n || soie_node_get_type(n) != SOIE_ELEMENT)
 		return 0;
+	if (is_editable_host(n))
+		return 1;
 	if (!strcmp(soie_element_name(n), "textarea"))
 		return 1;
 	if (strcmp(soie_element_name(n), "input"))
@@ -4224,8 +4409,8 @@ static soie_node *find_text_control_at(soie_node *root, float px, float py)
 		return NULL;
 	if (is_text_control(root) && !soie_element_get_attr(root, "disabled") &&
 	    !soie_element_rect(root, &rx, &ry, &rw, &rh) && rw > 2.0f && rh > 2.0f &&
-	    px >= rx - 4.0f && px <= rx + rw + 4.0f &&
-	    py >= ry - 4.0f && py <= ry + rh + 4.0f)
+	    px >= rx - 8.0f && px <= rx + rw + 8.0f &&
+	    py >= ry - 14.0f && py <= ry + rh + 14.0f)
 		return root;
 	for (c = soie_node_first_child(root); c; c = soie_node_next_sibling(c))
 		if ((r = find_text_control_at(c, px, py)))
@@ -4243,10 +4428,14 @@ static void set_page_focus(struct shell *s, soie_node *n, int c)
 	if (s->page.doc)
 		soie_set_focus(s->page.doc, s->focus, s->caret);
 	if (old != n) {
-		if (old)
+		if (old) {
 			fire(s, old, "blur", 0, 0, NULL, 0);
-		if (n)
+			fire(s, old, "focusout", 0, 0, NULL, 0);
+		}
+		if (n) {
 			fire(s, n, "focus", 0, 0, NULL, 0);
+			fire(s, n, "focusin", 0, 0, NULL, 0);
+		}
 	}
 }
 
@@ -5141,6 +5330,8 @@ static int is_interactive_node(soie_node *n)
 			continue;
 		if (soie_element_get_attr(n, "disabled"))
 			return 0;
+		if (editable_host(n))
+			return 1;
 		tag = soie_element_name(n);
 		if (!strcmp(tag, "a") && soie_element_get_attr(n, "href"))
 			return 1;
@@ -5157,6 +5348,13 @@ static int is_interactive_node(soie_node *n)
 		    !strcasecmp(role, "link") || !strcasecmp(role, "tab") ||
 		    !strcasecmp(role, "menuitem")))
 			return 1;
+		{
+			char *cur = soie_computed_value(n, NULL, "cursor");
+			int ptr = cur && !strcasecmp(cur, "pointer");
+			free(cur);
+			if (ptr)
+				return 1;
+		}
 	}
 	return 0;
 }
@@ -5212,8 +5410,11 @@ static void click(struct shell *s, int x, int y, int mods)
 		s->press_y = y;
 		/* the press puts the caret in a text field, unless a
 		 * handler cancelled it: the click sees it there */
-		if (!md && is_text_control(n))
-			field_click(s, n, x, y, mods);
+		if (!md) {
+			soie_node *tc = is_text_control(n) ? n : editable_host(n);
+			if (tc)
+				field_click(s, tc, x, y, mods);
+		}
 		/* a checkbox or a radio changes before its click event, and
 		 * goes back if a handler cancels it (HTML 4.10.5.4): handlers
 		 * read the new state (React's controlled checkboxes) */
@@ -5254,9 +5455,16 @@ static void click(struct shell *s, int x, int y, int mods)
 		    soie_media_click(a, (float)x, (float)(y + s->page.scroll)))
 			return;
 	}
-	/* a text field: the press placed the caret */
-	if (is_text_control(n))
-		return;
+	/* a text field or contenteditable: ensure focus even if mousedown was prevented */
+	{
+		soie_node *tc = is_text_control(n) ? n : editable_host(n);
+		if (tc) {
+			soie_node *foc_now = s->page.doc ? soie_get_focus(s->page.doc, NULL) : NULL;
+			if (foc_now == foc_before && s->focus != tc && !soie_element_get_attr(tc, "disabled"))
+				field_click(s, tc, x, y, mods);
+			return;
+		}
+	}
 	/* Preserve focus if a JS handler explicitly focused a control (e.g. search modal/overlay) */
 	if (s->page.doc) {
 		soie_node *foc_now = soie_get_focus(s->page.doc, NULL);
@@ -5299,7 +5507,8 @@ static void click(struct shell *s, int x, int y, int mods)
 		s->pop.ate = 1;
 		return;
 	}
-	set_page_focus(s, NULL, 0);
+	if (!md)
+		set_page_focus(s, NULL, 0);
 	if (!n)
 		return;
 	form = form_of(n);
@@ -5382,6 +5591,22 @@ static void click(struct shell *s, int x, int y, int mods)
 	}
 }
 
+
+int shell_context_menu(struct shell *s, int x, int y, int mods)
+{
+	soie_node *n;
+	int handled = 0;
+
+	if (!s || !s->page.doc)
+		return 0;
+	n = hit_smart(s, x, y, &x, &y);
+	if (!n)
+		n = find_tag(s->page.doc, "body");
+	if (n)
+		handled = fire(s, n, "contextmenu", (float)x, (float)y, NULL, mods);
+	after_scripts(s);
+	return handled != 0;
+}
 
 void shell_click(struct shell *s, int x, int y, int mods)
 {
@@ -5583,7 +5808,7 @@ static int field_key(soie_node *doc, soie_node *el, int *ap, int *cp,
 		}
 		if (lo == hi)
 			return 0;
-	} else if (!strcmp(key, "Enter") && multi && !ctrl) {
+	} else if (!strcmp(key, "Enter") && (multi || (is_editable_host(el) && shift)) && !ctrl) {
 		ins = "\n";
 	} else if (text && (unsigned char)text[0] >= 0x20 &&
 		   text[0] != 0x7f) {
@@ -5598,7 +5823,10 @@ static int field_key(soie_node *doc, soie_node *el, int *ap, int *cp,
 	if (n)
 		memcpy(buf + lo, ins, n);
 	memcpy(buf + lo + n, v + hi, (size_t)(len - hi) + 1);
-	soie_element_set_attr(el, "value", buf);
+	if (is_editable_host(el))
+		set_editable_text(doc, el, buf);
+	else
+		soie_element_set_attr(el, "value", buf);
 	free(buf);
 	*cp = *ap = lo + (int)n;
 	return 2;
@@ -5673,7 +5901,7 @@ static int key_in(struct shell *s, const char *key, const char *text, int mods)
 				after_scripts(s);
 				return 1;
 			}
-			if (form && fname && strcmp(fname, "textarea")) {
+			if (form && fname && strcmp(fname, "textarea") && !is_editable_host(s->focus)) {
 				soie_node *def = default_submitter(form);
 				if (def) {
 					if (!fire(s, def, "click", 0, 0, NULL, mods) && !s->pending_nav)
@@ -5704,12 +5932,40 @@ static int key_in(struct shell *s, const char *key, const char *text, int mods)
 		}
 		if (!strcmp(key, "Escape")) {
 			set_page_focus(s, NULL, 0);
+		} else if (is_editable_host(s->focus) && s->page.doc && soie_script_active(s->page.doc)) {
+			if ((mods & (SOIE_MOD_CTRL | SOIE_MOD_ALT | SOIE_MOD_META)) &&
+			    !((mods & SOIE_MOD_CTRL) && !(mods & (SOIE_MOD_ALT | SOIE_MOD_META)) &&
+			      (!strcmp(key, "a") || !strcmp(key, "A") || !strcmp(key, "ArrowLeft") ||
+			       !strcmp(key, "ArrowRight") || !strcmp(key, "Backspace") || !strcmp(key, "Delete")))) {
+				after_scripts(s);
+				return 0;
+			}
+			s->damage_full = 1;
 		} else if ((r = field_key(s->page.doc, s->focus, &s->anchor,
 		    &s->caret, key, text, mods))) {
 			soie_set_focus_range(s->page.doc, s->focus, s->anchor,
 				s->caret);
-			if (r == 2)
-				fire(s, s->focus, "input", 0, 0, NULL, 0);
+			if (r == 2) {
+				int was_ce = is_editable_host(s->focus);
+				int old_len = (int)strlen(field_value(s->focus));
+				fire(s, s->focus, "input", 0, 0, key, 0);
+				if (s->focus && is_text_control(s->focus)) {
+					int new_len = (int)strlen(field_value(s->focus));
+					if (new_len != old_len) {
+						if (s->caret >= old_len)
+							s->caret = new_len;
+						else {
+							s->caret += (new_len - old_len);
+							if (s->caret < 0) s->caret = 0;
+							if (s->caret > new_len) s->caret = new_len;
+						}
+						s->anchor = s->caret;
+						soie_set_focus_range(s->page.doc, s->focus, s->anchor, s->caret);
+					}
+				}
+				if (was_ce)
+					ce_sync_dom(s);
+			}
 		} else if (mods & (SOIE_MOD_CTRL | SOIE_MOD_ALT |
 		    SOIE_MOD_META)) {
 			/* a shortcut the field does not know: the front's */
@@ -5886,7 +6142,7 @@ int shell_hover(struct shell *s, int x, int y, char *link, size_t size)
 		return shell_hover(f->kid, kx, ky, link, size);
 	}
 	n = hit_smart(s, x, y, NULL, NULL);
-	r = is_text_control(n) ? SHELL_TEXT : SHELL_ARROW;
+	r = (is_text_control(n) || editable_host(n)) ? SHELL_TEXT : SHELL_ARROW;
 	if ((a = ancestor(n, "a")) && soie_element_get_attr(a, "href")) {
 		char *abs = soie_url_resolve(s->page.url,
 			soie_element_get_attr(a, "href"));
@@ -5927,7 +6183,7 @@ int shell_hit(struct shell *s, int x, int y, char *link, char *image,
 		snprintf(image, size, "%s", abs);
 		free(abs);
 	}
-	return is_text_control(n);
+	return is_text_control(n) || editable_host(n) != NULL;
 }
 
 void shell_scroll(struct shell *s, int dy)
@@ -5964,6 +6220,10 @@ void shell_scroll(struct shell *s, int dy)
 	if (s->page.doc) {
 		soie_node *n = soie_scroll_wheel(s->page.doc, (float)s->mx,
 			(float)(s->my + s->page.scroll), 0, (float)dy);
+		/* fallback: scroll active container at viewport center when cursor is on header/edge */
+		if (!n && s->view_w > 0 && s->view_h > 0)
+			n = soie_scroll_wheel(s->page.doc, (float)s->view_w * 0.5f,
+				(float)s->view_h * 0.5f + (float)s->page.scroll, 0, (float)dy);
 
 		if (n) {
 			if (s->page.loading == L_NONE) {
@@ -6048,6 +6308,12 @@ int shell_paste(struct shell *s, const char *text)
 	}
 	if (!is_text_control(s->focus))
 		return 0;
+	if (is_editable_host(s->focus) && s->page.doc && soie_script_active(s->page.doc)) {
+		fire(s, s->focus, "paste", 0, 0, text, 0);
+		s->damage_full = 1;
+		after_scripts(s);
+		return 1;
+	}
 	field_range(s, &lo, &hi);
 	v = field_value(s->focus);
 	len = strlen(v);
@@ -6068,10 +6334,21 @@ int shell_paste(struct shell *s, const char *text)
 	}
 	strcpy(o, v + hi);
 	s->caret = s->anchor = (int)(o - buf);
-	soie_element_set_attr(s->focus, "value", buf);
+	if (is_editable_host(s->focus)) set_editable_text(s->page.doc, s->focus, buf); else soie_element_set_attr(s->focus, "value", buf);
 	free(buf);
 	soie_set_focus(s->page.doc, s->focus, s->caret);
-	fire(s, s->focus, "input", 0, 0, NULL, 0);
+	{
+		int old_len = (int)strlen(field_value(s->focus));
+		fire(s, s->focus, "input", 0, 0, NULL, 0);
+		if (s->focus && is_text_control(s->focus)) {
+			int new_len = (int)strlen(field_value(s->focus));
+			if (new_len != old_len) {
+				s->caret = s->anchor = new_len;
+				soie_set_focus_range(s->page.doc, s->focus, s->anchor, s->caret);
+			}
+		}
+		if (is_editable_host(s->focus)) ce_sync_dom(s);
+	}
 	after_scripts(s);
 	return 1;
 }
@@ -6099,6 +6376,15 @@ char *shell_cut(struct shell *s)
 		frame_touched(s->kfocus);
 		return shell_cut(s->kfocus->kid);
 	}
+	if (is_editable_host(s->focus) && s->page.doc && soie_script_active(s->page.doc)) {
+		t = field_selection(s);
+		s->in_input++;
+		fire(s, s->focus, "cut", 0, 0, NULL, 0);
+		s->damage_full = 1;
+		after_scripts(s);
+		s->in_input--;
+		return t;
+	}
 	t = field_selection(s);
 
 	if (t) {
@@ -6124,7 +6410,7 @@ const char *shell_field(struct shell *s)
 		return shell_field(s->kfocus->kid);
 	if (!is_text_control(s->focus))
 		return NULL;
-	v = soie_element_get_attr(s->focus, "value");
+	v = field_value(s->focus);
 	return v ? v : "";
 }
 
@@ -6225,9 +6511,12 @@ int shell_select_start(struct shell *s, int x, int y, int unit)
 	s->fdrag = 0;
 	/* in the focused text field (the click put the caret there): a
 	 * word, a line or all of it, then a selection as it drags */
-	if (s->page.doc && is_text_control(s->focus) &&
-	    soie_hit_test(s->page.doc, (float)x, (float)(y +
-	    s->page.scroll)) == s->focus) {
+	{
+		soie_node *hit = s->page.doc ? soie_hit_test(s->page.doc, (float)x, (float)(y + s->page.scroll)) : NULL;
+		if (s->page.doc && is_text_control(s->focus) &&
+		    (hit == s->focus || (is_editable_host(s->focus) && editable_host(hit) == s->focus))) {
+			if (is_editable_host(s->focus) && soie_script_active(s->page.doc))
+				return had;
 		const char *v = field_value(s->focus);
 		int len = (int)strlen(v), c = s->caret > len ? len : s->caret;
 
@@ -6244,6 +6533,7 @@ int shell_select_start(struct shell *s, int x, int y, int unit)
 		soie_set_focus_range(s->page.doc, s->focus, s->anchor,
 			s->caret);
 		return 1;
+		}
 	}
 	/* a press on a link or a field is theirs */
 	if (!s->page.doc || shell_hover(s, x, y, link, sizeof(link)) !=
@@ -6358,6 +6648,16 @@ int shell_tick(struct shell *s, int *repaint)
 		/* scripts may have started: their timers, asked above,
 		 * are asked again at once */
 		t = 0;
+	}
+	{
+		static unsigned long _last_bg;
+		unsigned long _bg = soie_blob_generation();
+		if (_bg != _last_bg && s->page.doc) {
+			_last_bg = _bg;
+			s->page.relayout = 1;
+			s->damage_full = 1;
+			*repaint = 1;
+		}
 	}
 	m = apply_late(s, repaint);
 	if (m >= 0 && (t < 0 || m < t))
@@ -7277,6 +7577,10 @@ int shell_can_go(struct shell *s, int delta)
 {
 	int to = s->hist.cur + delta;
 
+	if (delta < 0 && s->page.js_can_back)
+		return 1;
+	if (delta > 0 && s->page.js_can_fwd)
+		return 1;
 	return delta && to >= 0 && to < s->hist.n;
 }
 
@@ -7524,10 +7828,26 @@ int shell_selection_rects(struct shell *s, float (*rects)[4], int max)
 	return out;
 }
 
-static int is_tab_focusable(soie_node *n)
+static int node_visible_style(soie_node *n)
+{
+	char *v = soie_computed_value(n, NULL, "visibility");
+	int ok = 1;
+	if (v && (!strcasecmp(v, "hidden") || !strcasecmp(v, "collapse")))
+		ok = 0;
+	free(v);
+	if (!ok) return 0;
+	v = soie_computed_value(n, NULL, "opacity");
+	if (v && *v && strtof(v, NULL) <= 0.01f)
+		ok = 0;
+	free(v);
+	return ok;
+}
+
+static int is_tab_focusable(soie_node *doc, soie_node *n)
 {
 	const char *tag, *t, *ti;
 	float x, y, w, h;
+	soie_node *hit;
 
 	if (!n || soie_node_get_type(n) != SOIE_ELEMENT)
 		return 0;
@@ -7540,7 +7860,9 @@ static int is_tab_focusable(soie_node *n)
 		return 0;
 
 	int ok = 0;
-	if (!strcmp(tag, "a") && soie_element_get_attr(n, "href"))
+	if (is_editable_host(n))
+		ok = 1;
+	else if (!strcmp(tag, "a") && soie_element_get_attr(n, "href"))
 		ok = 1;
 	else if (!strcmp(tag, "button") || !strcmp(tag, "textarea") || !strcmp(tag, "select") ||
 	         !strcmp(tag, "video") || !strcmp(tag, "audio"))
@@ -7555,6 +7877,11 @@ static int is_tab_focusable(soie_node *n)
 		return 0;
 	if (soie_element_rect(n, &x, &y, &w, &h) || w < 1.0f || h < 1.0f)
 		return 0;
+	if (!node_visible_style(n))
+		return 0;
+	hit = soie_hit_test(doc, x + w * 0.5f, y + h * 0.5f);
+	if (!hit || (hit != n && !has_node(n, hit) && !has_node(hit, n)))
+		return 0;
 	return 1;
 }
 
@@ -7568,7 +7895,7 @@ int shell_tab_focus(struct shell *s, int dir)
 	if (!s || !s->page.doc)
 		return 0;
 	for (n = s->page.doc; n && count < 512; ) {
-		if (is_tab_focusable(n)) {
+		if (is_tab_focusable(s->page.doc, n)) {
 			if (n == s->focus)
 				cur_idx = count;
 			list[count++] = n;
@@ -7607,6 +7934,8 @@ int shell_focus_rect(struct shell *s, float out_rect[4])
 	float x, y, w, h;
 
 	if (!s || !s->page.doc || !s->focus || !out_rect)
+		return 0;
+	if (!has_node(s->page.doc, s->focus) || !node_visible_style(s->focus))
 		return 0;
 	if (soie_element_rect(s->focus, &x, &y, &w, &h) || w < 1.0f || h < 1.0f)
 		return 0;

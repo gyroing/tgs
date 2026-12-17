@@ -187,6 +187,7 @@ int shell_loading(shell *s, const char **text);
 /* Input. mods are SOIE_MOD_*. Keys are DOM key values ("Enter",
  * "ArrowLeft", "a"), text what the key typed, in UTF-8. */
 void shell_click(shell *s, int x, int y, int mods);
+int shell_context_menu(struct shell *s, int x, int y, int mods);
 /* The button let go: mouseup (and pointerup) for the page, when the
  * press was on it */
 void shell_release(shell *s, int x, int y, int mods);

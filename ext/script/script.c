@@ -1569,14 +1569,16 @@ static JSValue n_html_all(JSContext *js, JSValueConst this, int argc,
 }
 
 /* gen(): bumped by every change of the page */
+extern unsigned long soie_layout_scrolls(const soie_node *doc);
 static JSValue n_gen(JSContext *js, JSValueConst this, int argc,
 	JSValueConst *argv)
 {
+	soie_node *doc = ctx_of(js)->doc;
 	(void)this;
 	(void)argc;
 	(void)argv;
-	return JS_NewFloat64(js, (double)soie_document_generation(
-		ctx_of(js)->doc));
+	return JS_NewFloat64(js, (double)(soie_document_generation(doc) +
+		(doc ? soie_layout_scrolls(doc) : 0)));
 }
 
 /* drain(): the microtask checkpoint, after each callback of the
@@ -2205,7 +2207,7 @@ struct job {
 	struct job *anext, *aprev;	/* every job */
 };
 
-#define WORKERS 4
+#define WORKERS 12
 static pthread_mutex_t jobs_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t jobs_wake = PTHREAD_COND_INITIALIZER;
 static struct job *queue, *queue_last, *all_jobs;
@@ -2835,9 +2837,14 @@ static JSValue n_show_url(JSContext *js, JSValueConst this, int argc,
 	STR(0, url);
 
 	(void)this;
-	if (c->host->url)
-		c->host->url(c->host->data, url,
-			argc > 1 && JS_ToBool(js, argv[1]));
+	if (c->host->url) {
+		int32_t mode = 0;
+		if (argc > 1) {
+			if (JS_IsBool(argv[1])) mode = JS_ToBool(js, argv[1]) ? 1 : 0;
+			else JS_ToInt32(js, &mode, argv[1]);
+		}
+		c->host->url(c->host->data, url, mode);
+	}
 	JS_FreeCString(js, url);
 	return JS_UNDEFINED;
 }
@@ -2942,6 +2949,11 @@ static JSValue n_player(JSContext *js, JSValueConst this, int argc,
 		JS_ToInt32(js, &op, argv[1]);
 	if (argc > 2)
 		JS_ToFloat64(js, &v, argv[2]);
+	{
+		struct sctx *c = ctx_of(js);
+		if (c->doc && connected(c, el))
+			soie_document_update(c->doc);
+	}
 	return JS_NewBool(js, soie_media_control(el, op, v) == 0);
 }
 
@@ -2953,8 +2965,12 @@ static JSValue n_player_state(JSContext *js, JSValueConst this, int argc,
 	NODE(0, el);
 
 	(void)this;
-	if (soie_media_get_state(el, &st))
-		return JS_NULL;
+	if (soie_media_get_state(el, &st)) {
+		struct sctx *c = ctx_of(js);
+		if (!c->doc || !connected(c, el) ||
+		    (soie_document_update(c->doc), soie_media_get_state(el, &st)))
+			return JS_NULL;
+	}
 	o = JS_NewObject(js);
 	JS_SetPropertyStr(js, o, "duration", JS_NewFloat64(js, st.duration));
 	JS_SetPropertyStr(js, o, "time", JS_NewFloat64(js, st.time));
@@ -3324,8 +3340,13 @@ static struct wmsg *wmsg_value(JSContext *js, JSValueConst v)
 	uint8_t *b = JS_WriteObject(js, &len, v, JS_WRITE_OBJ_REFERENCE);
 	struct wmsg *m;
 
-	if (!b)
-		return NULL;
+	if (!b) {
+		JS_FreeValue(js, JS_GetException(js));
+		JS_RunGC(JS_GetRuntime(js));
+		b = JS_WriteObject(js, &len, v, JS_WRITE_OBJ_REFERENCE);
+		if (!b)
+			return NULL;
+	}
 	m = malloc(sizeof(*m) + len);
 	if (!m)
 		abort();
@@ -4585,6 +4606,57 @@ static JSValue n_c2d_encode(JSContext *js, JSValueConst this, int argc,
  * from the answer of an image request (what its id), or from bytes the
  * page has (an ArrayBuffer: a data: or blob: URL's). [width, height],
  * null when it is no image. */
+extern void soie_blob_put(const char *url, const void *data, size_t len);
+extern void soie_blob_del(const char *url);
+extern int soie_blob_get(const char *url, char **buf, size_t *len);
+
+static JSValue n_blob_put(JSContext *ctx, JSValueConst this_val,
+	int argc, JSValueConst *argv)
+{
+	const char *url;
+	size_t len = 0;
+	uint8_t *buf;
+	(void)this_val;
+	if (argc < 2)
+		return JS_UNDEFINED;
+	url = JS_ToCString(ctx, argv[0]);
+	if (!url)
+		return JS_UNDEFINED;
+	buf = JS_GetArrayBuffer(ctx, &len, argv[1]);
+	if (buf && len > 0) {
+		soie_blob_put(url, buf, len);
+	} else {
+		size_t boff = 0, blen = 0, bpe = 0;
+		JSValue ab = JS_GetTypedArrayBuffer(ctx, argv[1], &boff, &blen, &bpe);
+		if (!JS_IsException(ab)) {
+			size_t ablen = 0;
+			uint8_t *p = JS_GetArrayBuffer(ctx, &ablen, ab);
+			if (p && blen > 0 && boff + blen <= ablen)
+				soie_blob_put(url, p + boff, blen);
+			JS_FreeValue(ctx, ab);
+		} else {
+			JS_FreeValue(ctx, JS_GetException(ctx));
+		}
+	}
+	JS_FreeCString(ctx, url);
+	return JS_UNDEFINED;
+}
+
+static JSValue n_blob_del(JSContext *ctx, JSValueConst this_val,
+	int argc, JSValueConst *argv)
+{
+	const char *url;
+	(void)this_val;
+	if (argc < 1)
+		return JS_UNDEFINED;
+	url = JS_ToCString(ctx, argv[0]);
+	if (!url)
+		return JS_UNDEFINED;
+	soie_blob_del(url);
+	JS_FreeCString(ctx, url);
+	return JS_UNDEFINED;
+}
+
 static JSValue n_c2d_image(JSContext *js, JSValueConst this, int argc,
 	JSValueConst *argv)
 {
@@ -4627,6 +4699,29 @@ static JSValue n_c2d_image(JSContext *js, JSValueConst this, int argc,
 static void wk_log(struct wk *w, int kind, const char *text, int error)
 {
 	to_page(w, wmsg_text(error ? W_ERROR : W_LOG, kind, text));
+}
+
+static JSValue n_blob_get(JSContext *ctx, JSValueConst this_val,
+	int argc, JSValueConst *argv)
+{
+	const char *url;
+	char *buf = NULL;
+	size_t len = 0;
+	JSValue ab;
+	(void)this_val;
+	if (argc < 1)
+		return JS_NULL;
+	url = JS_ToCString(ctx, argv[0]);
+	if (!url)
+		return JS_NULL;
+	if (soie_blob_get(url, &buf, &len) != 0 || !buf) {
+		JS_FreeCString(ctx, url);
+		return JS_NULL;
+	}
+	JS_FreeCString(ctx, url);
+	ab = JS_NewArrayBufferCopy(ctx, (const uint8_t *)buf, len);
+	free(buf);
+	return ab;
 }
 
 static const JSCFunctionListEntry natives[] = {
@@ -4743,6 +4838,9 @@ static const JSCFunctionListEntry natives[] = {
 	JS_CFUNC_DEF("c2dPut", 11, n_c2d_put),
 	JS_CFUNC_DEF("c2dEncode", 3, n_c2d_encode),
 	JS_CFUNC_DEF("c2dImage", 2, n_c2d_image),
+	JS_CFUNC_DEF("blobPut", 2, n_blob_put),
+	JS_CFUNC_DEF("blobDel", 1, n_blob_del),
+	JS_CFUNC_DEF("blobGet", 1, n_blob_get),
 	JS_CFUNC_DEF("pbkdf2", 5, n_pbkdf2),
 	JS_CFUNC_DEF("frameInfo", 0, n_frame_info),
 	JS_CFUNC_DEF("frameWin", 1, n_frame_win),
@@ -4886,12 +4984,8 @@ static struct sctx *ctx_new(soie_node *doc, const char *url,
 		return NULL;
 	}
 	JS_SetHostPromiseRejectionTracker(c->rt, promise_rejection, c);
-	if (self)
-		JS_SetMemoryLimit(c->rt, memory_limit() / 4 <
-			WORKER_MEMORY_MIN ? WORKER_MEMORY_MIN :
-			memory_limit() / 4);
-	else
-		JS_SetMemoryLimit(c->rt, memory_limit());
+	(void)self;
+	JS_SetMemoryLimit(c->rt, memory_limit());
 	{
 		struct rlimit rl;
 		size_t st = self ? WORKER_STACK_SIZE : STACK_SIZE;
