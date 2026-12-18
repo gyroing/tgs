@@ -68,7 +68,10 @@ fi
 esac
 
 # Standalone CMake wrapper inside vendor/wamr/tgs-cmake (gitignored)
-CMAKE_SRC="${REPO_ROOT}/tools/wamr-cmake"
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
+WAMR_DIR="${WAMR_DIR:-$REPO_ROOT/vendor/wamr}"
+CMAKE_SRC="$REPO_ROOT/tools/wamr-cmake"
 BUILD_DIR="${WAMR_DIR}/build"
 mkdir -p "$CMAKE_SRC" "$BUILD_DIR"
 
@@ -112,7 +115,7 @@ fi
 echo "[wamr] Configuring vmlib (platform=${WAMR_PLATFORM}, target=${WAMR_TARGET}) ..."
 rm -rf "$BUILD_DIR"
 # shellcheck disable=SC2086
-cmake -S "$CMAKE_SRC" -B "$BUILD_DIR" $GEN_ARGS \
+cmake -S "$CMAKE_SRC" -B "$BUILD_DIR" -DWAMR_ROOT_DIR="$WAMR_DIR" $GEN_ARGS \
 -DCMAKE_BUILD_TYPE=Release \
 -DWAMR_BUILD_PLATFORM="$WAMR_PLATFORM" \
 -DWAMR_BUILD_TARGET="$WAMR_TARGET"
