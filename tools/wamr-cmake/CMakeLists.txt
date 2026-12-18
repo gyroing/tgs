@@ -7,7 +7,9 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
-get_filename_component(WAMR_ROOT_DIR "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
+if(NOT DEFINED WAMR_ROOT_DIR)
+  get_filename_component(WAMR_ROOT_DIR "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
+endif()
 
 # Core configuration: fast interpreter, zero AOT/JIT/WASI host deps, browser-safe bounds
 set(WAMR_BUILD_INTERP 1)
