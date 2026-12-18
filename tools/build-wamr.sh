@@ -84,7 +84,8 @@ fi
 echo "[wamr] Configuring vmlib (platform=${WAMR_PLATFORM}, target=${WAMR_TARGET}) ..."
 rm -rf "$BUILD_DIR"
 # shellcheck disable=SC2086
-cmake -S "$CMAKE_SRC" -B "$BUILD_DIR" -DWAMR_ROOT_DIR="$WAMR_DIR" $GEN_ARGS \
+WAMR_ABS=$(CDPATH= cd -- "$WAMR_DIR" && pwd)
+cmake -S "$CMAKE_SRC" -B "$BUILD_DIR" -DWAMR_ROOT_DIR="$WAMR_ABS" $GEN_ARGS \
 -DCMAKE_BUILD_TYPE=Release \
 -DWAMR_BUILD_PLATFORM="$WAMR_PLATFORM" \
 -DWAMR_BUILD_TARGET="$WAMR_TARGET"

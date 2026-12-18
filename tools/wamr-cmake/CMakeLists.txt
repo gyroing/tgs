@@ -26,6 +26,7 @@ set(WAMR_BUILD_MULTI_MODULE 0)
 set(WAMR_DISABLE_HW_BOUND_CHECK 1)
 set(WAMR_DISABLE_STACK_HW_BOUND_CHECK 1)
 
-include(${WAMR_ROOT_DIR}/build-scripts/runtime_lib.cmake)
+get_filename_component(WAMR_ROOT_DIR "${WAMR_ROOT_DIR}" ABSOLUTE)
+include("${WAMR_ROOT_DIR}/build-scripts/runtime_lib.cmake")
 add_library(vmlib STATIC ${WAMR_RUNTIME_LIB_SOURCE})
 set_target_properties(vmlib PROPERTIES POSITION_INDEPENDENT_CODE ON)
