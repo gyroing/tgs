@@ -58,10 +58,10 @@ case "$UNAME_S" in
 Darwin)  WAMR_PLATFORM="darwin" ;;
 FreeBSD|OpenBSD|NetBSD|DragonFly) WAMR_PLATFORM="freebsd" ;;
 Linux)
-if [ -d /data/data/com.termux/files/usr ] && [ -d "${WAMR_DIR}/core/shared/platform/android" ]; then
-WAMR_PLATFORM="android"
+if [ "${WAMR_PLATFORM:-}" = "android" ] && [ -d "${WAMR_DIR}/core/shared/platform/android" ]; then
+  WAMR_PLATFORM="android"
 else
-WAMR_PLATFORM="linux"
+  WAMR_PLATFORM="linux"
 fi
 ;;
 *)       WAMR_PLATFORM="linux" ;;
