@@ -225,9 +225,6 @@ else
 endif
 endif
 
-upstream-sync:
-	@sh tools/fetch-upstream.sh
-
 liboctant/src/%.o: liboctant/src/%.c $(OCTANT_HEADERS)
 	$(CC) -std=c99 -O2 -Wall -Wextra -fPIC $(OCTANT_CPPFLAGS) -c -o $@ $<
 
@@ -429,7 +426,6 @@ help:
 	  '  make install        Install binaries, libs, headers, and extensions into $(DESTDIR)$(PREFIX)' \
 	  '  make info           Show detected platform, compiler, and optional library status' \
 	  '  make clean          Remove build artifacts (preserves vendor/quickjs & vendor/wamr)' \
-	  '  make upstream-sync  Clone pinned upstream Soie 0.2.1 reference into vendor/soie-upstream' \
 	  '  make help           Show this build summary' \
 	  '' \
 	  'Build Variables:' \
@@ -445,4 +441,4 @@ help:
 	  '' \
 	  'Documentation: README.md (overview), BUILD.md (multi-platform builds), USERGUIDE.md (full reference)'
 
-.PHONY: all js-auto upstream-sync check install package clean info help
+.PHONY: all js-auto check install package clean info help

@@ -1,3 +1,0 @@
-log: 2 | 3 | true
-log: handler ran
-log: string timer ran

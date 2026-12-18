@@ -1,1 +1,0 @@
-log('defer', document.readyState);
