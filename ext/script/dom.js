@@ -12111,8 +12111,265 @@ class CacheStorage {
 }
 const caches = new CacheStorage();
 
+/* WebAssembly JS API backed by WAMR natives (main thread + workers) */
+function _wasmBytes(src) {
+	if (src instanceof ArrayBuffer)
+		return src;
+	if (ArrayBuffer.isView(src))
+		return src.buffer.slice(src.byteOffset, src.byteOffset + src.byteLength);
+	return null;
+}
+
+function _wasmRethrow(e) {
+	if (e && typeof e.message === 'string') {
+		if (e.message.startsWith('WASM_COMPILE:'))
+			throw new WebAssembly.CompileError(e.message.slice(13));
+		if (e.message.startsWith('WASM_LINK:'))
+			throw new WebAssembly.LinkError(e.message.slice(10));
+		if (e.message.startsWith('WASM_TRAP:'))
+			throw new WebAssembly.RuntimeError(e.message.slice(10));
+	}
+	throw e;
+}
+
+class WebAssemblyCompileError extends Error {
+	constructor(m = '') { super(m); this.name = 'CompileError'; }
+}
+class WebAssemblyLinkError extends Error {
+	constructor(m = '') { super(m); this.name = 'LinkError'; }
+}
+class WebAssemblyRuntimeError extends Error {
+	constructor(m = '') { super(m); this.name = 'RuntimeError'; }
+}
+
+class WebAssemblyMemory {
+	constructor(desc = {}) {
+		if (!desc || typeof desc !== 'object')
+			throw new TypeError('WebAssembly.Memory descriptor must be an object');
+		if (desc._id != null) {
+			this._id = desc._id;
+			this._max = Infinity;
+			this._buf = null;
+			return;
+		}
+		const init = desc.initial >>> 0;
+		const max = desc.maximum !== undefined ? (desc.maximum >>> 0) : 65536;
+		if (init > 65536 || init > max)
+			throw new RangeError('Invalid WebAssembly.Memory size');
+		this._id = -1;
+		this._max = max;
+		this._buf = new ArrayBuffer(init * 65536);
+	}
+	get buffer() {
+		if (this._id >= 0 && api.wasmMemBytes)
+			return api.wasmMemBytes(this._id) || new ArrayBuffer(0);
+		return this._buf || new ArrayBuffer(0);
+	}
+	grow(delta) {
+		const d = delta >>> 0;
+		if (this._id >= 0)
+			throw new RangeError('Host WebAssembly.Memory.grow is not supported on WAMR-backed memory');
+		const oldPages = (this._buf.byteLength / 65536) | 0;
+		const nextPages = oldPages + d;
+		if (nextPages > this._max || nextPages > 65536)
+			throw new RangeError('WebAssembly.Memory.grow exceeds maximum');
+		const nb = new ArrayBuffer(nextPages * 65536);
+		new Uint8Array(nb).set(new Uint8Array(this._buf));
+		this._buf = nb;
+		return oldPages;
+	}
+}
+
+class WebAssemblyGlobal {
+	constructor(desc, val = 0) {
+		if (!desc || typeof desc !== 'object')
+			throw new TypeError('WebAssembly.Global descriptor must be an object');
+		this._type = String(desc.value || 'i32');
+		this._mutable = !!desc.mutable;
+		if (desc._id != null) {
+			this._id = desc._id;
+			this._name = desc._name;
+			return;
+		}
+		this._id = -1;
+		this._val = this._coerce(val);
+	}
+	_coerce(v) {
+		if (this._type === 'i32') return v | 0;
+		if (this._type === 'f32') return Math.fround(Number(v));
+		if (this._type === 'f64') return Number(v);
+		return Number(v) || 0;
+	}
+	get value() {
+		if (this._id >= 0 && api.wasmGlobalGet)
+			return api.wasmGlobalGet(this._id, this._name);
+		return this._val;
+	}
+	set value(v) {
+		if (!this._mutable)
+			throw new TypeError('Cannot set immutable WebAssembly.Global');
+		if (this._id >= 0 && api.wasmGlobalSet) {
+			api.wasmGlobalSet(this._id, this._name, v);
+			return;
+		}
+		this._val = this._coerce(v);
+	}
+	valueOf() { return this.value; }
+}
+
+class WebAssemblyTable {
+	constructor(desc = {}, val = null) {
+		if (!desc || typeof desc !== 'object')
+			throw new TypeError('WebAssembly.Table descriptor must be an object');
+		const init = desc.initial >>> 0;
+		this._max = desc.maximum !== undefined ? (desc.maximum >>> 0) : 0xffffffff;
+		this._arr = new Array(init).fill(val);
+	}
+	get length() { return this._arr.length; }
+	get(i) {
+		i = i >>> 0;
+		if (i >= this._arr.length)
+			throw new RangeError('WebAssembly.Table index out of range');
+		return this._arr[i];
+	}
+	set(i, v) {
+		i = i >>> 0;
+		if (i >= this._arr.length)
+			throw new RangeError('WebAssembly.Table index out of range');
+		this._arr[i] = v;
+	}
+	grow(delta, val = null) {
+		const d = delta >>> 0;
+		const prev = this._arr.length;
+		if (prev + d > this._max)
+			throw new RangeError('WebAssembly.Table.grow exceeds maximum');
+		for (let i = 0; i < d; i++)
+			this._arr.push(val);
+		return prev;
+	}
+}
+
+class WebAssemblyModule {
+	constructor(bytes) {
+		const ab = _wasmBytes(bytes);
+		if (!ab || !api.wasmValidate || !api.wasmValidate(ab))
+			throw new WebAssemblyCompileError('Invalid WebAssembly module');
+		this._bytes = ab.slice(0);
+	}
+	static exports(mod) {
+		if (!(mod instanceof WebAssemblyModule))
+			throw new TypeError('Argument must be a WebAssembly.Module');
+		const info = api.wasmInspect ? api.wasmInspect(mod._bytes) : null;
+		return info && info.exports ? info.exports : [];
+	}
+	static imports(mod) {
+		if (!(mod instanceof WebAssemblyModule))
+			throw new TypeError('Argument must be a WebAssembly.Module');
+		const info = api.wasmInspect ? api.wasmInspect(mod._bytes) : null;
+		return info && info.imports ? info.imports : [];
+	}
+	static customSections(mod, name) {
+		if (!(mod instanceof WebAssemblyModule))
+			throw new TypeError('Argument must be a WebAssembly.Module');
+		void name;
+		return [];
+	}
+}
+
+class WebAssemblyInstance {
+	constructor(mod, imports) {
+		if (!(mod instanceof WebAssemblyModule) || !api.wasmInstantiate)
+			throw new TypeError('First argument must be a WebAssembly.Module');
+		let info;
+		try {
+			info = api.wasmInstantiate(mod._bytes, imports);
+		} catch (e) {
+			_wasmRethrow(e);
+		}
+		this._id = info.id;
+		const exports = Object.create(null);
+		const raw = info.exports || {};
+		for (const k of Object.keys(raw)) {
+			const desc = raw[k];
+			if (desc === 'func') {
+				const id = this._id;
+				exports[k] = function (...args) {
+					try {
+						return api.wasmCall(id, k, ...args);
+					} catch (e) {
+						_wasmRethrow(e);
+					}
+				};
+			} else if (desc === 'memory') {
+				exports[k] = new WebAssemblyMemory({ _id: this._id });
+			} else if (desc && typeof desc === 'object' && desc.kind === 'global') {
+				exports[k] = new WebAssemblyGlobal({
+					value: desc.value,
+					mutable: desc.mutable,
+					_id: this._id,
+					_name: k,
+				});
+			} else if (desc === 'table') {
+				exports[k] = new WebAssemblyTable({ initial: 0 });
+			}
+		}
+		this.exports = Object.freeze(exports);
+	}
+}
+
+function _wasmRespBytes(source) {
+	return Promise.resolve(source).then((r) => {
+		if (r && typeof r.arrayBuffer === 'function') {
+			if ('ok' in r && !r.ok)
+				throw new TypeError('WebAssembly streaming HTTP error: ' + r.status);
+			return r.arrayBuffer();
+		}
+		return r;
+	});
+}
+
+const WebAssembly = {
+	CompileError: WebAssemblyCompileError,
+	LinkError: WebAssemblyLinkError,
+	RuntimeError: WebAssemblyRuntimeError,
+	Module: WebAssemblyModule,
+	Instance: WebAssemblyInstance,
+	Memory: WebAssemblyMemory,
+	Global: WebAssemblyGlobal,
+	Table: WebAssemblyTable,
+	validate(bytes) {
+		const ab = _wasmBytes(bytes);
+		return !!(ab && api.wasmValidate && api.wasmValidate(ab));
+	},
+	compile(bytes) {
+		try {
+			return Promise.resolve(new WebAssemblyModule(bytes));
+		} catch (e) {
+			return Promise.reject(e);
+		}
+	},
+	compileStreaming(source) {
+		return _wasmRespBytes(source).then((buf) => WebAssembly.compile(buf));
+	},
+	instantiate(src, imports) {
+		try {
+			if (src instanceof WebAssemblyModule)
+				return Promise.resolve(new WebAssemblyInstance(src, imports));
+			const mod = new WebAssemblyModule(src);
+			const inst = new WebAssemblyInstance(mod, imports);
+			return Promise.resolve({ module: mod, instance: inst });
+		} catch (e) {
+			return Promise.reject(e);
+		}
+	},
+	instantiateStreaming(source, imports) {
+		return _wasmRespBytes(source).then((buf) => WebAssembly.instantiate(buf, imports));
+	},
+	[Symbol.toStringTag]: 'WebAssembly',
+};
+
 const globals = {
-	EventSource, ClipboardItem, MediaMetadata, MediaSession,
+	EventSource, ClipboardItem, MediaMetadata, MediaSession, WebAssembly,
 	window: g, self: g,
 	top: topWinId && topWinId !== myWinId ? windowProxyFor(topWinId) : g,
 	parent: parentWinId ? windowProxyFor(parentWinId) : g,
@@ -12341,7 +12598,7 @@ if (api.worker) {
 		'XMLHttpRequestUpload', 'AbortController', 'AbortSignal', 'btoa',
 		'atob', 'setTimeout', 'setInterval', 'clearTimeout',
 		'clearInterval', 'queueMicrotask', 'structuredClone',
-		'reportError'])
+		'WebAssembly', 'reportError'])
 		w[k] = globals[k];
 	for (const k of Object.keys(w))
 		Object.defineProperty(g, k, { value: w[k], writable: true,
@@ -12559,4 +12816,5 @@ api.setDocument = function (d) {
 		}
 	}
 };
+
 })(__soie);

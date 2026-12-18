@@ -61,6 +61,8 @@ override CPPFLAGS += -Ilib -Iliboctant/include
 
 # Set NO_JS=1 to skip QuickJS fetch/build (e.g. completely offline builds)
 NO_JS ?= 0
+# Set NO_WASM=1 to skip WAMR WebAssembly runtime fetch/build
+NO_WASM ?= 0
 
 HARFBUZZ ?= $(shell $(PKG_CONFIG) --exists harfbuzz && echo 1 || echo 0)
 FONT_PKGS = freetype2
@@ -188,6 +190,20 @@ QJS_INC = $(if $(wildcard $(QUICKJS)/include/quickjs/quickjs.h),$(QUICKJS)/inclu
 QJS_OBJS = -L$(QUICKJS)/lib -lquickjs
 endif
 
+# WebAssembly (WAMR): auto-fetched & built statically once if missing; never re-cloned.
+WAMR_DIR ?= vendor/wamr
+WAMR_LIB ?= $(if $(wildcard $(WAMR_DIR)/build/libvmlib.a),$(WAMR_DIR)/build/libvmlib.a,)
+ifneq ($(NO_WASM),1)
+ifneq ($(WAMR_LIB),)
+WAMR_INC = $(WAMR_DIR)/core/iwasm/include
+WAMR_CPPFLAGS = -DSOIE_WASM -isystem $(WAMR_INC)
+WAMR_EXTRA_LIBS := $(strip \
+	$(shell echo 'int main(void){return 0;}' | $(CC) -x c - -llog -o /dev/null 2>/dev/null && echo -llog) \
+	$(shell echo 'int main(void){return 0;}' | $(CC) -x c - -landroid-posix-semaphore -o /dev/null 2>/dev/null && echo -landroid-posix-semaphore))
+WAMR_LINK = $(WAMR_LIB) $(WAMR_EXTRA_LIBS)
+endif
+endif
+
 CORE_TARGETS = liboctant/liboctant.a lib/libsoie.a lib/libsoie.so.$(SOVERSION) \
 	browser/tgs tools/tgs-render tools/soie-render $(EXTS) soie.pc soie-uninstalled.pc
 
@@ -196,11 +212,16 @@ all: $(CORE_TARGETS) js-auto
 js-auto: lib/libsoie.so.$(SOVERSION)
 ifeq ($(NO_JS),1)
 	@echo "[build] NO_JS=1 -- skipping ext/script.so"
-else ifneq ($(QJS_OBJS),)
-	@$(MAKE) --no-print-directory QUICKJS_SRC="$(QUICKJS_SRC)" QUICKJS="$(QUICKJS)" ext/script.so
+else
+	@if [ "$(NO_WASM)" != "1" ] && [ ! -f "$(WAMR_DIR)/build/libvmlib.a" ]; then \
+		sh tools/build-wamr.sh; \
+	fi
+ifneq ($(QJS_OBJS),)
+	@$(MAKE) --no-print-directory QUICKJS_SRC="$(QUICKJS_SRC)" QUICKJS="$(QUICKJS)" NO_WASM="$(NO_WASM)" ext/script.so
 else
 	@sh tools/build-quickjs.sh --fetch-only
-	@$(MAKE) --no-print-directory QUICKJS_SRC="vendor/quickjs" ext/script.so
+	@$(MAKE) --no-print-directory QUICKJS_SRC="vendor/quickjs" NO_WASM="$(NO_WASM)" ext/script.so
+endif
 endif
 
 upstream-sync:
@@ -314,16 +335,17 @@ ext/script/dom-js.c: ext/script/dom.js $(filter-out -%,$(QJS_OBJS))
 	ASAN_OPTIONS=detect_leaks=0 ./ext/script/dom-bc $< > $@
 	rm -f ext/script/dom-bc
 
-ext/script/script.o: override CPPFLAGS += -isystem $(QJS_INC) $(SCRIPT_OS_CFLAGS)
+ext/script/wamr_bridge.o: override CPPFLAGS += -isystem $(QJS_INC) $(WAMR_CPPFLAGS) $(SCRIPT_OS_CFLAGS)
+ext/script/script.o: override CPPFLAGS += -isystem $(QJS_INC) $(WAMR_CPPFLAGS) $(SCRIPT_OS_CFLAGS)
 ext/script/script.o: $(wildcard $(QJS_INC)/quickjs.h)
 ext/script/script.o ext/script/dom-js.o: $(HEADERS)
-ext/script/script.o ext/script/digest.o: ext/script/digest.h
+ext/script/script.o ext/script/digest.o ext/script/wamr_bridge.o: ext/script/digest.h
 
 ifneq ($(QJS_OBJS),)
-ext/script.so: ext/script/script.o ext/script/digest.o ext/script/dom-js.o \
-	$(filter-out -%,$(QJS_OBJS)) lib/libsoie.so.$(SOVERSION)
+ext/script.so: ext/script/script.o ext/script/digest.o ext/script/dom-js.o ext/script/wamr_bridge.o \
+	$(filter-out -%,$(QJS_OBJS)) $(filter-out -%,$(WAMR_LINK)) lib/libsoie.so.$(SOVERSION)
 	$(CC) -shared $(LDFLAGS) $(RPATH) -o $@ ext/script/script.o \
-		ext/script/digest.o ext/script/dom-js.o $(QJS_OBJS) \
+		ext/script/digest.o ext/script/dom-js.o ext/script/wamr_bridge.o $(QJS_OBJS) $(WAMR_LINK) \
 		lib/libsoie.so.$(SOVERSION) -lm -lpthread $(QJS_ATOMIC)
 else
 ext/script.so:
@@ -392,6 +414,7 @@ info:
 	@printf 'Features : NO_JS=%s NO_TTF=%s HARFBUZZ=%s TLS=%s BROTLI=%s WEBP=%s FFMPEG=%s AUDIO=%s\n' \
 		"$(NO_JS)" "$(NO_TTF)" "$(HARFBUZZ)" "$(HAS_GNUTLS)" "$(HAS_BROTLI)" "$(HAS_WEBP)" "$(HAS_FFMPEG)" "$(AUDIO)"
 	@printf 'QuickJS  : QUICKJS_SRC=%s QUICKJS=%s\n' "$(QUICKJS_SRC)" "$(QUICKJS)"
+	@printf 'WAMR     : NO_WASM=%s WAMR_LIB=%s\n' "$(NO_WASM)" "$(WAMR_LIB)"
 
 help:
 	@printf '%s\n' \
@@ -403,7 +426,7 @@ help:
 	  '  make package        Create portable release tarball in dist/' \
 	  '  make install        Install binaries, libs, headers, and extensions into $(DESTDIR)$(PREFIX)' \
 	  '  make info           Show detected platform, compiler, and optional library status' \
-	  '  make clean          Remove build artifacts (preserves vendor/quickjs)' \
+	  '  make clean          Remove build artifacts (preserves vendor/quickjs & vendor/wamr)' \
 	  '  make upstream-sync  Clone pinned upstream Soie 0.2.1 reference into vendor/soie-upstream' \
 	  '  make help           Show this build summary' \
 	  '' \

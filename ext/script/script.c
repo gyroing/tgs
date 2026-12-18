@@ -20,6 +20,25 @@
 #define _POSIX_C_SOURCE 200809L
 #include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
+static void tgs_log_console(int kind, const char *text) {
+    const char *en = getenv("TGS_LOG_CONSOLE");
+    if (!en || !*en || strcmp(en, "0") == 0 || !text) return;
+    const char *td = getenv("TMPDIR");
+    char path[512];
+    snprintf(path, sizeof(path), "%s/tgs_console.log", (td && *td) ? td : ".");
+    FILE *fp = fopen(path, "a");
+    if (!fp) return;
+    time_t now = time(NULL);
+    struct tm tm_now;
+    localtime_r(&now, &tm_now);
+    char tbuf[32];
+    strftime(tbuf, sizeof(tbuf), "%H:%M:%S", &tm_now);
+    fprintf(fp, "[%s][kind=%d] %s\n", tbuf, kind, text);
+    fclose(fp);
+}
+
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <ctype.h>
@@ -36,6 +55,11 @@
 #include <soie/soie.h>
 #include <soie/ext.h>
 #include "digest.h"
+#ifdef SOIE_WASM
+extern const JSCFunctionListEntry soie_wamr_natives[];
+extern const size_t soie_wamr_natives_count;
+extern void soie_wamr_cleanup_ctx(JSContext *js);
+#endif
 
 /* longest a script may run at once: a runaway loop stops there, but an
  * interrupted page is broken for good (its promises reject in silence),
@@ -212,6 +236,8 @@ static void wk_log(struct wk *w, int kind, const char *text, int error);
 
 static void message(struct sctx *c, int kind, const char *text)
 {
+    tgs_log_console(kind, text);
+
 	/* a worker's go to its page, the host is the main thread's */
 	if (c->self)
 		wk_log(c->self, kind, text, 0);
@@ -7351,6 +7377,10 @@ static struct sctx *ctx_new(soie_node *doc, const char *url,
 	c->api = JS_NewObject(c->js);
 	JS_SetPropertyFunctionList(c->js, c->api, natives,
 		sizeof(natives) / sizeof(natives[0]));
+#ifdef SOIE_WASM
+	JS_SetPropertyFunctionList(c->js, c->api, soie_wamr_natives,
+		soie_wamr_natives_count);
+#endif
 	JS_SetPropertyStr(c->js, c->api, "url", JS_NewString(c->js, url));
 	JS_SetPropertyStr(c->js, c->api, "worker", JS_NewBool(c->js, !!self));
 	{
@@ -7550,6 +7580,9 @@ static void stop(void *ctx)
 			wports_free_page(c);
 		pthread_mutex_unlock(&jobs_lock);
 	}
+#ifdef SOIE_WASM
+	soie_wamr_cleanup_ctx(c->js);
+#endif
 	JS_FreeContext(c->js);
 	JS_FreeRuntime(c->rt);
 	/* no wrapper points to them any more */
