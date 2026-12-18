@@ -103,7 +103,7 @@ fi
 
 ls -lh "$WAMR_LIB"
 
-# Quick link & wasm_c_api smoke test (verifies zero missing symbols with -lm -lpthread)
+# Quick link & wasm_c_api smoke test (verifies zero missing symbols with -lm -lpthread $( [ -n "${PREFIX:-}" ] && [ -e "${PREFIX}/lib/libandroid-shmem.so" ] && printf -- "-landroid-shmem" ))
 CC_BIN="${CC:-cc}"
 TEST_BIN="${BUILD_DIR}/wamr_smoke"
 printf '%s\n' \
@@ -118,6 +118,6 @@ printf '%s\n' \
 'puts("[wamr] wasm_c_api smoke test OK");' \
 'return 0;' \
 '}' | "$CC_BIN" -std=c99 -O2 -isystem "${WAMR_DIR}/core/iwasm/include" \
--x c - -x none "$WAMR_LIB" -lm -lpthread -o "$TEST_BIN"
+-x c - -x none "$WAMR_LIB" -lm -lpthread $( [ -n "${PREFIX:-}" ] && [ -e "${PREFIX}/lib/libandroid-shmem.so" ] && printf -- "-landroid-shmem" ) -o "$TEST_BIN"
 "$TEST_BIN"
 rm -f "$TEST_BIN"
