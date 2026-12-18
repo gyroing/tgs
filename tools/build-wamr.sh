@@ -68,7 +68,7 @@ fi
 esac
 
 # Standalone CMake wrapper inside vendor/wamr/tgs-cmake (gitignored)
-CMAKE_SRC="${WAMR_DIR}/tgs-cmake"
+CMAKE_SRC="${REPO_ROOT}/tools/wamr-cmake"
 BUILD_DIR="${WAMR_DIR}/build"
 mkdir -p "$CMAKE_SRC" "$BUILD_DIR"
 
