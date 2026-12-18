@@ -5493,7 +5493,7 @@ html('HTMLDialogElement', ['dialog'], (B) => class extends B {
 reflect(HTMLDialogElement, ['open'], 'bool');
 /* Media: the engine's players (SOIE_MEDIA_* operations) */
 const M_PLAY = 0, M_PAUSE = 1, M_SEEK = 3, M_VOLUME = 4, M_MUTE = 5,
-	M_CLOSE = 6;
+	M_CLOSE = 6, M_RATE = 7;
 class TimeRanges {
 	constructor(a = []) { this._a = a; }
 	get length() { return this._a.length >> 1; }
@@ -5594,10 +5594,23 @@ html('HTMLMediaElement', [], (B) => class extends B {
 		api.player(this, M_MUTE, this._muted ? 1 : 0);
 		dispatch(this, new Event('volumechange'));
 	}
-	get playbackRate() { return 1; }
-	set playbackRate(v) {}
-	get defaultPlaybackRate() { return 1; }
-	set defaultPlaybackRate(v) {}
+	get playbackRate() { return this._playbackRate === undefined ? 1 : this._playbackRate; }
+	set playbackRate(v) {
+		const r = Number(v);
+		if (!Number.isFinite(r) || r <= 0) return;
+		const clamped = Math.min(16, Math.max(0.0625, r));
+		const prev = this.playbackRate;
+		this._playbackRate = clamped;
+		api.player(this, M_RATE, clamped);
+		if (clamped !== prev)
+			dispatch(this, new Event('ratechange'));
+	}
+	get defaultPlaybackRate() { return this._defaultPlaybackRate === undefined ? 1 : this._defaultPlaybackRate; }
+	set defaultPlaybackRate(v) {
+		const r = Number(v);
+		if (!Number.isFinite(r) || r <= 0) return;
+		this._defaultPlaybackRate = Math.min(16, Math.max(0.0625, r));
+	}
 	get error() {
 		if (this._mseError)
 			return { code: this._mseError, message: 'cannot play' };
@@ -5648,7 +5661,10 @@ html('HTMLMediaElement', [], (B) => class extends B {
 	load() { mediaLoad(this, true); }
 	play() {
 		this._wantPlay = true;
-		if (!api.player(this, M_PLAY, 0)) {
+		if (api.player(this, M_PLAY, 0)) {
+			if (this._playbackRate && this._playbackRate !== 1)
+				api.player(this, M_RATE, this._playbackRate);
+		} else {
 			const el = this;
 			const tryStart = (left) => {
 				const cur = api.playerState(el);
@@ -9223,6 +9239,187 @@ class History {}
 Object.setPrototypeOf(location, Location.prototype);
 Object.setPrototypeOf(history, History.prototype);
 
+class ClipboardItem {
+	constructor(items = {}, opts = {}) {
+		this._items = Object.assign(Object.create(null), items);
+		this.types = Object.freeze(Object.keys(this._items));
+		this.presentationStyle = opts.presentationStyle || 'unspecified';
+	}
+	getType(type) {
+		const v = this._items[type];
+		if (!v) return Promise.reject(new DOMException('Type not found', 'NotFoundError'));
+		return Promise.resolve(v).then((x) => x instanceof Blob ? x : new Blob([String(x)], { type }));
+	}
+}
+class MediaMetadata {
+	constructor(init = {}) {
+		this.title = init.title != null ? String(init.title) : '';
+		this.artist = init.artist != null ? String(init.artist) : '';
+		this.album = init.album != null ? String(init.album) : '';
+		this.artwork = Array.isArray(init.artwork) ? init.artwork.map((a) => Object.assign({}, a)) : [];
+	}
+}
+class MediaSession {
+	constructor() {
+		this._meta = null;
+		this._state = 'none';
+		this._handlers = new Map();
+		this._pos = null;
+	}
+	get metadata() { return this._meta; }
+	set metadata(v) { this._meta = v || null; }
+	get playbackState() { return this._state; }
+	set playbackState(v) {
+		if (v === 'none' || v === 'paused' || v === 'playing') this._state = v;
+	}
+	setActionHandler(action, fn) {
+		if (fn == null) this._handlers.delete(String(action));
+		else if (typeof fn === 'function') this._handlers.set(String(action), fn);
+	}
+	setPositionState(st) {
+		if (!st) { this._pos = null; return; }
+		if (st.duration != null && (st.duration < 0 || Number.isNaN(st.duration)))
+			throw new TypeError('Invalid duration');
+		this._pos = Object.assign({}, st);
+	}
+	setMicrophoneActive() {}
+	setCameraActive() {}
+}
+class EventSource extends EventTarget {
+	constructor(url, init = {}) {
+		super();
+		if (arguments.length < 1)
+			throw new TypeError("Failed to construct 'EventSource': 1 argument required.");
+		this.url = new URL(String(url), href).href;
+		this.withCredentials = !!(init && init.withCredentials);
+		this.readyState = 0;
+		this.onopen = null;
+		this.onmessage = null;
+		this.onerror = null;
+		this._lastId = '';
+		this._retry = 3000;
+		this._timer = 0;
+		this._closed = false;
+		this._connect();
+	}
+	_fire(type, ev) {
+		const h = this['on' + type];
+		if (typeof h === 'function') {
+			try { h.call(this, ev); } catch (e) { report(e); }
+		}
+		this.dispatchEvent(ev);
+	}
+	_parse(text) {
+		if (!text) return;
+		if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
+		const lines = text.split(/\r\n|\r|\n/);
+		let evType = '', data = [], hasId = false, curId = this._lastId;
+		const flush = () => {
+			if (hasId) this._lastId = curId;
+			if (!data.length) { evType = ''; hasId = false; return; }
+			const type = evType || 'message';
+			const payload = data.join('\n');
+			evType = ''; data = []; hasId = false;
+			if (this._closed) return;
+			const me = new MessageEvent(type, {
+				data: payload,
+				origin: new URL(this.url).origin,
+				lastEventId: this._lastId,
+			});
+			this._fire(type, me);
+		};
+		for (const line of lines) {
+			if (line === '') { flush(); continue; }
+			if (line[0] === ':') continue;
+			const c = line.indexOf(':');
+			const field = c < 0 ? line : line.slice(0, c);
+			let val = c < 0 ? '' : line.slice(c + 1);
+			if (val[0] === ' ') val = val.slice(1);
+			if (field === 'event') evType = val;
+			else if (field === 'data') data.push(val);
+			else if (field === 'id' && val.indexOf('\0') < 0) { curId = val; hasId = true; }
+			else if (field === 'retry' && /^\d+$/.test(val)) this._retry = Math.max(100, parseInt(val, 10));
+		}
+	}
+	_connect() {
+		if (this._closed) return;
+		this.readyState = 0;
+		const hdrs = new Headers({ 'Accept': 'text/event-stream', 'Cache-Control': 'no-cache' });
+		if (this._lastId) hdrs.set('Last-Event-ID', this._lastId);
+		doRequestAsync('GET', this.url, hdrs, null, this.withCredentials ? 'include' : 'same-origin', 'cors')
+			.then((r) => {
+				if (this._closed) return;
+				if (!r || r.opaque || r.status !== 200) {
+					this._fail(r && (r.status === 204 || (r.status >= 400 && r.status < 500)));
+					return;
+				}
+				const rh = parseHeaders(r.headers);
+				const ct = (rh.get('content-type') || '').toLowerCase();
+				if (!ct.startsWith('text/event-stream')) {
+					this._fail(true);
+					return;
+				}
+				this.readyState = 1;
+				this._fire('open', new Event('open'));
+				this._parse(bodyText(r.body || ''));
+				if (!this._closed) this._fail(false);
+			}, () => {
+				if (!this._closed) this._fail(false);
+			});
+	}
+	_fail(fatal) {
+		if (this._closed) return;
+		if (fatal) {
+			this.readyState = 2;
+			this._closed = true;
+			this._fire('error', new Event('error'));
+			return;
+		}
+		this.readyState = 0;
+		this._fire('error', new Event('error'));
+		if (!this._closed)
+			this._timer = addTimer(() => { this._timer = 0; this._connect(); }, this._retry, [], false);
+	}
+	close() {
+		this._closed = true;
+		this.readyState = 2;
+		if (this._timer) { clearTimer(this._timer); this._timer = 0; }
+	}
+}
+EventSource.CONNECTING = EventSource.prototype.CONNECTING = 0;
+EventSource.OPEN = EventSource.prototype.OPEN = 1;
+EventSource.CLOSED = EventSource.prototype.CLOSED = 2;
+
+const _mediaSession = new MediaSession();
+const _clipboard = {
+	writeText(text) {
+		try {
+			if (api.clipWrite) api.clipWrite(String(text == null ? '' : text));
+			return Promise.resolve();
+		} catch (e) {
+			return Promise.reject(e);
+		}
+	},
+	readText() {
+		try {
+			return Promise.resolve(api.clipRead ? String(api.clipRead()) : '');
+		} catch (e) {
+			return Promise.reject(e);
+		}
+	},
+	write(items) {
+		if (!Array.isArray(items) || !items.length) return Promise.resolve();
+		const it = items[0];
+		if (it && typeof it.getType === 'function' && it.types && it.types.includes('text/plain')) {
+			return it.getType('text/plain').then((b) => b.text()).then((t) => _clipboard.writeText(t));
+		}
+		return Promise.resolve();
+	},
+	read() {
+		return _clipboard.readText().then((t) => t ? [new ClipboardItem({ 'text/plain': new Blob([t], { type: 'text/plain' }) })] : []);
+	},
+};
+
 const navigator = Object.create(Navigator.prototype, {
 	userAgent: { value: api.ua || 'Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0',
 		enumerable: true },
@@ -9249,6 +9446,8 @@ const navigator = Object.create(Navigator.prototype, {
 	vibrate: { value: () => false, writable: true, configurable: true },
 	registerProtocolHandler: { value: () => {}, writable: true,
 		configurable: true },
+	clipboard: { value: _clipboard, enumerable: true },
+	mediaSession: { value: _mediaSession, enumerable: true },
 	storage: { value: {
 		estimate: () => Promise.resolve(api.storageEstimate ? api.storageEstimate() : { usage: 0, quota: 536870912 }),
 		persisted: () => Promise.resolve(true),
@@ -11913,6 +12112,7 @@ class CacheStorage {
 const caches = new CacheStorage();
 
 const globals = {
+	EventSource, ClipboardItem, MediaMetadata, MediaSession,
 	window: g, self: g,
 	top: topWinId && topWinId !== myWinId ? windowProxyFor(topWinId) : g,
 	parent: parentWinId ? windowProxyFor(parentWinId) : g,
@@ -12150,6 +12350,7 @@ if (api.worker) {
 		'unhandledrejection', 'rejectionhandled']);
 	Object.setPrototypeOf(g, DedicatedWorkerGlobalScope.prototype);
 	nativeLook();
+	g.EventSource = EventSource;
 	return;
 }
 for (const k of Object.keys(globals))

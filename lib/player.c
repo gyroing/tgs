@@ -54,6 +54,7 @@ struct player {
 	soie_media_state last;	/* for events and repaints */
 	double reported;	/* time of the last timeupdate */
 	double volume;
+	double rate;
 	int muted;
 	int meta_fired;
 	/* What a paint shows, asked once per paint (pass): the extension
@@ -145,6 +146,7 @@ static struct player *add_player(soie_node *el,
 	p->p = h;
 	p->last.paused = 1;
 	p->volume = 1.0;
+	p->rate = 1.0;
 	p->muted = soie_element_get_attr(el, "muted") != NULL;
 	p->ext->volume(p->p, p->volume, p->muted);
 	return p;
@@ -274,6 +276,15 @@ int soie_media_control(soie_node *el, int op, double value)
 		p->muted = value != 0;
 		p->ext->volume(p->p, p->volume, p->muted);
 		break;
+	case SOIE_MEDIA_RATE: {
+		void (*set_rate)(void *, double) = MEDIA_HOOK(p->ext, rate);
+		if (value < 0.25) value = 0.25;
+		if (value > 4.0) value = 4.0;
+		p->rate = value;
+		if (set_rate)
+			set_rate(p->p, p->rate);
+		break;
+	}
 	}
 	return 0;
 }
@@ -760,4 +771,62 @@ void paint_media(struct canvas *c, const struct box *b)
 					done);
 		}
 	}
+}
+
+/* Process-wide host clipboard bridge (fallback in-memory buffer when unregistered) */
+static void (*soie_clip_write_fn)(void *, const char *, size_t);
+static char *(*soie_clip_read_fn)(void *, size_t *);
+static void *soie_clip_data;
+static char *soie_clip_buf;
+static size_t soie_clip_len;
+
+void soie_clipboard_register(
+	void (*write_fn)(void *data, const char *utf8, size_t len),
+	char *(*read_fn)(void *data, size_t *len), void *data)
+{
+	soie_clip_write_fn = write_fn;
+	soie_clip_read_fn = read_fn;
+	soie_clip_data = data;
+}
+
+void soie_clipboard_write(const char *utf8, size_t len)
+{
+	char *cp;
+
+	if (!utf8)
+		return;
+	if (soie_clip_write_fn) {
+		soie_clip_write_fn(soie_clip_data, utf8, len);
+		return;
+	}
+	cp = malloc(len + 1);
+	if (!cp)
+		return;
+	if (len)
+		memcpy(cp, utf8, len);
+	cp[len] = '\0';
+	free(soie_clip_buf);
+	soie_clip_buf = cp;
+	soie_clip_len = len;
+}
+
+char *soie_clipboard_read(size_t *len)
+{
+	char *cp;
+
+	if (len)
+		*len = 0;
+	if (soie_clip_read_fn)
+		return soie_clip_read_fn(soie_clip_data, len);
+	if (!soie_clip_buf)
+		return NULL;
+	cp = malloc(soie_clip_len + 1);
+	if (!cp)
+		return NULL;
+	if (soie_clip_len)
+		memcpy(cp, soie_clip_buf, soie_clip_len);
+	cp[soie_clip_len] = '\0';
+	if (len)
+		*len = soie_clip_len;
+	return cp;
 }

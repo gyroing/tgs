@@ -210,6 +210,10 @@ struct player {
 	int pa_lat_cnt;		/* chunks since last pa_simple_get_latency() */
 	double volume;
 	int muted;
+	double playback_rate;
+	double ola_frac;
+	int16_t ola_tail[2 * 512];
+	int ola_valid;
 #if defined(SOIE_AUDIO_PULSE)
 	pa_simple *dev;
 #elif defined(SOIE_AUDIO_ALSA)
@@ -367,6 +371,8 @@ static int64_t src_seek(void *opaque, int64_t offset, int whence)
 
 static double clock_now(struct player *p)
 {
+	double r = p->playback_rate > 0 ? p->playback_rate : 1.0;
+
 	if (!p->started)
 		return p->base;
 	if (p->audio_clock >= 0) {
@@ -378,9 +384,9 @@ static double clock_now(struct player *p)
 			d = 0;
 		if (p->pcm_count > 0 && d > 0.2)
 			d = 0.2;
-		return p->audio_clock + d;
+		return p->audio_clock + d * r;
 	}
-	return p->base + now() - p->started;
+	return p->base + (now() - p->started) * r;
 }
 
 static void wait_or_go(struct player *p);
@@ -500,7 +506,8 @@ static int wait_place(struct player *p)
 		 * page here stopped the decoding, the sound ran out a
 		 * tenth of a second later and the clock with it.
 		 */
-		due = p->ring[(p->head + 1) % NFRAMES].pts - 0.01 - clock_now(p);
+		due = (p->ring[(p->head + 1) % NFRAMES].pts - 0.01 - clock_now(p)) /
+			(p->playback_rate > 0 ? p->playback_rate : 1.0);
 		if (due <= 0) {
 			p->head = (p->head + 1) % NFRAMES;
 			p->count--;
@@ -1032,20 +1039,52 @@ static void *decode_thread(void *arg)
 
 /* The sound output thread */
 
+/* 1024-frame Hann window for 50%-overlap pitch-preserving time scaling */
+static float ola_win[1024];
+static pthread_once_t ola_once = PTHREAD_ONCE_INIT;
+
+static void ola_init_win(void)
+{
+	int i;
+	for (i = 0; i < 1024; i++)
+		ola_win[i] = 0.5f * (1.0f - (float)cos(6.28318530717958647692 * (double)i / 1024.0));
+}
+
+static int16_t clamp_s16(float v)
+{
+	if (v > 32767.0f) return 32767;
+	if (v < -32768.0f) return -32768;
+	return (int16_t)v;
+}
+
 static void *audio_thread(void *arg)
 {
 	struct player *p = arg;
 	int16_t buf[2 * 1024];
 	int n, i, k;
-	double vol;
+	double vol, spd;
+	int consumed = 0;
 
+	pthread_once(&ola_once, ola_init_win);
 	for (;;) {
 		long delay = 0, w = 0;
 		int starved = 0;
 
 		pthread_mutex_lock(&p->lock);
-		while (!p->quit && (!p->playing || !p->pcm_count ||
-		       p->waiting) && !p->flush) {
+		for (;;) {
+			spd = p->playback_rate > 0 ? p->playback_rate : 1.0;
+			if (p->quit || p->flush)
+				break;
+			if (p->playing && !p->waiting && p->pcm_count > 0) {
+				if (fabs(spd - 1.0) <= 1e-3 || p->eof)
+					break;
+				{
+					int ha_need = (int)(512.0 * spd) + 2;
+					int need = ha_need > 1024 ? ha_need : 1024;
+					if (p->pcm_count >= need)
+						break;
+				}
+			}
 			if (p->playing && !p->waiting && !p->pcm_count &&
 			    p->audio_clock >= 0)
 				starved = 1;
@@ -1057,6 +1096,8 @@ static void *audio_thread(void *arg)
 		}
 		if (p->flush) {
 			p->flush = 0;
+			p->ola_valid = 0;
+			p->ola_frac = 0.0;
 			pthread_mutex_unlock(&p->lock);
 #if defined(SOIE_AUDIO_PULSE)
 			if (p->dev)
@@ -1069,14 +1110,46 @@ static void *audio_thread(void *arg)
 #endif
 			continue;
 		}
-		n = p->pcm_count < 1024 ? p->pcm_count : 1024;
-		for (i = 0; i < n; i++) {
-			k = (p->pcm_head + i) % PCM_FRAMES;
-			buf[2 * i] = p->pcm[2 * k];
-			buf[2 * i + 1] = p->pcm[2 * k + 1];
+		spd = p->playback_rate > 0 ? p->playback_rate : 1.0;
+		if (fabs(spd - 1.0) <= 1e-3 || p->pcm_count < 1024) {
+			p->ola_valid = 0;
+			p->ola_frac = 0.0;
+			n = p->pcm_count < 1024 ? p->pcm_count : 1024;
+			for (i = 0; i < n; i++) {
+				k = (p->pcm_head + i) % PCM_FRAMES;
+				buf[2 * i] = p->pcm[2 * k];
+				buf[2 * i + 1] = p->pcm[2 * k + 1];
+			}
+			p->pcm_head = (p->pcm_head + n) % PCM_FRAMES;
+			p->pcm_count -= n;
+			consumed = n;
+		} else {
+			double step = 512.0 * spd + p->ola_frac;
+			int ha = (int)step;
+			p->ola_frac = step - (double)ha;
+			if (ha < 1) ha = 1;
+			if (ha > p->pcm_count) ha = p->pcm_count;
+			n = 512;
+			for (i = 0; i < 512; i++) {
+				float w0 = ola_win[i];
+				float w1 = ola_win[512 + i];
+				int k0 = (p->pcm_head + i) % PCM_FRAMES;
+				int k1 = (p->pcm_head + 512 + i) % PCM_FRAMES;
+				if (p->ola_valid) {
+					buf[2 * i] = clamp_s16((float)p->ola_tail[2 * i] + (float)p->pcm[2 * k0] * w0);
+					buf[2 * i + 1] = clamp_s16((float)p->ola_tail[2 * i + 1] + (float)p->pcm[2 * k0 + 1] * w0);
+				} else {
+					buf[2 * i] = p->pcm[2 * k0];
+					buf[2 * i + 1] = p->pcm[2 * k0 + 1];
+				}
+				p->ola_tail[2 * i] = clamp_s16((float)p->pcm[2 * k1] * w1);
+				p->ola_tail[2 * i + 1] = clamp_s16((float)p->pcm[2 * k1 + 1] * w1);
+			}
+			p->ola_valid = 1;
+			p->pcm_head = (p->pcm_head + ha) % PCM_FRAMES;
+			p->pcm_count -= ha;
+			consumed = ha;
 		}
-		p->pcm_head = (p->pcm_head + n) % PCM_FRAMES;
-		p->pcm_count -= n;
 		vol = p->muted ? 0 : p->volume;
 		pthread_cond_broadcast(&p->cond);
 		pthread_mutex_unlock(&p->lock);
@@ -1134,9 +1207,10 @@ static void *audio_thread(void *arg)
 			p->xruns++;
 #endif
 		if (w > 0)
-			p->played += w;
+			p->played += (n > 0 && w == n) ? consumed : w;
 		if (p->rate) {
-			double clk = p->base + (double)(p->played - delay) /
+			double r = p->playback_rate > 0 ? p->playback_rate : 1.0;
+			double clk = p->base + ((double)p->played - (double)delay * r) /
 				p->rate;
 			if (starved && p->audio_clock >= 0) {
 				double cur = clock_now(p);
@@ -2039,6 +2113,7 @@ static void *open_player(void *data, const char *url,
 	p->vs = p->as = -1;
 	p->audio_clock = -1;
 	p->volume = 1;
+	p->playback_rate = 1.0;
 	if (!p->src.url || !p->pcm) {
 		free(p->src.url);
 		free(p->pcm);
@@ -2274,7 +2349,8 @@ static int frame_due(void *h)
 
 	pthread_mutex_lock(&p->lock);
 	if (p->count && p->playing && !p->waiting) {
-		d = p->ring[p->head].pts - clock_now(p);
+		double r = p->playback_rate > 0 ? p->playback_rate : 1.0;
+		d = (p->ring[p->head].pts - clock_now(p)) / r;
 		ms = d <= 0 ? 0 : d > 1 ? 1000 : (int)(d * 1000 + 0.999);
 	}
 	pthread_mutex_unlock(&p->lock);
@@ -2302,6 +2378,7 @@ static void *open_source(void *data)
 	p->vs = p->as = -1;
 	p->audio_clock = -1;
 	p->volume = 1;
+	p->playback_rate = 1.0;
 	p->opened = 1;
 	init_lock(p);
 	if (pthread_create(&p->thread, NULL, source_thread, p)) {
@@ -2508,11 +2585,34 @@ static void source(void *h, int op, int id, double a, double z)
 	pthread_mutex_unlock(&p->lock);
 }
 
+static void set_rate(void *h, double r)
+{
+	struct player *p = h;
+
+	if (r < 0.25) r = 0.25;
+	if (r > 4.0) r = 4.0;
+	pthread_mutex_lock(&p->lock);
+	if (fabs(p->playback_rate - r) > 1e-4) {
+		if (p->playing) {
+			p->base = clock_now(p);
+			p->started = now();
+			p->audio_clock = -1;
+			p->played = 0;
+		}
+		p->playback_rate = r;
+		p->ola_valid = 0;
+		p->ola_frac = 0.0;
+		p->changes++;
+		pthread_cond_broadcast(&p->cond);
+	}
+	pthread_mutex_unlock(&p->lock);
+}
+
 static struct soie_ext_media hooks = {
 	{ SOIE_EXT_ABI, sizeof(hooks), SOIE_EXT_MEDIA, "ffmpeg", NULL },
 	can_play, open_player, close_player, play, pause_player, seek,
 	volume, state, frame, can_source, open_source, add_buffer, append,
-	buffered, source, frame_for, frame_due
+	buffered, source, frame_for, frame_due, set_rate
 };
 
 int soie_ext_init(void)

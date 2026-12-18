@@ -6981,6 +6981,45 @@ static JSValue n_bc_post(JSContext *js, JSValueConst this, int argc,
 	return JS_UNDEFINED;
 }
 
+static JSValue n_clip_write(JSContext *js, JSValueConst this, int argc,
+	JSValueConst *argv)
+{
+	const char *s;
+	size_t len = 0;
+
+	(void)this;
+	if (argc < 1)
+		return JS_UNDEFINED;
+	s = JS_ToCStringLen(js, &len, argv[0]);
+	if (!s)
+		return JS_EXCEPTION;
+	pthread_mutex_lock(&jobs_lock);
+	soie_clipboard_write(s, len);
+	pthread_mutex_unlock(&jobs_lock);
+	JS_FreeCString(js, s);
+	return JS_UNDEFINED;
+}
+
+static JSValue n_clip_read(JSContext *js, JSValueConst this, int argc,
+	JSValueConst *argv)
+{
+	char *s;
+	size_t len = 0;
+	JSValue v;
+
+	(void)this;
+	(void)argc;
+	(void)argv;
+	pthread_mutex_lock(&jobs_lock);
+	s = soie_clipboard_read(&len);
+	pthread_mutex_unlock(&jobs_lock);
+	if (!s)
+		return JS_NewString(js, "");
+	v = JS_NewStringLen(js, s, len);
+	free(s);
+	return v;
+}
+
 static const JSCFunctionListEntry natives[] = {
 	JS_CFUNC_DEF("type", 1, n_type),
 	JS_CFUNC_DEF("name", 1, n_name),
@@ -7045,6 +7084,8 @@ static const JSCFunctionListEntry natives[] = {
 	JS_CFUNC_DEF("viewport", 0, n_viewport),
 	JS_CFUNC_DEF("scroll", 2, n_scroll),
 	JS_CFUNC_DEF("media", 1, n_media),
+	JS_CFUNC_DEF("clipWrite", 1, n_clip_write),
+	JS_CFUNC_DEF("clipRead", 0, n_clip_read),
 	JS_CFUNC_DEF("resolve", 2, n_resolve),
 	JS_CFUNC_DEF("rewritable", 2, n_rewritable),
 	JS_CFUNC_DEF("request", 5, n_request),

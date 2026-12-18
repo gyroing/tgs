@@ -38,6 +38,7 @@
 
 #include <soie/soie.h>
 #include "shell.h"
+#include <soie/ext.h>
 #include "term_render.h"
 #include "file_browser.h"
 #include "octant_edit.h"
@@ -266,6 +267,32 @@ static void app_clip_set(TSoieApp *app, const char *utf8, size_t len) {
 	app->clipboard = cp;
 	app->clip_len = len;
 	oct_ed_osc52_copy(utf8, len);
+}
+
+static void tgs_clip_write_cb(void *data, const char *utf8, size_t len) {
+	TSoieApp *app = (TSoieApp *)data;
+	if (!app || !utf8) return;
+	if (len == 0) {
+		free(app->clipboard);
+		app->clipboard = NULL;
+		app->clip_len = 0;
+		return;
+	}
+	app_clip_set(app, utf8, len);
+	app_status(app, "Copied to clipboard (OSC 52)");
+}
+
+static char *tgs_clip_read_cb(void *data, size_t *len) {
+	TSoieApp *app = (TSoieApp *)data;
+	if (len) *len = 0;
+	if (!app || !app->clipboard || app->clip_len == 0)
+		return NULL;
+	char *cp = (char *)malloc(app->clip_len + 1);
+	if (!cp) return NULL;
+	memcpy(cp, app->clipboard, app->clip_len);
+	cp[app->clip_len] = '\0';
+	if (len) *len = app->clip_len;
+	return cp;
 }
 
 /* ---------------------------------------------------------------------------
@@ -2687,6 +2714,7 @@ int main(int argc, char **argv) {
 	TSoieApp app;
 	memset(&app, 0, sizeof(app));
 	g_app = &app;
+	soie_clipboard_register(tgs_clip_write_cb, tgs_clip_read_cb, &app);
 	setenv("SOIE_TERM_FIT", "1", 1);
 	oct_buf_init(&app.paste_buf);
 	term_renderer_init(&app.tr);

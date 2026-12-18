@@ -461,6 +461,8 @@ struct soie_ext_media {
 	/* ms until the next frame is due, 0 when one is, -1 when none
 	 * waits: when to call soie_media_tick() again. */
 	int (*next_frame)(void *player);
+	/* Set playback speed multiplier (0.25 to 4.0). */
+	void (*rate)(void *player, double rate);
 };
 
 enum {
@@ -485,7 +487,8 @@ enum {
 	SOIE_MEDIA_SEEK,	/* value: seconds */
 	SOIE_MEDIA_VOLUME,	/* value: 0 to 1 */
 	SOIE_MEDIA_MUTE,	/* value: 0 or 1 */
-	SOIE_MEDIA_CLOSE	/* the player goes */
+	SOIE_MEDIA_CLOSE,	/* the player goes */
+	SOIE_MEDIA_RATE		/* value: playback speed (0.25 to 4.0) */
 };
 
 /* Control the player of a <video> or <audio> element, opening it
@@ -527,5 +530,12 @@ int soie_media_source_buffered(soie_node *el, int id, double *ranges,
 /* A SOIE_SOURCE_* operation; -1 without a player. */
 int soie_media_source_control(soie_node *el, int op, int id, double a,
 	double b);
+
+/* Host clipboard bridge for navigator.clipboard (main thread) */
+void soie_clipboard_register(
+	void (*write_fn)(void *data, const char *utf8, size_t len),
+	char *(*read_fn)(void *data, size_t *len), void *data);
+void soie_clipboard_write(const char *utf8, size_t len);
+char *soie_clipboard_read(size_t *len);
 
 #endif
