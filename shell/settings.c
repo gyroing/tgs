@@ -11,7 +11,9 @@
  */
 #define _POSIX_C_SOURCE 200809L
 #include <ctype.h>
+#include <dirent.h>
 #include <stdio.h>
+#include <unistd.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -22,6 +24,7 @@
 #include <soie/soie.h>
 #include "net.h"
 #include "settings.h"
+#include "cache.h"
 #include "pass.h"
 #include "debug.h"
 
@@ -313,11 +316,135 @@ void settings_decode(char *s)
  * form "clear" alone. Returns what to say on the page, *ok 1 when all
  * went well.
  */
+
+static int data_base_dir(char *out, size_t sz)
+{
+	const char *env = getenv("SOIE_STORAGE"), *b;
+
+	if (env) {
+		if (!*env)
+			return 0;
+		snprintf(out, sz, "%s", env);
+		return 1;
+	}
+	if ((b = getenv("XDG_DATA_HOME")) && *b) {
+		snprintf(out, sz, "%s/soie", b);
+		return 1;
+	}
+	if ((b = getenv("HOME")) && *b) {
+		snprintf(out, sz, "%s/.local/share/soie", b);
+		return 1;
+	}
+	return 0;
+}
+
+static int http_cache_dir(char *out, size_t sz)
+{
+	const char *env = getenv("SOIE_HTTP_CACHE"), *b;
+
+	if (env) {
+		if (!*env)
+			return 0;
+		snprintf(out, sz, "%s", env);
+		return 1;
+	}
+	if ((b = getenv("XDG_CACHE_HOME")) && *b) {
+		snprintf(out, sz, "%s/soie/http", b);
+		return 1;
+	}
+	if ((b = getenv("HOME")) && *b) {
+		snprintf(out, sz, "%s/.cache/soie/http", b);
+		return 1;
+	}
+	return 0;
+}
+
+static size_t dir_bytes(const char *path, int depth)
+{
+	struct stat st;
+	DIR *d;
+	struct dirent *de;
+	char sub[1600];
+	size_t total = 0;
+
+	if (depth > 5 || !path || !*path || lstat(path, &st) != 0)
+		return 0;
+	if (S_ISREG(st.st_mode))
+		return st.st_size > 0 ? (size_t)st.st_size : 0;
+	if (!S_ISDIR(st.st_mode) || !(d = opendir(path)))
+		return 0;
+	while ((de = readdir(d))) {
+		if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, ".."))
+			continue;
+		if (snprintf(sub, sizeof(sub), "%s/%s", path, de->d_name) >= (int)sizeof(sub))
+			continue;
+		total += dir_bytes(sub, depth + 1);
+	}
+	closedir(d);
+	return total;
+}
+
+static void rm_rf_dir(const char *path, int depth, int remove_self)
+{
+	DIR *d;
+	struct dirent *de;
+	char sub[1600];
+
+	if (depth > 5 || !path || !*path || !(d = opendir(path)))
+		return;
+	while ((de = readdir(d))) {
+		struct stat st;
+
+		if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, ".."))
+			continue;
+		if (snprintf(sub, sizeof(sub), "%s/%s", path, de->d_name) >= (int)sizeof(sub))
+			continue;
+		if (lstat(sub, &st) == 0 && S_ISDIR(st.st_mode))
+			rm_rf_dir(sub, depth + 1, 1);
+		else
+			unlink(sub);
+	}
+	closedir(d);
+	if (remove_self)
+		rmdir(path);
+}
+
+static void fmt_bytes(size_t b, char *out, size_t sz)
+{
+	if (b < 1024)
+		snprintf(out, sz, "%zu B", b);
+	else if (b < (1024u * 1024u))
+		snprintf(out, sz, "%.1f KB", (double)b / 1024.0);
+	else
+		snprintf(out, sz, "%.2f MB", (double)b / (1024.0 * 1024.0));
+}
+
+static void clear_sub_dir(const char *subname)
+{
+	char base[512], dir[1024];
+
+	if (!data_base_dir(base, sizeof(base)))
+		return;
+	snprintf(dir, sizeof(dir), "%s/%s", base, subname);
+	rm_rf_dir(dir, 0, 0);
+}
+
+static void clear_history_file(void)
+{
+	char hp[1024];
+	FILE *f;
+
+	if (config_path(hp, sizeof(hp), "history.tsv") && (f = fopen(hp, "w")))
+		fclose(f);
+}
+
 static const char *post_apply(const char *post, int *changed, int *ok)
 {
 	struct shell_settings t = set;
 	char *body = strdup(post), *p, *next;
 	int save = 0, clear = 0, clear_ck = 0, clear_pw = 0, bad = 0;
+	int clear_http = 0, clear_cch = 0, clear_idb = 0, clear_ls = 0;
+	int clear_hist = 0, clear_all_cache = 0, clear_all_data = 0;
 
 	if (!body)
 		return NULL;
@@ -341,6 +468,20 @@ static const char *post_apply(const char *post, int *changed, int *ok)
 			clear_ck = 1;
 		else if (!strcmp(p, "clear_passwords"))
 			clear_pw = 1;
+		else if (!strcmp(p, "clear_http"))
+			clear_http = 1;
+		else if (!strcmp(p, "clear_caches"))
+			clear_cch = 1;
+		else if (!strcmp(p, "clear_idb"))
+			clear_idb = 1;
+		else if (!strcmp(p, "clear_ls"))
+			clear_ls = 1;
+		else if (!strcmp(p, "clear_history"))
+			clear_hist = 1;
+		else if (!strcmp(p, "clear_all_cache"))
+			clear_all_cache = 1;
+		else if (!strcmp(p, "clear_all_data"))
+			clear_all_data = 1;
 		else if (!put(&t, p, v))
 			bad = 1;
 	}
@@ -357,6 +498,56 @@ static const char *post_apply(const char *post, int *changed, int *ok)
 		debug(1, "settings: saved passwords cleared");
 		*ok = 1;
 		return _("Saved passwords are cleared.");
+	}
+	if (clear_http) {
+		cache_clear();
+		debug(1, "settings: HTTP cache cleared");
+		*ok = 1;
+		return _("HTTP cache cleared.");
+	}
+	if (clear_cch) {
+		clear_sub_dir("caches");
+		debug(1, "settings: CacheStorage cleared");
+		*ok = 1;
+		return _("CacheStorage cleared.");
+	}
+	if (clear_idb) {
+		clear_sub_dir("idb");
+		debug(1, "settings: IndexedDB cleared");
+		*ok = 1;
+		return _("IndexedDB cleared.");
+	}
+	if (clear_ls) {
+		clear_sub_dir("storage");
+		debug(1, "settings: localStorage cleared");
+		*ok = 1;
+		return _("localStorage cleared.");
+	}
+	if (clear_hist) {
+		clear_history_file();
+		debug(1, "settings: history cleared");
+		*ok = 1;
+		return _("Browsing history cleared.");
+	}
+	if (clear_all_cache) {
+		cache_clear();
+		clear_sub_dir("caches");
+		debug(1, "settings: all caches cleared");
+		*ok = 1;
+		return _("HTTP cache and CacheStorage cleared (logins kept).");
+	}
+	if (clear_all_data) {
+		soie_cookies_clear(0);
+		net_auth_clear(0);
+		pass_clear();
+		cache_clear();
+		clear_sub_dir("caches");
+		clear_sub_dir("idb");
+		clear_sub_dir("storage");
+		clear_history_file();
+		debug(1, "settings: all site data cleared");
+		*ok = 1;
+		return _("All site data, caches, cookies, and history cleared.");
 	}
 	if (clear) {
 		soie_cookies_clear(0);
@@ -383,129 +574,200 @@ static const char *post_apply(const char *post, int *changed, int *ok)
 }
 
 const char settings_style[] =
-	"<style>"
-	":root{color-scheme:light;--bg:#f4f6f8;--card:#fff;--text:#2c3e50;"
-	"--muted:#7f8c8d;--line:#d5dde3;--accent:#e74c3c}"
-	"@media(prefers-color-scheme:dark){:root{--bg:#141414;--card:#1e1e1e;"
-	"--text:#e0e0e0;--muted:#8a8a8a;--line:#333}}"
-	"body{margin:0;background:var(--bg);color:var(--text);"
-	"font:15px/1.5 sans-serif}"
-	"main{max-width:40em;margin:0 auto;padding:1.5em 1em}"
-	"h1{font-size:1.6em;margin:0 0 .8em}"
-	"h2{font-size:1.05em;margin:0 0 .6em}"
-	"section{background:var(--card);border:1px solid var(--line);"
-	"border-radius:8px;padding:1em 1.2em;margin:0 0 1em}"
-	"label{display:block;margin:.3em 0}"
-	"label.opt{display:inline-block;margin:.2em 1.2em .2em 0}"
-	"input[type=text],input[type=password]{display:block;width:100%;"
-	"box-sizing:border-box;"
-	"margin-top:.2em;padding:5px 8px;border:1px solid var(--line);"
-	"border-radius:4px;background:var(--bg);color:var(--text);"
-	"font:14px sans-serif}"
-	"p{margin:.5em 0}.hint{color:var(--muted);font-size:.9em}"
-	"button{font:14px sans-serif;padding:6px 16px;border-radius:4px;"
-	"border:1px solid var(--line);background:var(--card);"
-	"color:var(--text)}"
-	"button.go{background:var(--accent);border-color:var(--accent);"
-	"color:#fff}"
-	".top-bar{margin:0 0 1em}"
-	"button.sub{padding:.35em .8em;font-size:.9em;margin-right:.5em}"
-	".said{background:var(--accent);color:#fff;border-radius:6px;"
-	"padding:.5em 1em;margin:0 0 1em}.said.ok{background:#27ae60}"
-	"code{font-size:.9em;overflow-wrap:anywhere}"
-	"</style>";
+"<style>"
+":root{color-scheme:light;--bg:#f2f4f7;--card:#fff;--text:#1f2937;"
+"--muted:#6b7280;--line:#d8dee6;--ok:#1f8b4c;--danger:#d63939;--link:#2563eb}"
+"@media(prefers-color-scheme:dark){:root{--bg:#12151a;--card:#1b2028;"
+"--text:#e5e7eb;--muted:#9ca3af;--line:#2e3744;--ok:#2ea043;--danger:#e5534b;--link:#6cb6ff}}"
+"*{box-sizing:border-box}"
+"body{margin:0;background:var(--bg);color:var(--text);font:14px/1.35 sans-serif}"
+"main{max-width:42em;margin:0 auto;padding:10px 12px 18px}"
+".hdr{display:flex;justify-content:space-between;align-items:center;"
+"flex-wrap:wrap;gap:6px;padding:0 0 8px;margin:0 0 10px;border-bottom:1px solid var(--line)}"
+".hdr h1{font-size:1.25em;margin:0}"
+".nav{display:flex;gap:6px;flex-wrap:wrap}"
+".nav a{color:var(--link);text-decoration:none;padding:3px 8px;"
+"border:1px solid var(--line);border-radius:4px;background:var(--card);font-size:.9em}"
+".nav a.close{color:var(--danger)}"
+".said{background:var(--danger);color:#fff;border-radius:6px;padding:6px 10px;margin:0 0 10px}"
+".said.ok{background:var(--ok)}"
+"section{background:var(--card);border:1px solid var(--line);"
+"border-radius:6px;padding:10px 12px;margin:0 0 10px}"
+"h2{font-size:1em;margin:0 0 8px;padding:0 0 4px;border-bottom:1px solid var(--line)}"
+"label{display:block;margin:6px 0 2px;font-size:.92em}"
+"label.opt{display:inline-block;margin:2px 12px 2px 0}"
+"input[type=text],input[type=password]{display:block;width:100%;"
+"margin-top:3px;padding:4px 7px;border:1px solid var(--line);"
+"border-radius:4px;background:var(--bg);color:var(--text);font:13px sans-serif}"
+"p{margin:5px 0}.hint{color:var(--muted);font-size:.85em;margin:4px 0 0}"
+"button{font:13px sans-serif;padding:4px 10px;border-radius:4px;"
+"border:1px solid var(--line);background:var(--bg);color:var(--text)}"
+"button.save{background:var(--ok);border-color:var(--ok);color:#fff;padding:6px 16px;font-weight:bold}"
+"button.danger{background:var(--danger);border-color:var(--danger);color:#fff}"
+"button.clr{min-width:64px;text-align:center}"
+".save-bar{display:flex;justify-content:space-between;align-items:center;"
+"flex-wrap:wrap;gap:8px;padding:8px 12px;margin:0 0 14px;"
+"background:var(--card);border:1px solid var(--line);border-radius:6px}"
+".st-row{display:flex;justify-content:space-between;align-items:center;"
+"gap:8px;padding:5px 0;border-bottom:1px solid var(--line)}"
+".st-row:last-of-type{border-bottom:none}"
+".st-sz{color:var(--muted);font-size:.9em}"
+".st-foot{display:flex;justify-content:flex-end;flex-wrap:wrap;gap:8px;"
+"margin-top:8px;padding-top:8px;border-top:1px solid var(--line)}"
+"code{font-size:.88em;overflow-wrap:anywhere}"
+"</style>";
+
+static void storage_row(struct buf *b, const char *label, const char *size_str,
+const char *btn_name)
+{
+adds(b, "<div class=st-row><span>");
+adds(b, label);
+if (size_str && *size_str) {
+adds(b, " <span class=st-sz>(");
+adds(b, size_str);
+adds(b, ")</span>");
+}
+adds(b, "</span><button class=clr type=submit name=");
+adds(b, btn_name);
+adds(b, " value=1>");
+adds(b, _("Clear"));
+adds(b, "</button></div>");
+}
 
 char *settings_page(const char *post, int *changed)
 {
-	static const char *const cookie_labels[] = { N_("All"),
-		N_("No third-party"), N_("None") };
-	static const char *const color_labels[] = {
-		N_("As the system's"), N_("Light"), N_("Dark") };
-	struct buf b = { NULL, 0, 0 };
-	const char *said = NULL;
-	char zoom[16], block[4096];
-	int ok = 0;
+static const char *const cookie_labels[] = { N_("All"),
+N_("No third-party"), N_("None") };
+static const char *const color_labels[] = {
+N_("System"), N_("Light"), N_("Dark") };
+struct buf b = { NULL, 0, 0 };
+const char *said = NULL;
+char zoom[16], block[4096];
+int ok = 0;
 
-	*changed = 0;
-	if (post)
-		said = post_apply(post, changed, &ok);
-	adds(&b, "<!DOCTYPE html><html><head><meta charset=utf-8><title>");
-	adds(&b, _("Settings"));
-	adds(&b, "</title>");
-	adds(&b, settings_style);
-	adds(&b, "</head><body><main><h1>");
-	adds(&b, _("Settings"));
-	adds(&b, "</h1>");
-	if (said) {
-		adds(&b, ok ? "<p class=\"said ok\">" : "<p class=said>");
-		adds(&b, said);
-		adds(&b, "</p>");
-	}
-	adds(&b, "<form class=top-bar method=post action=\"" SETTINGS_URL "\">"
-		"<button class=sub type=submit name=clear_cookies value=1>");
-	adds(&b, _("Clear cookies"));
-	adds(&b, "</button><button class=sub type=submit name=clear_passwords value=1>");
-	adds(&b, _("Clear saved passwords"));
-	adds(&b, "</button></form>");
-	adds(&b, "<form method=post action=\"" SETTINGS_URL "\">"
-		"<input type=hidden name=save value=1>");
+*changed = 0;
+if (post)
+said = post_apply(post, changed, &ok);
+adds(&b, "<!DOCTYPE html><html><head><meta charset=utf-8><title>");
+adds(&b, _("Settings"));
+adds(&b, "</title>");
+adds(&b, settings_style);
+adds(&b, "</head><body><main>");
 
-	adds(&b, "<section><h2>");
-	adds(&b, _("Browsing"));
-	adds(&b, "</h2>");
-	field(&b, "home", _("Start page"), set.home, "about:soie");
-	/* xgettext:no-c-format */
-	field(&b, "search", _("Search with (a URL, %s for the words)"),
-		set.search, "https://lite.duckduckgo.com/lite/?q=%s");
-	adds(&b, "</section>");
+/* Compact header + tab navigation */
+adds(&b, "<div class=hdr><h1>");
+adds(&b, _("Settings"));
+adds(&b, "</h1><div class=nav>"
+"<a href=\"tgs:back\">&lt; Back</a>"
+"<a href=\"tgs:bookmarks\">Bookmarks</a>"
+"<a href=\"tgs:history\">History</a>"
+"<a class=close href=\"tgs:close\">Close</a>"
+"</div></div>");
 
-	adds(&b, "<section><h2>");
-	adds(&b, _("Pages"));
-	adds(&b, "</h2><p>");
-	check(&b, "scripts", "JavaScript", set.scripts);
-	adds(&b, "</p><p>");
-	adds(&b, _("Colours:"));
-	adds(&b, " ");
-	choice(&b, "colors", color_names, color_labels, 3, set.colors);
-	snprintf(zoom, sizeof(zoom), "%d", set.zoom);
-	adds(&b, "</p>");
-	field(&b, "zoom", _("Zoom, in percent (30 to 300)"), zoom, "100");
-	adds(&b, "</section>");
+if (said) {
+adds(&b, ok ? "<p class=\"said ok\">" : "<p class=said>");
+adds(&b, said);
+adds(&b, "</p>");
+}
 
-	adds(&b, "<section><h2>");
-	adds(&b, _("Privacy"));
-	adds(&b, "</h2><p>");
-	adds(&b, _("Cookies:"));
-	adds(&b, " ");
-	choice(&b, "cookies", cookie_names, cookie_labels, 3, set.cookies);
-	adds(&b, "</p><p>");
-	check(&b, "block", _("Block the hosts of my list"), set.block);
-	adds(&b, "</p><p class=hint>");
-	adds(&b, _("The list:"));
-	adds(&b, " <code>");
-	if (getenv("SOIE_BLOCK") && *getenv("SOIE_BLOCK"))
-		snprintf(block, sizeof(block), "%s", getenv("SOIE_BLOCK"));
-	else if (!config_path(block, sizeof(block), "block.txt"))
-		strcpy(block, "~/.config/soie/block.txt");
-	addesc(&b, block);
-	adds(&b, "</code>");
-	/* after the path of the block list */
-	adds(&b, _(", a host a line."));
-	adds(&b, "</p></section>");
+/* Part 1: All Preferences + Save bar */
+adds(&b, "<form method=post action=\"" SETTINGS_URL "\">"
+"<input type=hidden name=save value=1>");
 
-	adds(&b, "<section><h2>");
-	adds(&b, _("Downloads"));
-	adds(&b, "</h2>");
-	field(&b, "downloads", _("Save files in"), set.downloads,
-		"~/Downloads");
-	adds(&b, "</section>");
+adds(&b, "<section><h2>");
+adds(&b, _("Browsing"));
+adds(&b, "</h2>");
+field(&b, "home", _("Start page"), set.home, "about:soie");
+/* xgettext:no-c-format */
+field(&b, "search", _("Search URL (%s = query)"),
+set.search, "https://lite.duckduckgo.com/lite/?q=%s");
+adds(&b, "</section>");
 
-	adds(&b, "<p><button class=go type=submit>");
-	adds(&b, _("Save"));
-	adds(&b, "</button></p><p class=hint>");
-	adds(&b, _("Scripts and cookies apply to the next pages; "
-		"other windows take the settings when they open."));
-	adds(&b, "</p></form>");
-	adds(&b, "</main></body></html>");
-	return b.s;
+adds(&b, "<section><h2>");
+adds(&b, _("Pages &amp; Display"));
+adds(&b, "</h2><p>");
+check(&b, "scripts", "JavaScript", set.scripts);
+adds(&b, "</p><p>");
+adds(&b, _("Theme:"));
+adds(&b, " ");
+choice(&b, "colors", color_names, color_labels, 3, set.colors);
+snprintf(zoom, sizeof(zoom), "%d", set.zoom);
+adds(&b, "</p>");
+field(&b, "zoom", _("Default zoom, % (30 to 300)"), zoom, "100");
+adds(&b, "</section>");
+
+adds(&b, "<section><h2>");
+adds(&b, _("Privacy &amp; Downloads"));
+adds(&b, "</h2><p>");
+adds(&b, _("Cookies:"));
+adds(&b, " ");
+choice(&b, "cookies", cookie_names, cookie_labels, 3, set.cookies);
+adds(&b, "</p><p>");
+check(&b, "block", _("Block hosts in list"), set.block);
+adds(&b, "</p><p class=hint>");
+if (getenv("SOIE_BLOCK") && *getenv("SOIE_BLOCK"))
+snprintf(block, sizeof(block), "%s", getenv("SOIE_BLOCK"));
+else if (!config_path(block, sizeof(block), "block.txt"))
+strcpy(block, "~/.config/soie/block.txt");
+adds(&b, "<code>");
+addesc(&b, block);
+adds(&b, "</code></p>");
+field(&b, "downloads", _("Download folder"), set.downloads, "~/Downloads");
+adds(&b, "</section>");
+
+adds(&b, "<div class=save-bar><span class=hint>");
+adds(&b, _("Scripts and cookie rules apply to newly loaded pages."));
+adds(&b, "</span><button class=save type=submit>");
+adds(&b, _("Save Settings"));
+adds(&b, "</button></div></form>");
+
+/* Part 2: Unified Storage, Cache & Site Data */
+{
+char hdir[512] = "", bdir[512] = "", sub[1024], hpath[1024];
+char s_http[32], s_cch[32], s_idb[32], s_ls[32], s_hist[32], s_tot[32];
+size_t b_http = 0, b_cch = 0, b_idb = 0, b_ls = 0, b_hist = 0;
+
+if (http_cache_dir(hdir, sizeof(hdir)))
+b_http = dir_bytes(hdir, 0);
+if (data_base_dir(bdir, sizeof(bdir))) {
+snprintf(sub, sizeof(sub), "%s/caches", bdir);
+b_cch = dir_bytes(sub, 0);
+snprintf(sub, sizeof(sub), "%s/idb", bdir);
+b_idb = dir_bytes(sub, 0);
+snprintf(sub, sizeof(sub), "%s/storage", bdir);
+b_ls = dir_bytes(sub, 0);
+}
+if (config_path(hpath, sizeof(hpath), "history.tsv"))
+b_hist = dir_bytes(hpath, 0);
+fmt_bytes(b_http, s_http, sizeof(s_http));
+fmt_bytes(b_cch, s_cch, sizeof(s_cch));
+fmt_bytes(b_idb, s_idb, sizeof(s_idb));
+fmt_bytes(b_ls, s_ls, sizeof(s_ls));
+fmt_bytes(b_hist, s_hist, sizeof(s_hist));
+fmt_bytes(b_http + b_cch + b_idb + b_ls + b_hist, s_tot, sizeof(s_tot));
+
+adds(&b, "<section><h2>");
+adds(&b, _("Storage &amp; Site Data"));
+adds(&b, " — ");
+adds(&b, s_tot);
+adds(&b, "</h2><form method=post action=\"" SETTINGS_URL "\">");
+
+storage_row(&b, _("HTTP Disk Cache"), s_http, "clear_http");
+storage_row(&b, _("CacheStorage (media/assets)"), s_cch, "clear_caches");
+storage_row(&b, _("IndexedDB (web app DBs)"), s_idb, "clear_idb");
+storage_row(&b, _("localStorage"), s_ls, "clear_ls");
+storage_row(&b, _("Browsing History"), s_hist, "clear_history");
+storage_row(&b, _("Cookies &amp; Sessions"), NULL, "clear_cookies");
+storage_row(&b, _("Saved Passwords"), NULL, "clear_passwords");
+
+adds(&b, "<div class=st-foot>"
+"<button type=submit name=clear_all_cache value=1>");
+adds(&b, _("Clear Caches (Keep Logins)"));
+adds(&b, "</button><button class=danger type=submit name=clear_all_data value=1>");
+adds(&b, _("Clear All Site Data"));
+adds(&b, "</button></div></form></section>");
+}
+
+adds(&b, "</main></body></html>");
+return b.s;
 }

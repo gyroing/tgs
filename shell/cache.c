@@ -784,6 +784,29 @@ void cache_drop(const char *url)
 	pthread_mutex_unlock(&lock);
 }
 
+void cache_clear(void)
+{
+	char dir[512], path[1024];
+	DIR *d;
+	struct dirent *de;
+
+	pthread_mutex_lock(&lock);
+	while (entries)
+		unlink_entry(&entries);
+	bytes = 0;
+	if (hc_dir(dir, sizeof(dir)) && (d = opendir(dir))) {
+		while ((de = readdir(d))) {
+			size_t nl = strlen(de->d_name);
+			if (nl < 4 || strcmp(de->d_name + nl - 3, ".hc"))
+				continue;
+			if (snprintf(path, sizeof(path), "%s/%s", dir, de->d_name) < (int)sizeof(path))
+				unlink(path);
+		}
+		closedir(d);
+	}
+	pthread_mutex_unlock(&lock);
+}
+
 void cache_stats(long *h, long *rv, long *m, size_t *b)
 {
 	pthread_mutex_lock(&lock);

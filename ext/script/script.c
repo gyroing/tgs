@@ -185,7 +185,7 @@ struct wk {
 	struct wk *next;	/* the page's workers */
 };
 
-#define WORKER_WAIT 10		/* ms a page looks for its workers' messages */
+#define WORKER_WAIT 3		/* ms a page looks for its workers' messages */
 
 /* stop is read while the worker runs (interrupt()), unlocked */
 static int stopped(struct wk *w)
@@ -4361,6 +4361,364 @@ static JSValue n_hmac(JSContext *js, JSValueConst this, int argc,
 
 /* pbkdf2(hash, password, salt, iterations, bytes): an ArrayBuffer of
  * that many bytes (64 KB at most), null for a hash we do not have */
+
+/* Pure-C99 FIPS-197 AES-128/192/256 + CTR / CBC / GCM for crypto.subtle */
+static pthread_once_t aes_once = PTHREAD_ONCE_INIT;
+static uint8_t aes_sbox[256], aes_inv_sbox[256], aes_exp[256], aes_log[256], aes_rcon[11];
+
+static uint8_t aes_xtime(uint8_t x)
+{
+	return (uint8_t)((x << 1) ^ ((x & 0x80) ? 0x1b : 0));
+}
+
+static void aes_init_tables(void)
+{
+	uint8_t p = 1, r = 1;
+	int i, x;
+
+	for (i = 0; i < 255; i++) {
+		aes_exp[i] = p;
+		aes_log[p] = (uint8_t)i;
+		p ^= aes_xtime(p);
+	}
+	aes_exp[255] = 1;
+	for (x = 0; x < 256; x++) {
+		uint8_t q = x ? aes_exp[255 - aes_log[x]] : 0;
+		uint8_t s = (uint8_t)(q ^ ((q << 1) | (q >> 7)) ^ ((q << 2) | (q >> 6)) ^
+			((q << 3) | (q >> 5)) ^ ((q << 4) | (q >> 4)) ^ 0x63);
+		aes_sbox[x] = s;
+		aes_inv_sbox[s] = (uint8_t)x;
+	}
+	for (i = 0; i < 11; i++, r = aes_xtime(r))
+		aes_rcon[i] = r;
+}
+
+static uint8_t aes_gmul(uint8_t a, uint8_t b)
+{
+	int s;
+
+	if (!a || !b)
+		return 0;
+	s = (int)aes_log[a] + (int)aes_log[b];
+	if (s >= 255)
+		s -= 255;
+	return aes_exp[s];
+}
+
+static int aes_expand(const uint8_t *key, size_t klen, uint8_t rk[240])
+{
+	int nk, nr, i, total;
+
+	pthread_once(&aes_once, aes_init_tables);
+	if (klen != 16 && klen != 24 && klen != 32)
+		return 0;
+	nk = (int)(klen >> 2);
+	nr = nk + 6;
+	memcpy(rk, key, klen);
+	total = 4 * (nr + 1);
+	for (i = nk; i < total; i++) {
+		int o = (i - 1) * 4, prev = (i - nk) * 4, cur = i * 4;
+		uint8_t t0 = rk[o], t1 = rk[o + 1], t2 = rk[o + 2], t3 = rk[o + 3];
+
+		if (i % nk == 0) {
+			uint8_t tmp = t0;
+			t0 = aes_sbox[t1] ^ aes_rcon[(i / nk) - 1];
+			t1 = aes_sbox[t2];
+			t2 = aes_sbox[t3];
+			t3 = aes_sbox[tmp];
+		} else if (nk > 6 && i % nk == 4) {
+			t0 = aes_sbox[t0]; t1 = aes_sbox[t1];
+			t2 = aes_sbox[t2]; t3 = aes_sbox[t3];
+		}
+		rk[cur] = rk[prev] ^ t0;
+		rk[cur + 1] = rk[prev + 1] ^ t1;
+		rk[cur + 2] = rk[prev + 2] ^ t2;
+		rk[cur + 3] = rk[prev + 3] ^ t3;
+	}
+	return nr;
+}
+
+static void aes_enc_block(const uint8_t *rk, int nr, const uint8_t inp[16], uint8_t out[16])
+{
+	int i, r, c;
+
+	for (i = 0; i < 16; i++)
+		out[i] = inp[i] ^ rk[i];
+	for (r = 1; r <= nr; r++) {
+		uint8_t t;
+		int ro = r * 16;
+
+		for (i = 0; i < 16; i++)
+			out[i] = aes_sbox[out[i]];
+		t = out[1]; out[1] = out[5]; out[5] = out[9]; out[9] = out[13]; out[13] = t;
+		t = out[2]; out[2] = out[10]; out[10] = t;
+		t = out[6]; out[6] = out[14]; out[14] = t;
+		t = out[15]; out[15] = out[11]; out[11] = out[7]; out[7] = out[3]; out[3] = t;
+		if (r < nr) {
+			for (c = 0; c < 16; c += 4) {
+				uint8_t a0 = out[c], a1 = out[c + 1], a2 = out[c + 2], a3 = out[c + 3];
+				uint8_t x = a0 ^ a1 ^ a2 ^ a3;
+				out[c] = a0 ^ x ^ aes_xtime(a0 ^ a1);
+				out[c + 1] = a1 ^ x ^ aes_xtime(a1 ^ a2);
+				out[c + 2] = a2 ^ x ^ aes_xtime(a2 ^ a3);
+				out[c + 3] = a3 ^ x ^ aes_xtime(a3 ^ a0);
+			}
+		}
+		for (i = 0; i < 16; i++)
+			out[i] ^= rk[ro + i];
+	}
+}
+
+static void aes_dec_block(const uint8_t *rk, int nr, const uint8_t inp[16], uint8_t out[16])
+{
+	int i, r, c, r0 = nr * 16;
+
+	for (i = 0; i < 16; i++)
+		out[i] = inp[i] ^ rk[r0 + i];
+	for (r = nr - 1; r >= 0; r--) {
+		uint8_t t;
+		int ro = r * 16;
+
+		t = out[13]; out[13] = out[9]; out[9] = out[5]; out[5] = out[1]; out[1] = t;
+		t = out[2]; out[2] = out[10]; out[10] = t;
+		t = out[6]; out[6] = out[14]; out[14] = t;
+		t = out[3]; out[3] = out[7]; out[7] = out[11]; out[11] = out[15]; out[15] = t;
+		for (i = 0; i < 16; i++)
+			out[i] = aes_inv_sbox[out[i]];
+		for (i = 0; i < 16; i++)
+			out[i] ^= rk[ro + i];
+		if (r > 0) {
+			for (c = 0; c < 16; c += 4) {
+				uint8_t a0 = out[c], a1 = out[c + 1], a2 = out[c + 2], a3 = out[c + 3];
+				out[c] = aes_gmul(a0, 14) ^ aes_gmul(a1, 11) ^ aes_gmul(a2, 13) ^ aes_gmul(a3, 9);
+				out[c + 1] = aes_gmul(a0, 9) ^ aes_gmul(a1, 14) ^ aes_gmul(a2, 11) ^ aes_gmul(a3, 13);
+				out[c + 2] = aes_gmul(a0, 13) ^ aes_gmul(a1, 9) ^ aes_gmul(a2, 14) ^ aes_gmul(a3, 11);
+				out[c + 3] = aes_gmul(a0, 11) ^ aes_gmul(a1, 13) ^ aes_gmul(a2, 9) ^ aes_gmul(a3, 14);
+			}
+		}
+	}
+}
+
+static void ghash_mul(const uint8_t x[16], const uint8_t y[16], uint8_t z[16])
+{
+	uint8_t v[16];
+	int i, j;
+
+	memset(z, 0, 16);
+	memcpy(v, y, 16);
+	for (i = 0; i < 128; i++) {
+		uint8_t lsb;
+		if (x[i >> 3] & (0x80u >> (i & 7)))
+			for (j = 0; j < 16; j++)
+				z[j] ^= v[j];
+		lsb = v[15] & 1;
+		for (j = 15; j > 0; j--)
+			v[j] = (uint8_t)((v[j] >> 1) | ((v[j - 1] & 1) << 7));
+		v[0] >>= 1;
+		if (lsb)
+			v[0] ^= 0xe1;
+	}
+}
+
+static void ghash_calc(const uint8_t h[16], const uint8_t *aad, size_t alen,
+	const uint8_t *ct, size_t clen, uint8_t out[16])
+{
+	uint8_t y[16], tmp[16], lb[16];
+	size_t off, n, i;
+	uint64_t abits = (uint64_t)alen * 8, cbits = (uint64_t)clen * 8;
+
+	memset(y, 0, 16);
+	for (off = 0; off < alen; off += 16) {
+		n = alen - off < 16 ? alen - off : 16;
+		for (i = 0; i < n; i++) y[i] ^= aad[off + i];
+		ghash_mul(y, h, tmp);
+		memcpy(y, tmp, 16);
+	}
+	for (off = 0; off < clen; off += 16) {
+		n = clen - off < 16 ? clen - off : 16;
+		for (i = 0; i < n; i++) y[i] ^= ct[off + i];
+		ghash_mul(y, h, tmp);
+		memcpy(y, tmp, 16);
+	}
+	for (i = 0; i < 8; i++) {
+		lb[i] = (uint8_t)(abits >> (56 - i * 8));
+		lb[8 + i] = (uint8_t)(cbits >> (56 - i * 8));
+	}
+	for (i = 0; i < 16; i++) y[i] ^= lb[i];
+	ghash_mul(y, h, out);
+}
+
+/* aesCipher(mode, key, data, iv, param, aad, isDec) -> ArrayBuffer or null */
+static JSValue n_aes_cipher(JSContext *js, JSValueConst this, int argc,
+	JSValueConst *argv)
+{
+	int32_t mode = 0, param = 0;
+	int is_dec = 0, nr;
+	size_t klen = 0, dlen = 0, ivlen = 0, alen = 0;
+	const uint8_t *kb, *db, *ivb, *ab = NULL;
+	uint8_t rk[240];
+
+	(void)this;
+	if (argc < 7)
+		return JS_NULL;
+	JS_ToInt32(js, &mode, argv[0]);
+	kb = bytes_of(js, argv[1], &klen);
+	db = bytes_of(js, argv[2], &dlen);
+	ivb = bytes_of(js, argv[3], &ivlen);
+	JS_ToInt32(js, &param, argv[4]);
+	if (!JS_IsNull(argv[5]) && !JS_IsUndefined(argv[5]))
+		ab = bytes_of(js, argv[5], &alen);
+	is_dec = JS_ToBool(js, argv[6]);
+	if (!kb || (!db && dlen > 0) || !ivb || !(nr = aes_expand(kb, klen, rk)))
+		return JS_NULL;
+
+	if (mode == 1) { /* AES-CTR */
+		uint8_t ctr[16], ks[16], *out;
+		int full_bytes = param >> 3, rem_bits = param & 7;
+		uint8_t rem_mask = (uint8_t)((1u << rem_bits) - 1u);
+		size_t off;
+
+		if (ivlen != 16 || param < 1 || param > 128)
+			return JS_NULL;
+		out = malloc(dlen ? dlen : 1);
+		if (!out)
+			return JS_ThrowOutOfMemory(js);
+		memcpy(ctr, ivb, 16);
+		for (off = 0; off < dlen; off += 16) {
+			size_t n = dlen - off < 16 ? dlen - off : 16, i;
+			int j, carry = 1;
+
+			aes_enc_block(rk, nr, ctr, ks);
+			for (i = 0; i < n; i++)
+				out[off + i] = db[off + i] ^ ks[i];
+			for (j = 15; j >= 16 - full_bytes && carry; j--) {
+				int s = ctr[j] + carry;
+				ctr[j] = (uint8_t)(s & 0xff);
+				carry = s >> 8;
+			}
+			if (rem_bits && carry) {
+				int idx = 15 - full_bytes;
+				ctr[idx] = (uint8_t)((ctr[idx] & ~rem_mask) |
+					((ctr[idx] + carry) & rem_mask));
+			}
+		}
+		return JS_NewArrayBuffer(js, out, dlen, free_bytes, NULL, 0);
+	}
+
+	if (mode == 2) { /* AES-CBC */
+		uint8_t blk[16];
+		const uint8_t *prev = ivb;
+		size_t off, i;
+
+		if (ivlen != 16)
+			return JS_NULL;
+		if (!is_dec) {
+			size_t pad = 16 - (dlen % 16), total = dlen + pad;
+			uint8_t *out = malloc(total);
+
+			if (!out)
+				return JS_ThrowOutOfMemory(js);
+			for (off = 0; off < total; off += 16) {
+				for (i = 0; i < 16; i++) {
+					uint8_t b = (off + i < dlen) ? db[off + i] : (uint8_t)pad;
+					blk[i] = b ^ prev[i];
+				}
+				aes_enc_block(rk, nr, blk, out + off);
+				prev = out + off;
+			}
+			return JS_NewArrayBuffer(js, out, total, free_bytes, NULL, 0);
+		}
+		if (dlen < 16 || (dlen % 16) != 0)
+			return JS_NULL;
+		{
+			uint8_t *out = malloc(dlen), pad;
+
+			if (!out)
+				return JS_ThrowOutOfMemory(js);
+			for (off = 0; off < dlen; off += 16) {
+				aes_dec_block(rk, nr, db + off, blk);
+				for (i = 0; i < 16; i++)
+					out[off + i] = blk[i] ^ prev[i];
+				prev = db + off;
+			}
+			pad = out[dlen - 1];
+			if (pad < 1 || pad > 16) {
+				free(out);
+				return JS_NULL;
+			}
+			for (i = dlen - pad; i < dlen; i++) {
+				if (out[i] != pad) {
+					free(out);
+					return JS_NULL;
+				}
+			}
+			return JS_NewArrayBuffer(js, out, dlen - pad, free_bytes, NULL, 0);
+		}
+	}
+
+	if (mode == 3) { /* AES-GCM */
+		static const uint8_t z16[16] = { 0 };
+		uint8_t h[16], j0[16], cb[16], ks[16], s[16], tmask[16];
+		size_t tag_bytes, body_len, off;
+
+		if (ivlen == 0)
+			return JS_NULL;
+		if (param != 32 && param != 64 && param != 96 && param != 104 &&
+		    param != 112 && param != 120 && param != 128)
+			return JS_NULL;
+		tag_bytes = (size_t)(param >> 3);
+		if (is_dec && dlen < tag_bytes)
+			return JS_NULL;
+		body_len = is_dec ? dlen - tag_bytes : dlen;
+		aes_enc_block(rk, nr, z16, h);
+		if (ivlen == 12) {
+			memcpy(j0, ivb, 12);
+			j0[12] = j0[13] = j0[14] = 0;
+			j0[15] = 1;
+		} else {
+			ghash_calc(h, NULL, 0, ivb, ivlen, j0);
+		}
+		memcpy(cb, j0, 16);
+		{
+			uint8_t *out = malloc((is_dec ? body_len : body_len + tag_bytes) + 1);
+			size_t i;
+
+			if (!out)
+				return JS_ThrowOutOfMemory(js);
+			for (off = 0; off < body_len; off += 16) {
+				int j, carry = 1;
+				size_t n = body_len - off < 16 ? body_len - off : 16;
+
+				for (j = 15; j >= 12 && carry; j--) {
+					int sum = cb[j] + carry;
+					cb[j] = (uint8_t)(sum & 0xff);
+					carry = sum >> 8;
+				}
+				aes_enc_block(rk, nr, cb, ks);
+				for (i = 0; i < n; i++)
+					out[off + i] = db[off + i] ^ ks[i];
+			}
+			ghash_calc(h, ab, alen, is_dec ? db : out, body_len, s);
+			aes_enc_block(rk, nr, j0, tmask);
+			for (i = 0; i < 16; i++)
+				s[i] ^= tmask[i];
+			if (is_dec) {
+				uint8_t diff = 0;
+				for (i = 0; i < tag_bytes; i++)
+					diff |= (uint8_t)(s[i] ^ db[body_len + i]);
+				if (diff != 0) {
+					free(out);
+					return JS_NULL;
+				}
+				return JS_NewArrayBuffer(js, out, body_len, free_bytes, NULL, 0);
+			}
+			memcpy(out + body_len, s, tag_bytes);
+			return JS_NewArrayBuffer(js, out, body_len + tag_bytes, free_bytes, NULL, 0);
+		}
+	}
+	return JS_NULL;
+}
+
 static JSValue n_pbkdf2(JSContext *js, JSValueConst this, int argc,
 	JSValueConst *argv)
 {
@@ -4629,29 +4987,16 @@ static JSValue n_blob_put(JSContext *ctx, JSValueConst this_val,
 {
 	const char *url;
 	size_t len = 0;
-	uint8_t *buf;
+	const uint8_t *buf;
 	(void)this_val;
 	if (argc < 2)
 		return JS_UNDEFINED;
 	url = JS_ToCString(ctx, argv[0]);
 	if (!url)
 		return JS_UNDEFINED;
-	buf = JS_GetArrayBuffer(ctx, &len, argv[1]);
-	if (buf && len > 0) {
+	buf = bytes_of(ctx, argv[1], &len);
+	if (buf && len > 0)
 		soie_blob_put(url, buf, len);
-	} else {
-		size_t boff = 0, blen = 0, bpe = 0;
-		JSValue ab = JS_GetTypedArrayBuffer(ctx, argv[1], &boff, &blen, &bpe);
-		if (!JS_IsException(ab)) {
-			size_t ablen = 0;
-			uint8_t *p = JS_GetArrayBuffer(ctx, &ablen, ab);
-			if (p && blen > 0 && boff + blen <= ablen)
-				soie_blob_put(url, p + boff, blen);
-			JS_FreeValue(ctx, ab);
-		} else {
-			JS_FreeValue(ctx, JS_GetException(ctx));
-		}
-	}
 	JS_FreeCString(ctx, url);
 	return JS_UNDEFINED;
 }
@@ -6618,6 +6963,7 @@ static const JSCFunctionListEntry natives[] = {
 	JS_CFUNC_DEF("blobDel", 1, n_blob_del),
 	JS_CFUNC_DEF("blobGet", 1, n_blob_get),
 	JS_CFUNC_DEF("pbkdf2", 5, n_pbkdf2),
+	JS_CFUNC_DEF("aesCipher", 7, n_aes_cipher),
 	JS_CFUNC_DEF("frameInfo", 0, n_frame_info),
 	JS_CFUNC_DEF("frameWin", 1, n_frame_win),
 	JS_CFUNC_DEF("frameLookup", 3, n_frame_lookup),
@@ -6872,6 +7218,13 @@ static struct sctx *ctx_new(soie_node *doc, const char *url,
 		JS_SetPropertyStr(c->js, c->api, "ua", JS_NewString(c->js, ua_str));
 		JS_SetPropertyStr(c->js, c->api, "platform", JS_NewString(c->js, plat_str));
 		JS_SetPropertyStr(c->js, c->api, "touchPoints", JS_NewInt32(c->js, touch_pts));
+		{
+			const char *ce = getenv("SOIE_CPUS");
+			int hc = (ce && *ce) ? atoi(ce) : 2;
+			if (hc < 1) hc = 1;
+			if (hc > 4) hc = 4;
+			JS_SetPropertyStr(c->js, c->api, "cpus", JS_NewInt32(c->js, hc));
+		}
 	}
 	global = JS_GetGlobalObject(c->js);
 	JS_SetPropertyStr(c->js, global, "__soie", JS_DupValue(c->js,

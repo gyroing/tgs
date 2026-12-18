@@ -2383,7 +2383,7 @@ static int soie_nblobs, soie_cblobs;
 static size_t soie_blob_bytes;
 static pthread_mutex_t soie_blob_mu = PTHREAD_MUTEX_INITIALIZER;
 static unsigned long soie_blob_gen;
-#define SOIE_BLOB_MAX_BYTES (64u * 1024u * 1024u)
+#define SOIE_BLOB_MAX_BYTES (256u * 1024u * 1024u)
 
 static size_t blob_url_len(const char *url)
 {

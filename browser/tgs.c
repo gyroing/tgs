@@ -162,6 +162,9 @@ typedef struct {
 	int           dirty_rect[4];
 	bool          need_present;
 	bool          need_clear_tty;
+	bool          pending_close_tab;
+	bool          pending_back_tab;
+	bool          pending_open_settings;
 	char          ua_mode[32];
 
 	/* Top bar tab pill coordinates for mouse click */
@@ -418,9 +421,30 @@ static void bookmark_delete_index(int del_idx) {
 
 static int tgs_scheme_handler(void *data, const char *url, char **body,
                                 size_t *len, char *type, size_t type_sz) {
-	(void)data;
+	TSoieApp *app = (TSoieApp *)data;
 	if (!url || strncasecmp(url, "tgs:", 4) != 0) return -1;
 	const char *page = url + 4;
+	if (!strncasecmp(page, "close", 5)) {
+		if (app) app->pending_close_tab = true;
+		*body = strdup("<!DOCTYPE html><body></body>");
+		*len = strlen(*body);
+		snprintf(type, type_sz, "text/html");
+		return 0;
+	}
+	if (!strncasecmp(page, "back", 4)) {
+		if (app) app->pending_back_tab = true;
+		*body = strdup("<!DOCTYPE html><body></body>");
+		*len = strlen(*body);
+		snprintf(type, type_sz, "text/html");
+		return 0;
+	}
+	if (!strncasecmp(page, "settings", 8)) {
+		if (app) app->pending_open_settings = true;
+		*body = strdup("<!DOCTYPE html><body></body>");
+		*len = strlen(*body);
+		snprintf(type, type_sz, "text/html");
+		return 0;
+	}
 	OctByteBuf b;
 	oct_buf_init(&b);
 
@@ -433,7 +457,7 @@ static int tgs_scheme_handler(void *data, const char *url, char **body,
 		".url{color:#8c98a8;font-size:12px}.del{color:#ff7b7b;margin-left:8px}"
 		".nav{margin-bottom:10px}.nav a{margin-right:10px;color:#ffd180}</style></head><body>"
 		"<div class='nav'><a href='tgs:bookmarks'>Bookmarks</a>"
-		"<a href='tgs:history'>History</a><a href='about:settings'>Settings</a>"
+		"<a href='tgs:history'>History</a><a href='tgs:settings'>Settings</a>"
 		"<a href='about:soie'>Home</a></div>",
 		strlen("<!DOCTYPE html><html><head><meta charset='utf-8'>"
 		"<style>body{font-family:sans-serif;margin:10px;background:#161920;color:#e6ebf2}"
@@ -443,7 +467,7 @@ static int tgs_scheme_handler(void *data, const char *url, char **body,
 		".url{color:#8c98a8;font-size:12px}.del{color:#ff7b7b;margin-left:8px}"
 		".nav{margin-bottom:10px}.nav a{margin-right:10px;color:#ffd180}</style></head><body>"
 		"<div class='nav'><a href='tgs:bookmarks'>Bookmarks</a>"
-		"<a href='tgs:history'>History</a><a href='about:settings'>Settings</a>"
+		"<a href='tgs:history'>History</a><a href='tgs:settings'>Settings</a>"
 		"<a href='about:soie'>Home</a></div>"));
 
 	if (!strncasecmp(page, "bookmarks", 9)) {
@@ -709,6 +733,7 @@ static void dl_on_done(void *data, unsigned id, const char *error) {
  * --------------------------------------------------------------------------- */
 
 static int app_tab_new(TSoieApp *app, const char *url, bool is_private, bool switch_to);
+static void app_open_settings(TSoieApp *app);
 static void app_tab_switch(TSoieApp *app, int idx);
 static void app_tab_close(TSoieApp *app, int idx);
 
@@ -749,6 +774,10 @@ static void ui_on_alert(void *data, const char *text) {
 static void ui_on_open(void *data, const char *url) {
 	TSoieApp *app = (TSoieApp *)data;
 	if (!app || !url || !url[0]) return;
+	if (!strncasecmp(url, "about:settings", 14)) {
+		app_open_settings(app);
+		return;
+	}
 	TSoieTab *cur = app_cur_tab(app);
 	bool priv = cur ? cur->is_private : false;
 	if (app_tab_new(app, url, priv, true) < 0 && cur && cur->sh) {
@@ -771,6 +800,31 @@ static void ui_on_settings(void *data) {
 			}
 		}
 		app->need_paint = true;
+	}
+}
+
+static void app_open_settings(TSoieApp *app) {
+	if (!app) return;
+	for (int i = 0; i < app->ntabs; i++) {
+		if (!strncasecmp(app->tabs[i].url, "about:settings", 14)) {
+			app_tab_switch(app, i);
+			if (app->tabs[i].sh) shell_reload(app->tabs[i].sh);
+			app->focus = FOCUS_PAGE;
+			app->need_paint = true;
+			return;
+		}
+	}
+	TSoieTab *cur = app_cur_tab(app);
+	if (cur && cur->sh && (!cur->url[0] || !strcasecmp(cur->url, SHELL_HOME) ||
+	    !strcasecmp(cur->url, "about:blank"))) {
+		shell_go(cur->sh, "about:settings");
+		app->focus = FOCUS_PAGE;
+		app->need_paint = true;
+		return;
+	}
+	if (app_tab_new(app, "about:settings", false, true) >= 0) {
+		app->focus = FOCUS_PAGE;
+		app_status(app, "Settings opened in new tab (Ctrl+W to close)");
 	}
 }
 
@@ -1660,7 +1714,7 @@ static void app_handle_overlay_mouse(TSoieApp *app, int col, int row, int btn, b
 			else if (rel < 44) { app->overlay = OVERLAY_DOWNLOADS; app->overlay_sel = 0; }
 			else if (rel < 57) { if (app_cur_sh(app)) shell_go(app_cur_sh(app), "tgs:bookmarks"); }
 			else if (rel < 71) { if (app_cur_sh(app)) shell_go(app_cur_sh(app), "tgs:history"); }
-			else               { if (app_cur_sh(app)) shell_go(app_cur_sh(app), "about:settings"); }
+			else               { app_open_settings(app); }
 			app->need_paint = true;
 			return;
 		}
@@ -2167,9 +2221,7 @@ static void app_handle_key(TSoieApp *app, const OctEdKey *k) {
 		return;
 	}
 	if (k->kind == OCT_KEY_F12) {
-		if (sh) shell_go(sh, "about:settings");
-		app->focus = FOCUS_PAGE;
-		app->need_paint = true;
+		app_open_settings(app);
 		return;
 	}
 	if (k->kind == OCT_KEY_CTRL_CHAR && k->ch == 'h') {
@@ -2229,9 +2281,13 @@ static void app_handle_key(TSoieApp *app, const OctEdKey *k) {
 			if (typed && typed[0] && sh) {
 				char resolved[4096];
 				resolve_local_or_url(typed, resolved, sizeof(resolved));
-				shell_go(sh, resolved);
-				app->focus = FOCUS_PAGE;
-				app->need_paint = true;
+				if (!strncasecmp(resolved, "about:settings", 14)) {
+					app_open_settings(app);
+				} else {
+					shell_go(sh, resolved);
+					app->focus = FOCUS_PAGE;
+					app->need_paint = true;
+				}
 			}
 			free(typed);
 		}
@@ -2777,6 +2833,29 @@ int main(int argc, char **argv) {
 					app.need_paint = true;
 					app.dirty_rect_only = false;
 				}
+				if (app.pending_close_tab) {
+					app.pending_close_tab = false;
+					if (app.ntabs > 1) {
+						app_tab_close(&app, app.active_tab);
+					} else if (app_cur_sh(&app)) {
+						shell_go(app_cur_sh(&app), SHELL_HOME);
+						app.need_paint = true;
+					}
+				}
+				if (app.pending_back_tab) {
+					app.pending_back_tab = false;
+					shell *csh = app_cur_sh(&app);
+					if (csh && shell_can_go(csh, -1)) {
+						shell_history(csh, -1);
+						app.need_paint = true;
+					} else if (app.ntabs > 1) {
+						app_tab_close(&app, app.active_tab);
+					}
+				}
+				if (app.pending_open_settings) {
+					app.pending_open_settings = false;
+					app_open_settings(&app);
+				}
 				if (!app.running)
 					break;
 			}
@@ -2827,13 +2906,13 @@ int main(int argc, char **argv) {
 		struct pollfd npfd = { app.sh_fd, POLLIN, 0 };
 		bool net_ready = (poll(&npfd, 1, 0) > 0 && (npfd.revents & POLLIN));
 
-		if (sh && (net_ready || since_tick_ms >= 8 || zero_wait_streak < 2)) {
+		if (sh && (net_ready || since_tick_ms >= 4 || zero_wait_streak < 8)) {
 			wait_ms = shell_tick(sh, &repaint);
 			clock_gettime(CLOCK_MONOTONIC, &last_tick_ts);
 			if (wait_ms == 0) zero_wait_streak++;
 			else zero_wait_streak = 0;
 		} else {
-			wait_ms = (int)(8 - since_tick_ms);
+			wait_ms = (int)(4 - since_tick_ms);
 		}
 
 		long since_bg_ms = (now_ts.tv_sec - last_bg_ts.tv_sec) * 1000L +
@@ -2885,8 +2964,8 @@ int main(int argc, char **argv) {
 				wait_ms = rem;
 		}
 
-		if (wait_ms == 0 && zero_wait_streak >= 3)
-			wait_ms = 10;
+		if (wait_ms == 0 && zero_wait_streak >= 16)
+			wait_ms = 3;
 		if (wait_ms < 0 || wait_ms > 80)
 			wait_ms = 80;
 		if (resize_pending) {

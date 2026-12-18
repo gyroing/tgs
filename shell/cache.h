@@ -30,6 +30,8 @@ void cache_put(const char *key, const struct response *r, time_t t);
 int cache_revalidated(const char *key, struct response *r, time_t t);
 /* A POST or the like went to url: its entries, in all partitions, go */
 void cache_drop(const char *url);
+/* Clear all in-memory and on-disk HTTP cache entries */
+void cache_clear(void);
 /* Hits, stale answers revalidated (304), misses, bytes kept */
 void cache_stats(long *hits, long *revalidated, long *misses,
 	size_t *bytes);

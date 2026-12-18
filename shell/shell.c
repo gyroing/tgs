@@ -219,6 +219,7 @@ struct shell {
 	 * menu's overlay): the release where it was goes to it as well */
 	soie_node *press_node;
 	int press_x, press_y;
+	struct frame *press_frame;
 	int pending_replace;
 	char *refresh_url;	/* <meta http-equiv=refresh> */
 	double refresh_at;
@@ -441,7 +442,9 @@ static int scheme_allowed(const char *from, const char *url)
 	if (!from || !*from)
 		return 1;
 	if (settings_url(url))
-		return settings_url(from);
+		return settings_url(from) || !strncasecmp(from, "tgs:", 4);
+	if (!strncasecmp(url, "tgs:", 4) && settings_url(from))
+		return 1;
 	if (auth_url(url))
 		return auth_url(from);
 	if (!strncasecmp(url, "file:", 5))
@@ -1357,65 +1360,29 @@ static int player_request(void *data, const soie_request *req,
 	if (req && req->url && !strncasecmp(req->url, "blob:", 5)) {
 		char *buf = NULL;
 		size_t len = 0;
-		if (soie_blob_get(req->url, &buf, &len) != 0 || !buf)
+		if (soie_blob_get(req->url, &buf, &len) != 0 || !buf) {
+			debug(1, "media blob miss: %s", req->url);
 			return -1;
+		}
 		memset(res, 0, sizeof(*res));
 		const char *mime = sniff_media_mime((const unsigned char *)buf, len);
-		const char *rp = req->headers ? strcasestr(req->headers, "range:") : NULL;
-		size_t start = 0, end = len ? len - 1 : 0;
-		int is_range = 0;
-		if (rp && len > 0) {
-			const char *bp = strcasestr(rp, "bytes=");
-			if (bp) {
-				bp += 6;
-				char *e1 = NULL, *e2 = NULL;
-				unsigned long long s0 = strtoull(bp, &e1, 10);
-				if (e1 && *e1 == '-') {
-					start = (size_t)s0;
-					if (e1[1] >= '0' && e1[1] <= '9') {
-						unsigned long long s1 = strtoull(e1 + 1, &e2, 10);
-						end = (size_t)s1;
-					}
-					if (start >= len) start = len - 1;
-					if (end >= len) end = len - 1;
-					if (end < start) end = start;
-					is_range = 1;
-				}
-			}
-		}
-		size_t out_len = len ? (end - start + 1) : 0;
 		int is_head = req->method && !strcasecmp(req->method, "HEAD");
 		char hdr[256];
-		if (is_range) {
-			res->status = 206;
-			snprintf(hdr, sizeof(hdr),
-				"Content-Type: %s\r\nAccept-Ranges: bytes\r\n"
-				"Content-Range: bytes %zu-%zu/%zu\r\nContent-Length: %zu\r\n",
-				mime, start, end, len, out_len);
-		} else {
-			res->status = 200;
-			snprintf(hdr, sizeof(hdr),
-				"Content-Type: %s\r\nAccept-Ranges: bytes\r\nContent-Length: %zu\r\n",
-				mime, len);
-		}
+		res->status = 200;
+		snprintf(hdr, sizeof(hdr),
+			"Content-Type: %s\r\nContent-Length: %zu\r\n",
+			mime, len);
 		res->url = strdup(req->url);
 		res->headers = strdup(hdr);
 		if (is_head) {
 			free(buf);
 			res->body = NULL;
 			res->len = 0;
-		} else if (is_range && (start > 0 || out_len < len)) {
-			char *slice = malloc(out_len + 1);
-			if (!slice) { free(buf); free(res->url); free(res->headers); return -1; }
-			memcpy(slice, buf + start, out_len);
-			slice[out_len] = '\0';
-			free(buf);
-			res->body = slice;
-			res->len = out_len;
 		} else {
 			res->body = buf;
 			res->len = len;
 		}
+		debug(1, "media blob hit: %s (%s, %zu bytes)", req->url, mime, len);
 		return 0;
 	}
 	q.flags |= (int)(intptr_t)data;
@@ -2103,6 +2070,8 @@ static void load_ex(struct shell *s, const char *url, const void *post,
 {
 	int k;
 
+	if (push == 1 && settings_url(s->page.url) && settings_url(url))
+		push = 2;
 	debug(1, "load%s %s", post ? " (POST)" : "", url);
 	load_start(s, url, push);
 	if (!strcmp(url, HOME)) {
@@ -5390,37 +5359,50 @@ static soie_node *hit_smart(struct shell *s, int x, int y, int *ox, int *oy)
 	return n;
 }
 
+static void complete_click(struct shell *s, soie_node *n, int x, int y,
+	int mods, int md);
+
 static void click(struct shell *s, int x, int y, int mods)
 {
-	soie_node *n = hit_smart(s, x, y, &x, &y), *a, *form, *sm;
-	soie_node *foc_before = s->page.doc ? soie_get_focus(s->page.doc, NULL) : NULL;
-	const char *t;
+	soie_node *n = hit_smart(s, x, y, &x, &y);
 	float cy = (float)y;
 	int md = 0;
 
 	if (n) {
-		soie_node *was = NULL;
-		int box = 0;
-
 		fire(s, n, "pointerdown", (float)x, cy, NULL, mods);
 		md = fire(s, n, "mousedown", (float)x, cy, NULL, mods);
-		/* mouseup comes at the release (shell_release()); the click
-		 * and its default actions stay at the press */
+		/* W3C order: pointerup -> mouseup -> click run on shell_release() */
 		s->pressed = s->page.doc;
 		s->press_md = md;
 		s->press_node = n;
 		s->press_x = x;
 		s->press_y = y;
-		/* the press puts the caret in a text field, unless a
-		 * handler cancelled it: the click sees it there */
 		if (!md) {
 			soie_node *tc = is_text_control(n) ? n : editable_host(n);
 			if (tc)
 				field_click(s, tc, x, y, mods);
 		}
-		/* a checkbox or a radio changes before its click event, and
-		 * goes back if a handler cancels it (HTML 4.10.5.4): handlers
-		 * read the new state (React's controlled checkboxes) */
+	} else {
+		s->pressed = s->page.doc;
+		s->press_md = 0;
+		s->press_node = NULL;
+		s->press_x = x;
+		s->press_y = y;
+	}
+}
+
+static void complete_click(struct shell *s, soie_node *n, int x, int y,
+	int mods, int md)
+{
+	soie_node *a, *form, *sm;
+	soie_node *foc_before = s->page.doc ? soie_get_focus(s->page.doc, NULL) : NULL;
+	const char *t;
+	float cy = (float)y;
+
+	if (n) {
+		soie_node *was = NULL;
+		int box = 0;
+
 		if (!strcmp(soie_element_name(n), "input") &&
 		    (t = soie_element_get_attr(n, "type")) &&
 		    !soie_element_get_attr(n, "disabled")) {
@@ -5635,9 +5617,11 @@ void shell_click(struct shell *s, int x, int y, int mods)
 		/* in an iframe: its page's click, and its keys after */
 		set_page_focus(s, NULL, 0);
 		frame_focus(s, f);
+		s->press_frame = f;
 		shell_click(f->kid, kx, ky, mods);
 		frame_touched(f);
 	} else {
+		s->press_frame = NULL;
 		frame_focus(s, NULL);
 		click(s, x, y, mods);
 	}
@@ -6087,23 +6071,51 @@ static void pointer_move(struct shell *s, soie_node *n, int x, int y,
 void shell_release(struct shell *s, int x, int y, int mods)
 {
 	soie_node *n;
+	int md, dx, dy, is_click;
 
+	if (s->press_frame) {
+		struct frame *f = s->press_frame;
+
+		s->press_frame = NULL;
+		if (f->doc == s->page.doc && f->kid) {
+			shell_release(f->kid, x - f->box[0],
+				y + s->page.scroll - f->box[1], mods);
+			frame_touched(f);
+		}
+		return;
+	}
 	if (!s->pressed || s->pressed != s->page.doc) {
 		s->pressed = NULL;
+		s->press_node = NULL;
 		return;
 	}
 	s->pressed = NULL;
-	/* not moved: the press' target if still in the page (only
-	 * compared before that: it may have been freed) */
-	n = x == s->press_x && y == s->press_y &&
-		in_page(s->page.doc, s->press_node) ? s->press_node :
+	md = s->press_md;
+	dx = x - s->press_x;
+	dy = y - s->press_y;
+	if (dx < 0) dx = -dx;
+	if (dy < 0) dy = -dy;
+	is_click = (dx <= 12 && dy <= 12);
+	n = is_click && in_page(s->page.doc, s->press_node) ? s->press_node :
 		pointer_target(s, x, y);
 	s->press_node = NULL;
-	if (!n)
-		return;
-	fire(s, n, "pointerup", (float)x, (float)y, NULL, mods);
-	fire(s, n, "mouseup", (float)x, (float)y, NULL, mods);
+	s->in_input++;
+	if (n) {
+		fire(s, n, "pointerup", (float)x, (float)y, NULL, mods);
+		fire(s, n, "mouseup", (float)x, (float)y, NULL, mods);
+	}
+	if (is_click) {
+		/* Do not leave an accidental empty selection active on a normal click */
+		if (s->sel.doc == s->page.doc && s->sel.unit == SOIE_SELECT_CHAR &&
+		    s->sel.pt[0] == s->sel.pt[2] && s->sel.pt[1] == s->sel.pt[3])
+			s->sel.doc = NULL;
+		complete_click(s, (n && in_page(s->page.doc, n)) ? n :
+			hit_smart(s, x, y, &x, &y), x, y, mods, md);
+	}
 	after_scripts(s);
+	pop_wanted(s);
+	s->in_input--;
+	clamp_scroll(s);
 }
 
 void shell_visible(struct shell *s, int visible)
@@ -6633,6 +6645,7 @@ int shell_tick(struct shell *s, int *repaint)
 	deliver_messages(s);
 	deliver_ws_events(s);
 	t = s->page.doc ? soie_script_tick(s->page.doc) : -1;
+	deliver_ws_events(s);
 	soie_node *d = s->page.doc;
 	int l = s->page.loading, n = res_pending(s, -1);
 

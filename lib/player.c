@@ -12,6 +12,7 @@
  *
  * SPDX-License-Identifier: BSD-2-Clause
  */
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -174,10 +175,14 @@ static struct player *open_player(soie_node *el)
 	q->data = o->request_data;
 	q->first_party = xstrndup(o->base_url ? o->base_url : "about:blank",
 		strlen(o->base_url ? o->base_url : "about:blank"));
+	if (getenv("SOIE_DEBUG_MEDIA"))
+		fprintf(stderr, "media_open: <%s> url=%s\n", el->name, url);
 	for (i = 0; !h && (e = (const void *)soie_ext_get(SOIE_EXT_MEDIA,
 	     i)); i++)
 		if (e->open)
 			h = e->open(e->base.data, url, page_request, q);
+	if (getenv("SOIE_DEBUG_MEDIA") && !h)
+		fprintf(stderr, "media_open FAILED: <%s> url=%s\n", el->name, url);
 	free(url);
 	if (!h) {
 		free(q->first_party);
@@ -498,8 +503,11 @@ int soie_media_tick_rect(soie_node *doc, int *repaint, float *rect)
 			p->reported = st.time;
 			fire(&q, p->el, "ended");
 		}
-		if (st.error && !p->last.error)
+		if (st.error && !p->last.error) {
+			if (getenv("SOIE_DEBUG_MEDIA"))
+				fprintf(stderr, "media_err: <%s> dur=%.2f %dx%d\n", p->el->name, st.duration, st.width, st.height);
 			fire(&q, p->el, "error");
+		}
 		p->last = st;
 		if (!st.paused && !st.ended && !st.error) {
 			/* when the next frame is due: 60 a second show as
