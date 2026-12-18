@@ -20,7 +20,12 @@
  */
 #define _POSIX_C_SOURCE 200809L
 #include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
+#include <stdint.h>
+#include <sys/stat.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -66,9 +71,9 @@ static size_t cache_budget(void)
 	long pages = sysconf(_SC_PHYS_PAGES), size = sysconf(_SC_PAGESIZE);
 	unsigned long long ram = pages > 0 && size > 0 ?
 		(unsigned long long)pages * (unsigned long long)size : 0;
-	size_t b = (size_t)(ram / 64 > (64u << 20) ? 64u << 20 : ram / 64);
+	size_t b = (size_t)(ram / 32 > (64u << 20) ? 64u << 20 : ram / 32);
 
-	return b < (8u << 20) ? 8u << 20 : b;
+	return b < (16u << 20) ? 16u << 20 : b;
 }
 
 /* A header's value in a "name: value\r\n" block (names lower case),
@@ -292,6 +297,346 @@ static void fill(struct response *r, struct entry *e)
 	e->used = ++stamp;
 }
 
+
+/* Persistent disk backing for HTTP cache ($SOIE_HTTP_CACHE or ~/.cache/soie/http) */
+#define HC_MAGIC 0x31434348u /* "HCC1" */
+
+struct hc_hdr {
+	uint32_t magic;
+	uint32_t key_len;
+	uint32_t hdr_len;
+	uint32_t etag_len;
+	uint32_t lastmod_len;
+	uint32_t body_len;
+	int64_t expires;
+	int32_t level;
+	char type[128];
+	char charset[64];
+};
+
+struct hc_file {
+	char path[1024];
+	size_t size;
+	time_t mtime;
+};
+
+static unsigned hc_disk_writes;
+
+static int hc_dir(char *out, size_t sz)
+{
+	const char *env = getenv("SOIE_HTTP_CACHE"), *b;
+
+	if (env) {
+		if (!*env)
+			return 0;
+		snprintf(out, sz, "%s", env);
+		return 1;
+	}
+	if ((b = getenv("XDG_CACHE_HOME")) && *b) {
+		snprintf(out, sz, "%s/soie/http", b);
+		return 1;
+	}
+	if ((b = getenv("HOME")) && *b) {
+		snprintf(out, sz, "%s/.cache/soie/http", b);
+		return 1;
+	}
+	return 0;
+}
+
+static void hc_mkdirs(char *path)
+{
+	char *p;
+
+	for (p = strchr(path + 1, '/'); p; p = strchr(p + 1, '/')) {
+		*p = '\0';
+		mkdir(path, 0700);
+		*p = '/';
+	}
+}
+
+static void hc_hash128(const char *s, char out[33])
+{
+	uint64_t h1 = 14695981039346656037ULL;
+	uint64_t h2 = 0x9e3779b97f4a7c15ULL;
+	const unsigned char *p = (const unsigned char *)s;
+
+	for (; *p; p++) {
+		h1 ^= *p;
+		h1 *= 1099511628211ULL;
+		h2 ^= (uint64_t)(*p) + 0x517cc1b727220a95ULL;
+		h2 = (h2 << 13) | (h2 >> 51);
+		h2 *= 1099511628211ULL;
+	}
+	snprintf(out, 33, "%016llx%016llx",
+		(unsigned long long)h1, (unsigned long long)h2);
+}
+
+static int hc_file_cmp(const void *a, const void *b)
+{
+	const struct hc_file *x = a, *y = b;
+
+	return x->mtime < y->mtime ? -1 : x->mtime > y->mtime ? 1 : 0;
+}
+
+static size_t hc_disk_limit(void)
+{
+	const char *env = getenv("SOIE_HTTP_CACHE_MB");
+	long mb = (env && *env) ? strtol(env, NULL, 10) : 128;
+
+	if (mb < 16)
+		mb = 16;
+	if (mb > 1024)
+		mb = 1024;
+	return (size_t)mb << 20;
+}
+
+static void hc_disk_prune(const char *dir)
+{
+	size_t limit = hc_disk_limit(), total = 0, n = 0, cap = 0, i;
+	struct hc_file *v = NULL;
+	DIR *d;
+	struct dirent *de;
+	char fpath[1024];
+
+	if (!(d = opendir(dir)))
+		return;
+	while ((de = readdir(d))) {
+		struct stat st;
+		size_t nl = strlen(de->d_name);
+
+		if (nl < 4 || strcmp(de->d_name + nl - 3, ".hc"))
+			continue;
+		if (snprintf(fpath, sizeof(fpath), "%s/%s", dir, de->d_name) >=
+		    (int)sizeof(fpath))
+			continue;
+		if (stat(fpath, &st) != 0 || !S_ISREG(st.st_mode))
+			continue;
+		if (n == cap) {
+			size_t ncap = cap ? cap * 2 : 128;
+			struct hc_file *nv = realloc(v, ncap * sizeof(*v));
+
+			if (!nv)
+				break;
+			v = nv;
+			cap = ncap;
+		}
+		snprintf(v[n].path, sizeof(v[n].path), "%s", fpath);
+		v[n].size = (size_t)st.st_size;
+		v[n].mtime = st.st_mtime;
+		total += v[n].size;
+		n++;
+	}
+	closedir(d);
+	if ((total > limit || n > 4096) && n > 1) {
+		size_t target = limit * 3 / 4;
+
+		qsort(v, n, sizeof(*v), hc_file_cmp);
+		for (i = 0; i < n && (total > target || n - i > 3072); i++) {
+			if (unlink(v[i].path) == 0)
+				total = total > v[i].size ? total - v[i].size : 0;
+		}
+	}
+	free(v);
+}
+
+static void hc_disk_save(const struct entry *e)
+{
+	char dir[512], h[33], path[768], tmp[820];
+	struct hc_hdr hd;
+	int fd, ok = 1;
+	size_t klen, hlen, elen, llen;
+
+	if (!hc_dir(dir, sizeof(dir)))
+		return;
+	klen = strlen(e->key);
+	hlen = strlen(e->headers);
+	elen = e->etag ? strlen(e->etag) : 0;
+	llen = e->lastmod ? strlen(e->lastmod) : 0;
+	if (e->len > (16u << 20))
+		return;
+	memset(&hd, 0, sizeof(hd));
+	hd.magic = HC_MAGIC;
+	hd.key_len = (uint32_t)klen;
+	hd.hdr_len = (uint32_t)hlen;
+	hd.etag_len = (uint32_t)elen;
+	hd.lastmod_len = (uint32_t)llen;
+	hd.body_len = (uint32_t)e->len;
+	hd.expires = (int64_t)e->expires;
+	hd.level = (int32_t)e->level;
+	memcpy(hd.type, e->type, sizeof(hd.type));
+	memcpy(hd.charset, e->charset, sizeof(hd.charset));
+	hc_hash128(e->key, h);
+	snprintf(path, sizeof(path), "%s/%s.hc", dir, h);
+	snprintf(tmp, sizeof(tmp), "%s.tmp.%lx", path, (unsigned long)pthread_self());
+	hc_mkdirs(path);
+	fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+	if (fd < 0)
+		return;
+	{
+		const void *parts[6] = { &hd, e->key, e->headers,
+			e->etag ? e->etag : "", e->lastmod ? e->lastmod : "", e->body };
+		size_t lens[6] = { sizeof(hd), klen, hlen, elen, llen, e->len };
+		int i;
+
+		for (i = 0; i < 6 && ok; i++) {
+			const unsigned char *p = (const unsigned char *)parts[i];
+			size_t off = 0;
+
+			while (off < lens[i]) {
+				ssize_t w = write(fd, p + off, lens[i] - off);
+
+				if (w < 0) {
+					if (errno == EINTR)
+						continue;
+					ok = 0;
+					break;
+				}
+				off += (size_t)w;
+			}
+		}
+	}
+	if (close(fd) != 0)
+		ok = 0;
+	if (!ok || rename(tmp, path) != 0) {
+		unlink(tmp);
+		return;
+	}
+	if ((++hc_disk_writes % 64u) == 0)
+		hc_disk_prune(dir);
+}
+
+static void hc_disk_unlink(const char *key)
+{
+	char dir[512], h[33], path[768];
+
+	if (!hc_dir(dir, sizeof(dir)))
+		return;
+	hc_hash128(key, h);
+	snprintf(path, sizeof(path), "%s/%s.hc", dir, h);
+	unlink(path);
+}
+
+static struct entry *hc_disk_load(const char *key)
+{
+	char dir[512], h[33], path[768];
+	struct hc_hdr hd;
+	struct entry *e = NULL;
+	FILE *f;
+	size_t klen = strlen(key);
+
+	if (!hc_dir(dir, sizeof(dir)))
+		return NULL;
+	hc_hash128(key, h);
+	snprintf(path, sizeof(path), "%s/%s.hc", dir, h);
+	if (!(f = fopen(path, "rb")))
+		return NULL;
+	if (fread(&hd, 1, sizeof(hd), f) != sizeof(hd) || hd.magic != HC_MAGIC ||
+	    hd.key_len != klen || hd.hdr_len > (1u << 20) ||
+	    hd.etag_len > 4096 || hd.lastmod_len > 256 ||
+	    hd.body_len > budget / 4) {
+		fclose(f);
+		return NULL;
+	}
+	e = calloc(1, sizeof(*e));
+	if (!e) {
+		fclose(f);
+		return NULL;
+	}
+	e->key = malloc(hd.key_len + 1);
+	e->headers = malloc(hd.hdr_len + 1);
+	e->body = malloc(hd.body_len ? hd.body_len : 1);
+	if (hd.etag_len)
+		e->etag = malloc(hd.etag_len + 1);
+	if (hd.lastmod_len)
+		e->lastmod = malloc(hd.lastmod_len + 1);
+	if (!e->key || !e->headers || !e->body ||
+	    (hd.etag_len && !e->etag) || (hd.lastmod_len && !e->lastmod))
+		goto fail;
+	if (fread(e->key, 1, hd.key_len, f) != hd.key_len)
+		goto fail;
+	e->key[hd.key_len] = '\0';
+	if (memcmp(e->key, key, klen) != 0)
+		goto fail;
+	if ((hd.hdr_len && fread(e->headers, 1, hd.hdr_len, f) != hd.hdr_len) ||
+	    (hd.etag_len && fread(e->etag, 1, hd.etag_len, f) != hd.etag_len) ||
+	    (hd.lastmod_len && fread(e->lastmod, 1, hd.lastmod_len, f) != hd.lastmod_len) ||
+	    (hd.body_len && fread(e->body, 1, hd.body_len, f) != hd.body_len))
+		goto fail;
+	e->headers[hd.hdr_len] = '\0';
+	if (e->etag) e->etag[hd.etag_len] = '\0';
+	if (e->lastmod) e->lastmod[hd.lastmod_len] = '\0';
+	e->len = hd.body_len;
+	e->expires = (time_t)hd.expires;
+	e->level = (int)hd.level;
+	memcpy(e->type, hd.type, sizeof(e->type));
+	memcpy(e->charset, hd.charset, sizeof(e->charset));
+	fclose(f);
+	utimensat(AT_FDCWD, path, NULL, 0);
+	/* insert into in-memory LRU cache */
+	while (entries && bytes + entry_size(e) > budget) {
+		struct entry **q, **old = &entries;
+
+		for (q = &entries; *q; q = &(*q)->next)
+			if ((*q)->used < (*old)->used)
+				old = q;
+		unlink_entry(old);
+	}
+	e->used = ++stamp;
+	e->next = entries;
+	entries = e;
+	bytes += entry_size(e);
+	return e;
+fail:
+	fclose(f);
+	entry_free(e);
+	return NULL;
+}
+
+static void hc_disk_drop_url(const char *url)
+{
+	char dir[512], path[1024];
+	DIR *d;
+	struct dirent *de;
+	size_t ulen = strlen(url);
+
+	if (!hc_dir(dir, sizeof(dir)) || !(d = opendir(dir)))
+		return;
+	while ((de = readdir(d))) {
+		FILE *f;
+		struct hc_hdr hd;
+		size_t nl = strlen(de->d_name);
+
+		if (nl < 4 || strcmp(de->d_name + nl - 3, ".hc"))
+			continue;
+		if (snprintf(path, sizeof(path), "%s/%s", dir, de->d_name) >=
+		    (int)sizeof(path))
+			continue;
+		if (!(f = fopen(path, "rb")))
+			continue;
+		if (fread(&hd, 1, sizeof(hd), f) == sizeof(hd) &&
+		    hd.magic == HC_MAGIC && hd.key_len > ulen &&
+		    hd.key_len < 8192) {
+			char *k = malloc(hd.key_len + 1);
+
+			if (k && fread(k, 1, hd.key_len, f) == hd.key_len) {
+				const char *sp;
+
+				k[hd.key_len] = '\0';
+				sp = strchr(k, ' ');
+				if (sp && strlen(sp + 1) == ulen && !strcmp(sp + 1, url)) {
+					fclose(f);
+					free(k);
+					unlink(path);
+					continue;
+				}
+			}
+			free(k);
+		}
+		fclose(f);
+	}
+	closedir(d);
+}
+
 int cache_get(const char *key, int revalidate, int max, struct response *r,
 	char *cond, size_t size)
 {
@@ -300,7 +645,11 @@ int cache_get(const char *key, int revalidate, int max, struct response *r,
 
 	*cond = '\0';
 	pthread_mutex_lock(&lock);
+	if (!budget)
+		budget = cache_budget();
 	p = find(key);
+	if (!*p && hc_disk_load(key))
+		p = find(key);
 	/* not for a page that may not reach where it came from */
 	if ((e = *p) && e->level <= max) {
 		if (!revalidate && time(NULL) < e->expires) {
@@ -317,6 +666,7 @@ int cache_get(const char *key, int revalidate, int max, struct response *r,
 			ret = CACHE_STALE;
 		} else {
 			unlink_entry(p);
+			hc_disk_unlink(key);
 		}
 	}
 	if (ret == CACHE_MISS)
@@ -379,6 +729,7 @@ void cache_put(const char *key, const struct response *r, time_t t)
 	e->next = entries;
 	entries = e;
 	bytes += entry_size(e);
+	hc_disk_save(e);
 	pthread_mutex_unlock(&lock);
 	debug(2, "cache keeps %zu bytes for %ld s: %s", r->len, life,
 		strchr(key, ' ') + 1);
@@ -408,6 +759,7 @@ int cache_revalidated(const char *key, struct response *r, time_t t)
 	}
 	e->level = r->level;
 	fill(r, e);
+	hc_disk_save(e);
 	revalidated++;
 	pthread_mutex_unlock(&lock);
 	debug(2, "cache revalidated (304): %s", strchr(key, ' ') + 1);
@@ -428,6 +780,7 @@ void cache_drop(const char *url)
 		else
 			p = &(*p)->next;
 	}
+	hc_disk_drop_url(url);
 	pthread_mutex_unlock(&lock);
 }
 

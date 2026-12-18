@@ -25,6 +25,8 @@
 #include <ctype.h>
 #include <time.h>
 #include <unistd.h>
+#include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/resource.h>
@@ -114,7 +116,19 @@ struct sctx {
 	JSValue wevent;		/* api.workerEvent(id, type, data) */
 	JSValue fmessage;	/* api.frameMessage(portId, srcWin, srcEl, origin, data, ports) */
 	JSValue wsevent;	/* api.wsEvent(id, kind, code, wasClean, data) */
+	JSValue bcevent;	/* api.bcEvent(chan, senderId, data) */
+	struct bcmsg *bc_in, *bc_tail;
+	struct sctx *ctx_next;
 };
+
+struct bcmsg {
+	struct bcmsg *next;
+	char *chan;
+	uint32_t sender_id;
+	size_t len;
+	char data[];
+};
+static struct sctx *all_ctxs;
 
 /* Web Workers (see below): their messages, and a worker */
 enum { W_MESSAGE, W_ERROR, W_LOG };
@@ -3613,7 +3627,7 @@ static void *wk_main(void *arg)
 			pthread_mutex_unlock(&jobs_lock);
 			break;
 		}
-		if (!w->in && !w->ws_in && !wport_pending(c) && !c->done && d != 0)
+		if (!w->in && !w->ws_in && !c->bc_in && !wport_pending(c) && !c->done && d != 0)
 			wk_wait(w, d);
 		pthread_mutex_unlock(&jobs_lock);
 	}
@@ -4724,6 +4738,1768 @@ static JSValue n_blob_get(JSContext *ctx, JSValueConst this_val,
 	return ab;
 }
 
+
+/*
+ * Persistent & cross-thread IndexedDB, CacheStorage, and BroadcastChannel
+ * (zero-dependency pure C99/POSIX, protected by pstore_lock / jobs_lock).
+ */
+static pthread_mutex_t pstore_lock = PTHREAD_MUTEX_INITIALIZER;
+static unsigned pstore_cache_writes;
+
+#define PSTORE_IDB_MAGIC 0x32444953u   /* "SID2" */
+#define PSTORE_CCH_MAGIC 0x48434353u   /* "SCCH" */
+#define PSTORE_MAX_REC   (64u << 20)
+
+struct mem_idb_ent {
+	char *nkey;
+	uint8_t *kbuf, *vbuf;
+	size_t klen, vlen;
+	struct mem_idb_ent *next;
+};
+
+struct mem_idb_store {
+	char *name;
+	struct mem_idb_ent *ents;
+	struct mem_idb_store *next;
+};
+
+struct mem_idb_db {
+	char *origin, *name, *meta;
+	struct mem_idb_store *stores;
+	struct mem_idb_db *next;
+};
+
+struct mem_cch_ent {
+	char *url, *meta;
+	uint8_t *body;
+	size_t blen;
+	unsigned long used;
+	struct mem_cch_ent *next;
+};
+
+struct mem_cch {
+	char *origin, *name;
+	struct mem_cch_ent *ents;
+	struct mem_cch *next;
+};
+
+static struct mem_idb_db *mem_idb_dbs;
+static struct mem_cch *mem_caches;
+static size_t mem_cch_bytes;
+static unsigned long mem_cch_stamp;
+
+static void pstore_sha256_hex(const void *data, size_t len, char out[65])
+{
+	static const char hx[] = "0123456789abcdef";
+	uint8_t d[64];
+	int i;
+
+	memset(d, 0, sizeof(d));
+	digest("SHA-256", data ? (const uint8_t *)data : (const uint8_t *)"", len, d);
+	for (i = 0; i < 32; i++) {
+		out[i * 2] = hx[d[i] >> 4];
+		out[i * 2 + 1] = hx[d[i] & 15];
+	}
+	out[64] = '\0';
+}
+
+static void pstore_enc(const char *s, char *out, size_t sz)
+{
+	size_t n = 0, i, slen = s ? strlen(s) : 0;
+
+	if (!s || !*s) {
+		snprintf(out, sz, "_empty");
+		return;
+	}
+	if (slen > 64) {
+		char h[65];
+
+		pstore_sha256_hex(s, slen, h);
+		for (i = 0; i < 24 && i < slen && n + 40 < sz; i++) {
+			unsigned char ch = (unsigned char)s[i];
+
+			out[n++] = (isalnum(ch) || ch == '-' || ch == '.') ?
+				(char)ch : '_';
+		}
+		snprintf(out + n, sz - n, "_%.32s", h);
+		return;
+	}
+	for (i = 0; s[i] && n + 4 < sz; i++) {
+		unsigned char ch = (unsigned char)s[i];
+
+		if (isalnum(ch) || ch == '-' || ch == '.')
+			out[n++] = (char)ch;
+		else
+			n += (size_t)snprintf(out + n, sz - n, "_%02X", ch);
+	}
+	out[n] = '\0';
+	if (!strcmp(out, ".") || !strcmp(out, ".."))
+		snprintf(out, sz, "_dot%zu", slen);
+}
+
+static int pstore_origin_info(const struct sctx *c, char *okey, size_t osz,
+	char *base, size_t bsz)
+{
+	const char *env = getenv("SOIE_STORAGE"), *b;
+
+	if (c->url && !strncasecmp(c->url, "file://", 7)) {
+		size_t end = strcspn(c->url, "?#");
+
+		while (end > 7 && c->url[end - 1] != '/')
+			end--;
+		if (end >= osz)
+			snprintf(okey, osz, "file://");
+		else {
+			memcpy(okey, c->url, end);
+			okey[end] = '\0';
+		}
+	} else {
+		snprintf(okey, osz, "%s", c->origin[0] ? c->origin : "null");
+	}
+	if ((c->host->flags & SOIE_REQ_PRIVATE) || !strcmp(okey, "null") ||
+	    (env && !*env)) {
+		if (c->host->flags & SOIE_REQ_PRIVATE) {
+			char tmp[320];
+
+			snprintf(tmp, sizeof(tmp), "priv:%s", okey);
+			snprintf(okey, osz, "%s", tmp);
+		}
+		base[0] = '\0';
+		return 0;
+	}
+	if (env && *env) {
+		snprintf(base, bsz, "%s", env);
+	} else if ((b = getenv("XDG_DATA_HOME")) && *b) {
+		snprintf(base, bsz, "%s/soie", b);
+	} else if ((b = getenv("HOME")) && *b) {
+		snprintf(base, bsz, "%s/.local/share/soie", b);
+	} else {
+		base[0] = '\0';
+		return 0;
+	}
+	return 1;
+}
+
+static int pstore_write_atomic(const char *path, const void *buf, size_t len)
+{
+	char tmp[1600], dir[1600];
+	int fd, ok = 0;
+	const uint8_t *p = (const uint8_t *)buf;
+	size_t off = 0;
+
+	if (strlen(path) + 40 >= sizeof(tmp))
+		return 0;
+	snprintf(dir, sizeof(dir), "%s", path);
+	storage_dirs(dir);
+	snprintf(tmp, sizeof(tmp), "%s.tmp.%lx", path,
+		(unsigned long)pthread_self());
+	fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+	if (fd < 0)
+		return 0;
+	ok = 1;
+	while (off < len) {
+		ssize_t w = write(fd, p + off, len - off);
+
+		if (w < 0) {
+			if (errno == EINTR)
+				continue;
+			ok = 0;
+			break;
+		}
+		off += (size_t)w;
+	}
+	if (close(fd) != 0)
+		ok = 0;
+	if (!ok || rename(tmp, path) != 0) {
+		unlink(tmp);
+		return 0;
+	}
+	return 1;
+}
+
+static uint8_t *pstore_read_file(const char *path, size_t max_len,
+	size_t *out_len)
+{
+	struct stat st;
+	FILE *f;
+	uint8_t *buf;
+	size_t n;
+
+	*out_len = 0;
+	if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+	    (size_t)st.st_size > max_len)
+		return NULL;
+	n = (size_t)st.st_size;
+	f = fopen(path, "rb");
+	if (!f)
+		return NULL;
+	buf = malloc(n + 1);
+	if (!buf) {
+		fclose(f);
+		return NULL;
+	}
+	if (n > 0 && fread(buf, 1, n, f) != n) {
+		free(buf);
+		fclose(f);
+		return NULL;
+	}
+	buf[n] = 0;
+	fclose(f);
+	*out_len = n;
+	return buf;
+}
+
+static void pstore_rm_rf(const char *dir, int depth)
+{
+	DIR *d;
+	struct dirent *de;
+	char sub[1600];
+
+	if (depth > 4 || !(d = opendir(dir)))
+		return;
+	while ((de = readdir(d))) {
+		struct stat st;
+
+		if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, ".."))
+			continue;
+		if (snprintf(sub, sizeof(sub), "%s/%s", dir, de->d_name) >=
+		    (int)sizeof(sub))
+			continue;
+		if (lstat(sub, &st) == 0 && S_ISDIR(st.st_mode))
+			pstore_rm_rf(sub, depth + 1);
+		else
+			unlink(sub);
+	}
+	closedir(d);
+	rmdir(dir);
+}
+
+static size_t pstore_dir_bytes(const char *dir, int depth)
+{
+	DIR *d;
+	struct dirent *de;
+	char sub[1600];
+	size_t total = 0;
+
+	if (depth > 4 || !(d = opendir(dir)))
+		return 0;
+	while ((de = readdir(d))) {
+		struct stat st;
+
+		if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, ".."))
+			continue;
+		if (snprintf(sub, sizeof(sub), "%s/%s", dir, de->d_name) >=
+		    (int)sizeof(sub))
+			continue;
+		if (lstat(sub, &st) != 0)
+			continue;
+		if (S_ISDIR(st.st_mode))
+			total += pstore_dir_bytes(sub, depth + 1);
+		else if (S_ISREG(st.st_mode) && st.st_size > 0)
+			total += (size_t)st.st_size;
+	}
+	closedir(d);
+	return total;
+}
+
+/* Memory-fallback helpers for Private mode / SOIE_STORAGE="" */
+static struct mem_idb_db *mem_idb_find_db(const char *orig, const char *name,
+	int create)
+{
+	struct mem_idb_db *d;
+
+	for (d = mem_idb_dbs; d; d = d->next)
+		if (!strcmp(d->origin, orig) && !strcmp(d->name, name))
+			return d;
+	if (!create)
+		return NULL;
+	d = calloc(1, sizeof(*d));
+	if (!d)
+		abort();
+	d->origin = strdup(orig);
+	d->name = strdup(name);
+	d->next = mem_idb_dbs;
+	mem_idb_dbs = d;
+	return d;
+}
+
+static struct mem_idb_store *mem_idb_find_store(struct mem_idb_db *d,
+	const char *sname, int create)
+{
+	struct mem_idb_store *st;
+
+	for (st = d->stores; st; st = st->next)
+		if (!strcmp(st->name, sname))
+			return st;
+	if (!create)
+		return NULL;
+	st = calloc(1, sizeof(*st));
+	if (!st)
+		abort();
+	st->name = strdup(sname);
+	st->next = d->stores;
+	d->stores = st;
+	return st;
+}
+
+static void mem_idb_ent_free(struct mem_idb_ent *e)
+{
+	free(e->nkey);
+	free(e->kbuf);
+	free(e->vbuf);
+	free(e);
+}
+
+static void mem_idb_store_clear(struct mem_idb_store *st)
+{
+	struct mem_idb_ent *e, *nx;
+
+	for (e = st->ents; e; e = nx) {
+		nx = e->next;
+		mem_idb_ent_free(e);
+	}
+	st->ents = NULL;
+}
+
+static struct mem_cch *mem_cch_find(const char *orig, const char *name,
+	int create)
+{
+	struct mem_cch *c;
+
+	for (c = mem_caches; c; c = c->next)
+		if (!strcmp(c->origin, orig) && !strcmp(c->name, name))
+			return c;
+	if (!create)
+		return NULL;
+	c = calloc(1, sizeof(*c));
+	if (!c)
+		abort();
+	c->origin = strdup(orig);
+	c->name = strdup(name);
+	c->next = mem_caches;
+	mem_caches = c;
+	return c;
+}
+
+static void mem_cch_evict_if_needed(size_t budget)
+{
+	while (mem_cch_bytes > budget) {
+		struct mem_cch *c;
+		struct mem_cch_ent **best = NULL, *e;
+
+		for (c = mem_caches; c; c = c->next) {
+			struct mem_cch_ent **p;
+
+			for (p = &c->ents; *p; p = &(*p)->next)
+				if (!best || (*p)->used < (*best)->used)
+					best = p;
+		}
+		if (!best || !*best)
+			break;
+		e = *best;
+		*best = e->next;
+		mem_cch_bytes = mem_cch_bytes > e->blen ? mem_cch_bytes - e->blen : 0;
+		free(e->url);
+		free(e->meta);
+		free(e->body);
+		free(e);
+	}
+}
+
+/* Disk CacheStorage LRU pruning */
+struct cfile_ent {
+	char path[1600];
+	size_t size;
+	time_t mtime;
+};
+
+static int cfile_cmp(const void *a, const void *b)
+{
+	const struct cfile_ent *x = a, *y = b;
+
+	return x->mtime < y->mtime ? -1 : x->mtime > y->mtime ? 1 : 0;
+}
+
+static size_t pstore_cache_limit(void)
+{
+	const char *env = getenv("SOIE_CACHE_MAX_MB");
+	long mb = (env && *env) ? strtol(env, NULL, 10) : 256;
+
+	if (mb < 16)
+		mb = 16;
+	if (mb > 2048)
+		mb = 2048;
+	return (size_t)mb << 20;
+}
+
+static void pstore_cache_prune(const char *orig_dir)
+{
+	size_t limit = pstore_cache_limit(), total = 0;
+	struct cfile_ent *v = NULL;
+	size_t n = 0, cap = 0, i;
+	DIR *od, *cd;
+	struct dirent *ode, *cde;
+	char cdir[1400], fpath[1600];
+
+	if (!(od = opendir(orig_dir)))
+		return;
+	while ((ode = readdir(od))) {
+		if (ode->d_name[0] == '.')
+			continue;
+		if (snprintf(cdir, sizeof(cdir), "%s/%s", orig_dir, ode->d_name) >=
+		    (int)sizeof(cdir))
+			continue;
+		if (!(cd = opendir(cdir)))
+			continue;
+		while ((cde = readdir(cd))) {
+			struct stat st;
+			size_t nl = strlen(cde->d_name);
+
+			if (nl < 5 || strcmp(cde->d_name + nl - 4, ".bin"))
+				continue;
+			if (snprintf(fpath, sizeof(fpath), "%s/%s", cdir, cde->d_name) >=
+			    (int)sizeof(fpath))
+				continue;
+			if (stat(fpath, &st) != 0 || !S_ISREG(st.st_mode))
+				continue;
+			if (n == cap) {
+				size_t ncap = cap ? cap * 2 : 64;
+				struct cfile_ent *nv = realloc(v, ncap * sizeof(*v));
+
+				if (!nv)
+					break;
+				v = nv;
+				cap = ncap;
+			}
+			snprintf(v[n].path, sizeof(v[n].path), "%s", fpath);
+			v[n].size = (size_t)st.st_size;
+			v[n].mtime = st.st_mtime;
+			total += v[n].size;
+			n++;
+		}
+		closedir(cd);
+	}
+	closedir(od);
+	if (total > limit && n > 1) {
+		size_t target = limit * 4 / 5;
+
+		qsort(v, n, sizeof(*v), cfile_cmp);
+		for (i = 0; i < n && total > target; i++) {
+			if (unlink(v[i].path) == 0)
+				total = total > v[i].size ? total - v[i].size : 0;
+		}
+	}
+	free(v);
+}
+
+/* IndexedDB C natives */
+static JSValue n_idb_meta_load(JSContext *js, JSValueConst this, int argc,
+	JSValueConst *argv)
+{
+	struct sctx *c = ctx_of(js);
+	char okey[320], base[512], oenc[128], denc[128], path[1400];
+	int disk;
+	uint8_t *buf = NULL;
+	size_t len = 0;
+	JSValue r = JS_NULL;
+	STR(0, db);
+
+	(void)this;
+	disk = pstore_origin_info(c, okey, sizeof(okey), base, sizeof(base));
+	pthread_mutex_lock(&pstore_lock);
+	if (disk) {
+		pstore_enc(okey, oenc, sizeof(oenc));
+		pstore_enc(db, denc, sizeof(denc));
+		snprintf(path, sizeof(path), "%s/idb/%s/%s/_meta.json", base, oenc, denc);
+		buf = pstore_read_file(path, 8u << 20, &len);
+	} else {
+		struct mem_idb_db *d = mem_idb_find_db(okey, db, 0);
+
+		if (d && d->meta) {
+			len = strlen(d->meta);
+			buf = (uint8_t *)strdup(d->meta);
+		}
+	}
+	pthread_mutex_unlock(&pstore_lock);
+	JS_FreeCString(js, db);
+	if (buf) {
+		r = JS_NewStringLen(js, (const char *)buf, len);
+		free(buf);
+	}
+	return r;
+}
+
+static JSValue n_idb_meta_save(JSContext *js, JSValueConst this, int argc,
+	JSValueConst *argv)
+{
+	struct sctx *c = ctx_of(js);
+	char okey[320], base[512], oenc[128], denc[128], path[1400];
+	size_t mlen = 0;
+	const char *meta;
+	int disk, ok = 0;
+	STR(0, db);
+
+	(void)this;
+	if (argc < 2 || !(meta = JS_ToCStringLen(js, &mlen, argv[1]))) {
+		JS_FreeCString(js, db);
+		return JS_EXCEPTION;
+	}
+	disk = pstore_origin_info(c, okey, sizeof(okey), base, sizeof(base));
+	pthread_mutex_lock(&pstore_lock);
+	if (disk) {
+		pstore_enc(okey, oenc, sizeof(oenc));
+		pstore_enc(db, denc, sizeof(denc));
+		snprintf(path, sizeof(path), "%s/idb/%s/%s/_meta.json", base, oenc, denc);
+		ok = pstore_write_atomic(path, meta, mlen);
+	} else {
+		struct mem_idb_db *d = mem_idb_find_db(okey, db, 1);
+
+		free(d->meta);
+		d->meta = dup_or_null(meta, mlen);
+		ok = 1;
+	}
+	pthread_mutex_unlock(&pstore_lock);
+	JS_FreeCString(js, db);
+	JS_FreeCString(js, meta);
+	return JS_NewBool(js, ok);
+}
+
+static JSValue n_idb_delete_db(JSContext *js, JSValueConst this, int argc,
+	JSValueConst *argv)
+{
+	struct sctx *c = ctx_of(js);
+	char okey[320], base[512], oenc[128], denc[128], path[1400];
+	int disk;
+	STR(0, db);
+
+	(void)this;
+	disk = pstore_origin_info(c, okey, sizeof(okey), base, sizeof(base));
+	pthread_mutex_lock(&pstore_lock);
+	if (disk) {
+		pstore_enc(okey, oenc, sizeof(oenc));
+		pstore_enc(db, denc, sizeof(denc));
+		snprintf(path, sizeof(path), "%s/idb/%s/%s", base, oenc, denc);
+		pstore_rm_rf(path, 0);
+	} else {
+		struct mem_idb_db **p;
+
+		for (p = &mem_idb_dbs; *p; p = &(*p)->next) {
+			if (!strcmp((*p)->origin, okey) && !strcmp((*p)->name, db)) {
+				struct mem_idb_db *d = *p;
+				struct mem_idb_store *st, *nx;
+
+				*p = d->next;
+				for (st = d->stores; st; st = nx) {
+					nx = st->next;
+					mem_idb_store_clear(st);
+					free(st->name);
+					free(st);
+				}
+				free(d->origin);
+				free(d->name);
+				free(d->meta);
+				free(d);
+				break;
+			}
+		}
+	}
+	pthread_mutex_unlock(&pstore_lock);
+	JS_FreeCString(js, db);
+	return JS_TRUE;
+}
+
+static JSValue n_idb_list_dbs(JSContext *js, JSValueConst this, int argc,
+	JSValueConst *argv)
+{
+	struct sctx *c = ctx_of(js);
+	char okey[320], base[512], oenc[128], dir[1200], mpath[1500];
+	char **list = NULL;
+	size_t n = 0, cap = 0, i;
+	int disk;
+	JSValue a;
+
+	(void)this;
+	(void)argc;
+	(void)argv;
+	disk = pstore_origin_info(c, okey, sizeof(okey), base, sizeof(base));
+	pthread_mutex_lock(&pstore_lock);
+	if (disk) {
+		DIR *d;
+		struct dirent *de;
+
+		pstore_enc(okey, oenc, sizeof(oenc));
+		snprintf(dir, sizeof(dir), "%s/idb/%s", base, oenc);
+		if ((d = opendir(dir))) {
+			while ((de = readdir(d))) {
+				uint8_t *buf;
+				size_t len = 0;
+
+				if (de->d_name[0] == '.')
+					continue;
+				if (snprintf(mpath, sizeof(mpath), "%s/%s/_meta.json",
+				    dir, de->d_name) >= (int)sizeof(mpath))
+					continue;
+				if ((buf = pstore_read_file(mpath, 4u << 20, &len))) {
+					if (n == cap) {
+						cap = cap ? cap * 2 : 16;
+						list = realloc(list, cap * sizeof(*list));
+					}
+					if (list)
+						list[n++] = (char *)buf;
+					else
+						free(buf);
+				}
+			}
+			closedir(d);
+		}
+	} else {
+		struct mem_idb_db *d;
+
+		for (d = mem_idb_dbs; d; d = d->next) {
+			if (!strcmp(d->origin, okey) && d->meta) {
+				if (n == cap) {
+					cap = cap ? cap * 2 : 16;
+					list = realloc(list, cap * sizeof(*list));
+				}
+				if (list)
+					list[n++] = strdup(d->meta);
+			}
+		}
+	}
+	pthread_mutex_unlock(&pstore_lock);
+	a = JS_NewArray(js);
+	for (i = 0; i < n; i++) {
+		JS_SetPropertyUint32(js, a, (uint32_t)i, JS_NewString(js, list[i]));
+		free(list[i]);
+	}
+	free(list);
+	return a;
+}
+
+static uint8_t *js_ser_val(JSContext *js, JSValueConst v, size_t *len)
+{
+	uint8_t *b = JS_WriteObject(js, len, v, JS_WRITE_OBJ_REFERENCE);
+
+	if (!b) {
+		JS_FreeValue(js, JS_GetException(js));
+		JS_RunGC(JS_GetRuntime(js));
+		b = JS_WriteObject(js, len, v, JS_WRITE_OBJ_REFERENCE);
+	}
+	return b;
+}
+
+/* idbPut(db, store, normKey, keyVal, valVal, overwrite) -> 1 ok, 0 exists, -1 err */
+static JSValue n_idb_put(JSContext *js, JSValueConst this, int argc,
+	JSValueConst *argv)
+{
+	struct sctx *c = ctx_of(js);
+	char okey[320], base[512], oenc[128], denc[128], senc[128], kh[65], path[1600];
+	const char *db, *store, *nkey;
+	size_t nklen = 0, klen = 0, vlen = 0;
+	uint8_t *kb = NULL, *vb = NULL, *rec = NULL;
+	int overwrite, disk, res = -1;
+
+	(void)this;
+	if (argc < 6)
+		return JS_NewInt32(js, -1);
+	if (!(db = JS_ToCString(js, argv[0])))
+		return JS_EXCEPTION;
+	if (!(store = JS_ToCString(js, argv[1]))) {
+		JS_FreeCString(js, db);
+		return JS_EXCEPTION;
+	}
+	if (!(nkey = JS_ToCStringLen(js, &nklen, argv[2]))) {
+		JS_FreeCString(js, db);
+		JS_FreeCString(js, store);
+		return JS_EXCEPTION;
+	}
+	overwrite = JS_ToBool(js, argv[5]);
+	kb = js_ser_val(js, argv[3], &klen);
+	vb = kb ? js_ser_val(js, argv[4], &vlen) : NULL;
+	if (!kb || !vb || nklen + klen + vlen + 16 > PSTORE_MAX_REC) {
+		if (kb) js_free(js, kb);
+		if (vb) js_free(js, vb);
+		JS_FreeCString(js, db);
+		JS_FreeCString(js, store);
+		JS_FreeCString(js, nkey);
+		return JS_NewInt32(js, -1);
+	}
+	disk = pstore_origin_info(c, okey, sizeof(okey), base, sizeof(base));
+	if (disk) {
+		uint32_t hdr[4] = { PSTORE_IDB_MAGIC, (uint32_t)nklen,
+			(uint32_t)klen, (uint32_t)vlen };
+		size_t total = 16 + nklen + klen + vlen;
+
+		rec = malloc(total);
+		if (rec) {
+			memcpy(rec, hdr, 16);
+			memcpy(rec + 16, nkey, nklen);
+			memcpy(rec + 16 + nklen, kb, klen);
+			memcpy(rec + 16 + nklen + klen, vb, vlen);
+		}
+		pstore_enc(okey, oenc, sizeof(oenc));
+		pstore_enc(db, denc, sizeof(denc));
+		pstore_enc(store, senc, sizeof(senc));
+		pstore_sha256_hex(nkey, nklen, kh);
+		snprintf(path, sizeof(path), "%s/idb/%s/%s/%s/%s.bin",
+			base, oenc, denc, senc, kh);
+		pthread_mutex_lock(&pstore_lock);
+		if (!overwrite && access(path, F_OK) == 0) {
+			res = 0;
+		} else if (rec && pstore_write_atomic(path, rec, total)) {
+			res = 1;
+		}
+		pthread_mutex_unlock(&pstore_lock);
+		free(rec);
+	} else {
+		struct mem_idb_db *d;
+		struct mem_idb_store *st;
+		struct mem_idb_ent *e;
+
+		pthread_mutex_lock(&pstore_lock);
+		d = mem_idb_find_db(okey, db, 1);
+		st = mem_idb_find_store(d, store, 1);
+		for (e = st->ents; e; e = e->next)
+			if (!strcmp(e->nkey, nkey))
+				break;
+		if (e && !overwrite) {
+			res = 0;
+		} else {
+			if (!e) {
+				e = calloc(1, sizeof(*e));
+				e->nkey = dup_or_null(nkey, nklen);
+				e->next = st->ents;
+				st->ents = e;
+			} else {
+				free(e->kbuf);
+				free(e->vbuf);
+			}
+			e->kbuf = malloc(klen ? klen : 1);
+			e->vbuf = malloc(vlen ? vlen : 1);
+			if (klen) memcpy(e->kbuf, kb, klen);
+			if (vlen) memcpy(e->vbuf, vb, vlen);
+			e->klen = klen;
+			e->vlen = vlen;
+			res = 1;
+		}
+		pthread_mutex_unlock(&pstore_lock);
+	}
+	js_free(js, kb);
+	js_free(js, vb);
+	JS_FreeCString(js, db);
+	JS_FreeCString(js, store);
+	JS_FreeCString(js, nkey);
+	return JS_NewInt32(js, res);
+}
+
+/* idbGet(db, store, normKey) -> [keyVal, valVal] or null */
+static JSValue n_idb_get(JSContext *js, JSValueConst this, int argc,
+	JSValueConst *argv)
+{
+	struct sctx *c = ctx_of(js);
+	char okey[320], base[512], oenc[128], denc[128], senc[128], kh[65], path[1600];
+	const char *db, *store, *nkey;
+	size_t nklen = 0, klen = 0, vlen = 0;
+	uint8_t *kb = NULL, *vb = NULL;
+	int disk, found = 0;
+
+	(void)this;
+	if (argc < 3)
+		return JS_NULL;
+	if (!(db = JS_ToCString(js, argv[0])))
+		return JS_EXCEPTION;
+	if (!(store = JS_ToCString(js, argv[1]))) {
+		JS_FreeCString(js, db);
+		return JS_EXCEPTION;
+	}
+	if (!(nkey = JS_ToCStringLen(js, &nklen, argv[2]))) {
+		JS_FreeCString(js, db);
+		JS_FreeCString(js, store);
+		return JS_EXCEPTION;
+	}
+	disk = pstore_origin_info(c, okey, sizeof(okey), base, sizeof(base));
+	pthread_mutex_lock(&pstore_lock);
+	if (disk) {
+		uint8_t *raw;
+		size_t rlen = 0;
+
+		pstore_enc(okey, oenc, sizeof(oenc));
+		pstore_enc(db, denc, sizeof(denc));
+		pstore_enc(store, senc, sizeof(senc));
+		pstore_sha256_hex(nkey, nklen, kh);
+		snprintf(path, sizeof(path), "%s/idb/%s/%s/%s/%s.bin",
+			base, oenc, denc, senc, kh);
+		if ((raw = pstore_read_file(path, PSTORE_MAX_REC, &rlen)) && rlen >= 16) {
+			uint32_t hdr[4];
+
+			memcpy(hdr, raw, 16);
+			if (hdr[0] == PSTORE_IDB_MAGIC &&
+			    16u + (size_t)hdr[1] + (size_t)hdr[2] + (size_t)hdr[3] == rlen) {
+				klen = hdr[2];
+				vlen = hdr[3];
+				kb = malloc(klen ? klen : 1);
+				vb = malloc(vlen ? vlen : 1);
+				if (kb && vb) {
+					if (klen) memcpy(kb, raw + 16 + hdr[1], klen);
+					if (vlen) memcpy(vb, raw + 16 + hdr[1] + klen, vlen);
+					found = 1;
+				}
+			}
+		}
+		free(raw);
+	} else {
+		struct mem_idb_db *d = mem_idb_find_db(okey, db, 0);
+		struct mem_idb_store *st = d ? mem_idb_find_store(d, store, 0) : NULL;
+		struct mem_idb_ent *e;
+
+		for (e = st ? st->ents : NULL; e; e = e->next) {
+			if (!strcmp(e->nkey, nkey)) {
+				klen = e->klen;
+				vlen = e->vlen;
+				kb = malloc(klen ? klen : 1);
+				vb = malloc(vlen ? vlen : 1);
+				if (kb && vb) {
+					if (klen) memcpy(kb, e->kbuf, klen);
+					if (vlen) memcpy(vb, e->vbuf, vlen);
+					found = 1;
+				}
+				break;
+			}
+		}
+	}
+	pthread_mutex_unlock(&pstore_lock);
+	JS_FreeCString(js, db);
+	JS_FreeCString(js, store);
+	JS_FreeCString(js, nkey);
+	if (!found) {
+		free(kb);
+		free(vb);
+		return JS_NULL;
+	}
+	{
+		JSValue kv = JS_ReadObject(js, kb, klen, JS_READ_OBJ_REFERENCE);
+		JSValue vv = JS_IsException(kv) ? JS_UNDEFINED :
+			JS_ReadObject(js, vb, vlen, JS_READ_OBJ_REFERENCE);
+		JSValue a;
+
+		free(kb);
+		free(vb);
+		if (JS_IsException(kv) || JS_IsException(vv)) {
+			if (JS_IsException(kv)) JS_FreeValue(js, JS_GetException(js));
+			else JS_FreeValue(js, kv);
+			if (JS_IsException(vv)) JS_FreeValue(js, JS_GetException(js));
+			else JS_FreeValue(js, vv);
+			return JS_NULL;
+		}
+		a = JS_NewArray(js);
+		JS_SetPropertyUint32(js, a, 0, kv);
+		JS_SetPropertyUint32(js, a, 1, vv);
+		return a;
+	}
+}
+
+/* idbDel(db, store, normKey) */
+static JSValue n_idb_del(JSContext *js, JSValueConst this, int argc,
+	JSValueConst *argv)
+{
+	struct sctx *c = ctx_of(js);
+	char okey[320], base[512], oenc[128], denc[128], senc[128], kh[65], path[1600];
+	const char *db, *store, *nkey;
+	size_t nklen = 0;
+	int disk;
+
+	(void)this;
+	if (argc < 3)
+		return JS_FALSE;
+	if (!(db = JS_ToCString(js, argv[0])))
+		return JS_EXCEPTION;
+	if (!(store = JS_ToCString(js, argv[1]))) {
+		JS_FreeCString(js, db);
+		return JS_EXCEPTION;
+	}
+	if (!(nkey = JS_ToCStringLen(js, &nklen, argv[2]))) {
+		JS_FreeCString(js, db);
+		JS_FreeCString(js, store);
+		return JS_EXCEPTION;
+	}
+	disk = pstore_origin_info(c, okey, sizeof(okey), base, sizeof(base));
+	pthread_mutex_lock(&pstore_lock);
+	if (disk) {
+		pstore_enc(okey, oenc, sizeof(oenc));
+		pstore_enc(db, denc, sizeof(denc));
+		pstore_enc(store, senc, sizeof(senc));
+		pstore_sha256_hex(nkey, nklen, kh);
+		snprintf(path, sizeof(path), "%s/idb/%s/%s/%s/%s.bin",
+			base, oenc, denc, senc, kh);
+		unlink(path);
+	} else {
+		struct mem_idb_db *d = mem_idb_find_db(okey, db, 0);
+		struct mem_idb_store *st = d ? mem_idb_find_store(d, store, 0) : NULL;
+		struct mem_idb_ent **p;
+
+		for (p = st ? &st->ents : NULL; p && *p; p = &(*p)->next) {
+			if (!strcmp((*p)->nkey, nkey)) {
+				struct mem_idb_ent *e = *p;
+
+				*p = e->next;
+				mem_idb_ent_free(e);
+				break;
+			}
+		}
+	}
+	pthread_mutex_unlock(&pstore_lock);
+	JS_FreeCString(js, db);
+	JS_FreeCString(js, store);
+	JS_FreeCString(js, nkey);
+	return JS_TRUE;
+}
+
+/* idbClear(db, store) */
+static JSValue n_idb_clear(JSContext *js, JSValueConst this, int argc,
+	JSValueConst *argv)
+{
+	struct sctx *c = ctx_of(js);
+	char okey[320], base[512], oenc[128], denc[128], senc[128], dir[1500];
+	const char *db, *store;
+	int disk;
+
+	(void)this;
+	if (argc < 2)
+		return JS_FALSE;
+	if (!(db = JS_ToCString(js, argv[0])))
+		return JS_EXCEPTION;
+	if (!(store = JS_ToCString(js, argv[1]))) {
+		JS_FreeCString(js, db);
+		return JS_EXCEPTION;
+	}
+	disk = pstore_origin_info(c, okey, sizeof(okey), base, sizeof(base));
+	pthread_mutex_lock(&pstore_lock);
+	if (disk) {
+		pstore_enc(okey, oenc, sizeof(oenc));
+		pstore_enc(db, denc, sizeof(denc));
+		pstore_enc(store, senc, sizeof(senc));
+		snprintf(dir, sizeof(dir), "%s/idb/%s/%s/%s", base, oenc, denc, senc);
+		pstore_rm_rf(dir, 0);
+	} else {
+		struct mem_idb_db *d = mem_idb_find_db(okey, db, 0);
+		struct mem_idb_store *st = d ? mem_idb_find_store(d, store, 0) : NULL;
+
+		if (st)
+			mem_idb_store_clear(st);
+	}
+	pthread_mutex_unlock(&pstore_lock);
+	JS_FreeCString(js, db);
+	JS_FreeCString(js, store);
+	return JS_TRUE;
+}
+
+/* idbCount(db, store) */
+static JSValue n_idb_count(JSContext *js, JSValueConst this, int argc,
+	JSValueConst *argv)
+{
+	struct sctx *c = ctx_of(js);
+	char okey[320], base[512], oenc[128], denc[128], senc[128], dir[1500];
+	const char *db, *store;
+	int disk, cnt = 0;
+
+	(void)this;
+	if (argc < 2)
+		return JS_NewInt32(js, 0);
+	if (!(db = JS_ToCString(js, argv[0])))
+		return JS_EXCEPTION;
+	if (!(store = JS_ToCString(js, argv[1]))) {
+		JS_FreeCString(js, db);
+		return JS_EXCEPTION;
+	}
+	disk = pstore_origin_info(c, okey, sizeof(okey), base, sizeof(base));
+	pthread_mutex_lock(&pstore_lock);
+	if (disk) {
+		DIR *d;
+		struct dirent *de;
+
+		pstore_enc(okey, oenc, sizeof(oenc));
+		pstore_enc(db, denc, sizeof(denc));
+		pstore_enc(store, senc, sizeof(senc));
+		snprintf(dir, sizeof(dir), "%s/idb/%s/%s/%s", base, oenc, denc, senc);
+		if ((d = opendir(dir))) {
+			while ((de = readdir(d))) {
+				size_t nl = strlen(de->d_name);
+
+				if (nl >= 5 && !strcmp(de->d_name + nl - 4, ".bin"))
+					cnt++;
+			}
+			closedir(d);
+		}
+	} else {
+		struct mem_idb_db *d = mem_idb_find_db(okey, db, 0);
+		struct mem_idb_store *st = d ? mem_idb_find_store(d, store, 0) : NULL;
+		struct mem_idb_ent *e;
+
+		for (e = st ? st->ents : NULL; e; e = e->next)
+			cnt++;
+	}
+	pthread_mutex_unlock(&pstore_lock);
+	JS_FreeCString(js, db);
+	JS_FreeCString(js, store);
+	return JS_NewInt32(js, cnt);
+}
+
+struct idb_row {
+	char *nkey;
+	size_t nklen;
+	uint8_t *kbuf, *vbuf;
+	size_t klen, vlen;
+};
+
+/* idbAll(db, store, keysOnly) -> [[normKey, keyVal, valVal?], ...] */
+static JSValue n_idb_all(JSContext *js, JSValueConst this, int argc,
+	JSValueConst *argv)
+{
+	struct sctx *c = ctx_of(js);
+	char okey[320], base[512], oenc[128], denc[128], senc[128], dir[1500], fpath[1700];
+	const char *db, *store;
+	int keys_only, disk;
+	struct idb_row *rows = NULL;
+	size_t n = 0, cap = 0, i;
+	JSValue arr;
+
+	(void)this;
+	if (argc < 2)
+		return JS_NewArray(js);
+	if (!(db = JS_ToCString(js, argv[0])))
+		return JS_EXCEPTION;
+	if (!(store = JS_ToCString(js, argv[1]))) {
+		JS_FreeCString(js, db);
+		return JS_EXCEPTION;
+	}
+	keys_only = argc > 2 && JS_ToBool(js, argv[2]);
+	disk = pstore_origin_info(c, okey, sizeof(okey), base, sizeof(base));
+	pthread_mutex_lock(&pstore_lock);
+	if (disk) {
+		DIR *d;
+		struct dirent *de;
+
+		pstore_enc(okey, oenc, sizeof(oenc));
+		pstore_enc(db, denc, sizeof(denc));
+		pstore_enc(store, senc, sizeof(senc));
+		snprintf(dir, sizeof(dir), "%s/idb/%s/%s/%s", base, oenc, denc, senc);
+		if ((d = opendir(dir))) {
+			while ((de = readdir(d))) {
+				size_t nl = strlen(de->d_name), rlen = 0;
+				uint8_t *raw;
+
+				if (nl < 5 || strcmp(de->d_name + nl - 4, ".bin"))
+					continue;
+				if (snprintf(fpath, sizeof(fpath), "%s/%s", dir, de->d_name) >=
+				    (int)sizeof(fpath))
+					continue;
+				if (!(raw = pstore_read_file(fpath, PSTORE_MAX_REC, &rlen)))
+					continue;
+				if (rlen >= 16) {
+					uint32_t hdr[4];
+
+					memcpy(hdr, raw, 16);
+					if (hdr[0] == PSTORE_IDB_MAGIC &&
+					    16u + (size_t)hdr[1] + (size_t)hdr[2] + (size_t)hdr[3] == rlen) {
+						if (n == cap) {
+							size_t ncap = cap ? cap * 2 : 32;
+							struct idb_row *nr = realloc(rows, ncap * sizeof(*rows));
+
+							if (!nr) {
+								free(raw);
+								break;
+							}
+							rows = nr;
+							cap = ncap;
+						}
+						rows[n].nkey = dup_or_null((const char *)(raw + 16), hdr[1]);
+						rows[n].nklen = hdr[1];
+						rows[n].klen = hdr[2];
+						rows[n].kbuf = malloc(hdr[2] ? hdr[2] : 1);
+						if (hdr[2]) memcpy(rows[n].kbuf, raw + 16 + hdr[1], hdr[2]);
+						if (!keys_only) {
+							rows[n].vlen = hdr[3];
+							rows[n].vbuf = malloc(hdr[3] ? hdr[3] : 1);
+							if (hdr[3]) memcpy(rows[n].vbuf, raw + 16 + hdr[1] + hdr[2], hdr[3]);
+						} else {
+							rows[n].vlen = 0;
+							rows[n].vbuf = NULL;
+						}
+						n++;
+					}
+				}
+				free(raw);
+			}
+			closedir(d);
+		}
+	} else {
+		struct mem_idb_db *d = mem_idb_find_db(okey, db, 0);
+		struct mem_idb_store *st = d ? mem_idb_find_store(d, store, 0) : NULL;
+		struct mem_idb_ent *e;
+
+		for (e = st ? st->ents : NULL; e; e = e->next) {
+			if (n == cap) {
+				size_t ncap = cap ? cap * 2 : 32;
+				struct idb_row *nr = realloc(rows, ncap * sizeof(*rows));
+
+				if (!nr)
+					break;
+				rows = nr;
+				cap = ncap;
+			}
+			rows[n].nklen = strlen(e->nkey);
+			rows[n].nkey = dup_or_null(e->nkey, rows[n].nklen);
+			rows[n].klen = e->klen;
+			rows[n].kbuf = malloc(e->klen ? e->klen : 1);
+			if (e->klen) memcpy(rows[n].kbuf, e->kbuf, e->klen);
+			if (!keys_only) {
+				rows[n].vlen = e->vlen;
+				rows[n].vbuf = malloc(e->vlen ? e->vlen : 1);
+				if (e->vlen) memcpy(rows[n].vbuf, e->vbuf, e->vlen);
+			} else {
+				rows[n].vlen = 0;
+				rows[n].vbuf = NULL;
+			}
+			n++;
+		}
+	}
+	pthread_mutex_unlock(&pstore_lock);
+	JS_FreeCString(js, db);
+	JS_FreeCString(js, store);
+	arr = JS_NewArray(js);
+	{
+		uint32_t out_i = 0;
+
+		for (i = 0; i < n; i++) {
+			JSValue kv = JS_ReadObject(js, rows[i].kbuf, rows[i].klen,
+				JS_READ_OBJ_REFERENCE);
+			JSValue vv = JS_UNDEFINED;
+			int ok = !JS_IsException(kv);
+
+			if (!ok) {
+				JS_FreeValue(js, JS_GetException(js));
+			} else if (!keys_only) {
+				vv = JS_ReadObject(js, rows[i].vbuf, rows[i].vlen,
+					JS_READ_OBJ_REFERENCE);
+				if (JS_IsException(vv)) {
+					JS_FreeValue(js, JS_GetException(js));
+					JS_FreeValue(js, kv);
+					ok = 0;
+				}
+			}
+			if (ok) {
+				JSValue item = JS_NewArray(js);
+
+				JS_SetPropertyUint32(js, item, 0,
+					JS_NewStringLen(js, rows[i].nkey, rows[i].nklen));
+				JS_SetPropertyUint32(js, item, 1, kv);
+				if (!keys_only)
+					JS_SetPropertyUint32(js, item, 2, vv);
+				JS_SetPropertyUint32(js, arr, out_i++, item);
+			}
+			free(rows[i].nkey);
+			free(rows[i].kbuf);
+			free(rows[i].vbuf);
+		}
+	}
+	free(rows);
+	return arr;
+}
+
+/* CacheStorage C natives (independent of blob: store, zero spurious repaints) */
+static JSValue n_cache_open(JSContext *js, JSValueConst this, int argc,
+	JSValueConst *argv)
+{
+	struct sctx *c = ctx_of(js);
+	char okey[320], base[512], oenc[128], cenc[128], npath[1500];
+	int disk;
+	STR(0, cname);
+
+	(void)this;
+	disk = pstore_origin_info(c, okey, sizeof(okey), base, sizeof(base));
+	pthread_mutex_lock(&pstore_lock);
+	if (disk) {
+		pstore_enc(okey, oenc, sizeof(oenc));
+		pstore_enc(cname, cenc, sizeof(cenc));
+		snprintf(npath, sizeof(npath), "%s/caches/%s/%s/_name.txt",
+			base, oenc, cenc);
+		if (access(npath, F_OK) != 0)
+			pstore_write_atomic(npath, cname, strlen(cname));
+	} else {
+		mem_cch_find(okey, cname, 1);
+	}
+	pthread_mutex_unlock(&pstore_lock);
+	JS_FreeCString(js, cname);
+	return JS_TRUE;
+}
+
+static JSValue n_cache_put(JSContext *js, JSValueConst this, int argc,
+	JSValueConst *argv)
+{
+	struct sctx *c = ctx_of(js);
+	char okey[320], base[512], oenc[128], cenc[128], uh[65];
+	char npath[1500], fpath[1600], odir[1200];
+	const char *cname, *url, *meta;
+	size_t mlen = 0, blen = 0;
+	const uint8_t *body = NULL;
+	int disk, ok = 0;
+
+	(void)this;
+	if (argc < 4)
+		return JS_FALSE;
+	if (!(cname = JS_ToCString(js, argv[0])))
+		return JS_EXCEPTION;
+	if (!(url = JS_ToCString(js, argv[1]))) {
+		JS_FreeCString(js, cname);
+		return JS_EXCEPTION;
+	}
+	if (!(meta = JS_ToCStringLen(js, &mlen, argv[2]))) {
+		JS_FreeCString(js, cname);
+		JS_FreeCString(js, url);
+		return JS_EXCEPTION;
+	}
+	body = bytes_of(js, argv[3], &blen);
+	if (blen > PSTORE_MAX_REC) {
+		JS_FreeCString(js, cname);
+		JS_FreeCString(js, url);
+		JS_FreeCString(js, meta);
+		return JS_FALSE;
+	}
+	disk = pstore_origin_info(c, okey, sizeof(okey), base, sizeof(base));
+	if (disk) {
+		uint32_t hdr[4] = { PSTORE_CCH_MAGIC, (uint32_t)mlen,
+			(uint32_t)(blen & 0xffffffffu),
+			(uint32_t)((uint64_t)blen >> 32) };
+		size_t total = 16 + mlen + blen;
+		uint8_t *buf = malloc(total);
+
+		if (buf) {
+			memcpy(buf, hdr, 16);
+			memcpy(buf + 16, meta, mlen);
+			if (blen && body)
+				memcpy(buf + 16 + mlen, body, blen);
+			pstore_enc(okey, oenc, sizeof(oenc));
+			pstore_enc(cname, cenc, sizeof(cenc));
+			pstore_sha256_hex(url, strlen(url), uh);
+			snprintf(odir, sizeof(odir), "%s/caches/%s", base, oenc);
+			snprintf(npath, sizeof(npath), "%s/%s/_name.txt", odir, cenc);
+			snprintf(fpath, sizeof(fpath), "%s/%s/%s.bin", odir, cenc, uh);
+			pthread_mutex_lock(&pstore_lock);
+			if (access(npath, F_OK) != 0)
+				pstore_write_atomic(npath, cname, strlen(cname));
+			ok = pstore_write_atomic(fpath, buf, total);
+			if (ok && (++pstore_cache_writes % 32u) == 0)
+				pstore_cache_prune(odir);
+			pthread_mutex_unlock(&pstore_lock);
+			free(buf);
+		}
+	} else {
+		struct mem_cch *mc;
+		struct mem_cch_ent *e;
+
+		pthread_mutex_lock(&pstore_lock);
+		mc = mem_cch_find(okey, cname, 1);
+		for (e = mc->ents; e; e = e->next)
+			if (!strcmp(e->url, url))
+				break;
+		if (!e) {
+			e = calloc(1, sizeof(*e));
+			e->url = strdup(url);
+			e->next = mc->ents;
+			mc->ents = e;
+		} else {
+			mem_cch_bytes = mem_cch_bytes > e->blen ? mem_cch_bytes - e->blen : 0;
+			free(e->meta);
+			free(e->body);
+		}
+		e->meta = dup_or_null(meta, mlen);
+		e->body = malloc(blen ? blen : 1);
+		if (blen && body)
+			memcpy(e->body, body, blen);
+		e->blen = blen;
+		e->used = ++mem_cch_stamp;
+		mem_cch_bytes += blen;
+		mem_cch_evict_if_needed(64u << 20);
+		ok = 1;
+		pthread_mutex_unlock(&pstore_lock);
+	}
+	JS_FreeCString(js, cname);
+	JS_FreeCString(js, url);
+	JS_FreeCString(js, meta);
+	return JS_NewBool(js, ok);
+}
+
+static JSValue n_cache_get(JSContext *js, JSValueConst this, int argc,
+	JSValueConst *argv)
+{
+	struct sctx *c = ctx_of(js);
+	char okey[320], base[512], oenc[128], cenc[128], uh[65], fpath[1600];
+	const char *cname, *url;
+	char *meta = NULL;
+	size_t mlen = 0, blen = 0;
+	uint8_t *body = NULL;
+	int disk, found = 0;
+
+	(void)this;
+	if (argc < 2)
+		return JS_NULL;
+	if (!(cname = JS_ToCString(js, argv[0])))
+		return JS_EXCEPTION;
+	if (!(url = JS_ToCString(js, argv[1]))) {
+		JS_FreeCString(js, cname);
+		return JS_EXCEPTION;
+	}
+	disk = pstore_origin_info(c, okey, sizeof(okey), base, sizeof(base));
+	pthread_mutex_lock(&pstore_lock);
+	if (disk) {
+		uint8_t *raw;
+		size_t rlen = 0;
+
+		pstore_enc(okey, oenc, sizeof(oenc));
+		pstore_enc(cname, cenc, sizeof(cenc));
+		pstore_sha256_hex(url, strlen(url), uh);
+		snprintf(fpath, sizeof(fpath), "%s/caches/%s/%s/%s.bin",
+			base, oenc, cenc, uh);
+		if ((raw = pstore_read_file(fpath, PSTORE_MAX_REC + (1u << 20), &rlen)) &&
+		    rlen >= 16) {
+			uint32_t hdr[4];
+			uint64_t bsz;
+
+			memcpy(hdr, raw, 16);
+			bsz = (uint64_t)hdr[2] | ((uint64_t)hdr[3] << 32);
+			if (hdr[0] == PSTORE_CCH_MAGIC &&
+			    16u + (uint64_t)hdr[1] + bsz == (uint64_t)rlen) {
+				mlen = hdr[1];
+				blen = (size_t)bsz;
+				meta = dup_or_null((const char *)(raw + 16), mlen);
+				body = malloc(blen ? blen : 1);
+				if (meta && body) {
+					if (blen)
+						memcpy(body, raw + 16 + mlen, blen);
+					found = 1;
+				}
+				utimensat(AT_FDCWD, fpath, NULL, 0);
+			}
+		}
+		free(raw);
+	} else {
+		struct mem_cch *mc = mem_cch_find(okey, cname, 0);
+		struct mem_cch_ent *e;
+
+		for (e = mc ? mc->ents : NULL; e; e = e->next) {
+			if (!strcmp(e->url, url)) {
+				mlen = strlen(e->meta);
+				blen = e->blen;
+				meta = dup_or_null(e->meta, mlen);
+				body = malloc(blen ? blen : 1);
+				if (meta && body) {
+					if (blen)
+						memcpy(body, e->body, blen);
+					e->used = ++mem_cch_stamp;
+					found = 1;
+				}
+				break;
+			}
+		}
+	}
+	pthread_mutex_unlock(&pstore_lock);
+	JS_FreeCString(js, cname);
+	JS_FreeCString(js, url);
+	if (!found) {
+		free(meta);
+		free(body);
+		return JS_NULL;
+	}
+	{
+		JSValue o = JS_NewObject(js);
+
+		JS_SetPropertyStr(js, o, "meta", JS_NewStringLen(js, meta, mlen));
+		JS_SetPropertyStr(js, o, "body", JS_NewArrayBuffer(js, body, blen,
+			free_bytes, NULL, 0));
+		free(meta);
+		return o;
+	}
+}
+
+static JSValue n_cache_del(JSContext *js, JSValueConst this, int argc,
+	JSValueConst *argv)
+{
+	struct sctx *c = ctx_of(js);
+	char okey[320], base[512], oenc[128], cenc[128], uh[65], fpath[1600];
+	const char *cname, *url;
+	int disk, had = 0;
+
+	(void)this;
+	if (argc < 2)
+		return JS_FALSE;
+	if (!(cname = JS_ToCString(js, argv[0])))
+		return JS_EXCEPTION;
+	if (!(url = JS_ToCString(js, argv[1]))) {
+		JS_FreeCString(js, cname);
+		return JS_EXCEPTION;
+	}
+	disk = pstore_origin_info(c, okey, sizeof(okey), base, sizeof(base));
+	pthread_mutex_lock(&pstore_lock);
+	if (disk) {
+		pstore_enc(okey, oenc, sizeof(oenc));
+		pstore_enc(cname, cenc, sizeof(cenc));
+		pstore_sha256_hex(url, strlen(url), uh);
+		snprintf(fpath, sizeof(fpath), "%s/caches/%s/%s/%s.bin",
+			base, oenc, cenc, uh);
+		had = (unlink(fpath) == 0);
+	} else {
+		struct mem_cch *mc = mem_cch_find(okey, cname, 0);
+		struct mem_cch_ent **p;
+
+		for (p = mc ? &mc->ents : NULL; p && *p; p = &(*p)->next) {
+			if (!strcmp((*p)->url, url)) {
+				struct mem_cch_ent *e = *p;
+
+				*p = e->next;
+				mem_cch_bytes = mem_cch_bytes > e->blen ? mem_cch_bytes - e->blen : 0;
+				free(e->url);
+				free(e->meta);
+				free(e->body);
+				free(e);
+				had = 1;
+				break;
+			}
+		}
+	}
+	pthread_mutex_unlock(&pstore_lock);
+	JS_FreeCString(js, cname);
+	JS_FreeCString(js, url);
+	return JS_NewBool(js, had);
+}
+
+/* cacheScan(cacheName) -> array of metadata JSON strings (skips large bodies!) */
+static JSValue n_cache_scan(JSContext *js, JSValueConst this, int argc,
+	JSValueConst *argv)
+{
+	struct sctx *c = ctx_of(js);
+	char okey[320], base[512], oenc[128], cenc[128], dir[1500], fpath[1700];
+	char **metas = NULL;
+	size_t n = 0, cap = 0, i;
+	int disk;
+	JSValue a;
+	STR(0, cname);
+
+	(void)this;
+	disk = pstore_origin_info(c, okey, sizeof(okey), base, sizeof(base));
+	pthread_mutex_lock(&pstore_lock);
+	if (disk) {
+		DIR *d;
+		struct dirent *de;
+
+		pstore_enc(okey, oenc, sizeof(oenc));
+		pstore_enc(cname, cenc, sizeof(cenc));
+		snprintf(dir, sizeof(dir), "%s/caches/%s/%s", base, oenc, cenc);
+		if ((d = opendir(dir))) {
+			while ((de = readdir(d))) {
+				size_t nl = strlen(de->d_name);
+				FILE *f;
+				uint32_t hdr[4];
+
+				if (nl < 5 || strcmp(de->d_name + nl - 4, ".bin"))
+					continue;
+				if (snprintf(fpath, sizeof(fpath), "%s/%s", dir, de->d_name) >=
+				    (int)sizeof(fpath))
+					continue;
+				if (!(f = fopen(fpath, "rb")))
+					continue;
+				if (fread(hdr, 1, 16, f) == 16 && hdr[0] == PSTORE_CCH_MAGIC &&
+				    hdr[1] > 0 && hdr[1] < (1u << 20)) {
+					char *m = malloc((size_t)hdr[1] + 1);
+
+					if (m && fread(m, 1, hdr[1], f) == hdr[1]) {
+						m[hdr[1]] = '\0';
+						if (n == cap) {
+							cap = cap ? cap * 2 : 32;
+							metas = realloc(metas, cap * sizeof(*metas));
+						}
+						if (metas)
+							metas[n++] = m;
+						else
+							free(m);
+					} else {
+						free(m);
+					}
+				}
+				fclose(f);
+			}
+			closedir(d);
+		}
+	} else {
+		struct mem_cch *mc = mem_cch_find(okey, cname, 0);
+		struct mem_cch_ent *e;
+
+		for (e = mc ? mc->ents : NULL; e; e = e->next) {
+			if (n == cap) {
+				cap = cap ? cap * 2 : 32;
+				metas = realloc(metas, cap * sizeof(*metas));
+			}
+			if (metas)
+				metas[n++] = strdup(e->meta);
+		}
+	}
+	pthread_mutex_unlock(&pstore_lock);
+	JS_FreeCString(js, cname);
+	a = JS_NewArray(js);
+	for (i = 0; i < n; i++) {
+		JS_SetPropertyUint32(js, a, (uint32_t)i, JS_NewString(js, metas[i]));
+		free(metas[i]);
+	}
+	free(metas);
+	return a;
+}
+
+static JSValue n_cache_names(JSContext *js, JSValueConst this, int argc,
+	JSValueConst *argv)
+{
+	struct sctx *c = ctx_of(js);
+	char okey[320], base[512], oenc[128], dir[1300], npath[1600];
+	char **names = NULL;
+	size_t n = 0, cap = 0, i;
+	int disk;
+	JSValue a;
+
+	(void)this;
+	(void)argc;
+	(void)argv;
+	disk = pstore_origin_info(c, okey, sizeof(okey), base, sizeof(base));
+	pthread_mutex_lock(&pstore_lock);
+	if (disk) {
+		DIR *d;
+		struct dirent *de;
+
+		pstore_enc(okey, oenc, sizeof(oenc));
+		snprintf(dir, sizeof(dir), "%s/caches/%s", base, oenc);
+		if ((d = opendir(dir))) {
+			while ((de = readdir(d))) {
+				uint8_t *buf;
+				size_t len = 0;
+
+				if (de->d_name[0] == '.')
+					continue;
+				if (snprintf(npath, sizeof(npath), "%s/%s/_name.txt",
+				    dir, de->d_name) >= (int)sizeof(npath))
+					continue;
+				if ((buf = pstore_read_file(npath, 4096, &len))) {
+					if (n == cap) {
+						cap = cap ? cap * 2 : 16;
+						names = realloc(names, cap * sizeof(*names));
+					}
+					if (names)
+						names[n++] = (char *)buf;
+					else
+						free(buf);
+				}
+			}
+			closedir(d);
+		}
+	} else {
+		struct mem_cch *mc;
+
+		for (mc = mem_caches; mc; mc = mc->next) {
+			if (!strcmp(mc->origin, okey)) {
+				if (n == cap) {
+					cap = cap ? cap * 2 : 16;
+					names = realloc(names, cap * sizeof(*names));
+				}
+				if (names)
+					names[n++] = strdup(mc->name);
+			}
+		}
+	}
+	pthread_mutex_unlock(&pstore_lock);
+	a = JS_NewArray(js);
+	for (i = 0; i < n; i++) {
+		JS_SetPropertyUint32(js, a, (uint32_t)i, JS_NewString(js, names[i]));
+		free(names[i]);
+	}
+	free(names);
+	return a;
+}
+
+static JSValue n_cache_drop(JSContext *js, JSValueConst this, int argc,
+	JSValueConst *argv)
+{
+	struct sctx *c = ctx_of(js);
+	char okey[320], base[512], oenc[128], cenc[128], dir[1500];
+	int disk, had = 0;
+	STR(0, cname);
+
+	(void)this;
+	disk = pstore_origin_info(c, okey, sizeof(okey), base, sizeof(base));
+	pthread_mutex_lock(&pstore_lock);
+	if (disk) {
+		pstore_enc(okey, oenc, sizeof(oenc));
+		pstore_enc(cname, cenc, sizeof(cenc));
+		snprintf(dir, sizeof(dir), "%s/caches/%s/%s", base, oenc, cenc);
+		had = (access(dir, F_OK) == 0);
+		if (had)
+			pstore_rm_rf(dir, 0);
+	} else {
+		struct mem_cch **p;
+
+		for (p = &mem_caches; *p; p = &(*p)->next) {
+			if (!strcmp((*p)->origin, okey) && !strcmp((*p)->name, cname)) {
+				struct mem_cch *mc = *p;
+				struct mem_cch_ent *e, *nx;
+
+				*p = mc->next;
+				for (e = mc->ents; e; e = nx) {
+					nx = e->next;
+					mem_cch_bytes = mem_cch_bytes > e->blen ?
+						mem_cch_bytes - e->blen : 0;
+					free(e->url);
+					free(e->meta);
+					free(e->body);
+					free(e);
+				}
+				free(mc->origin);
+				free(mc->name);
+				free(mc);
+				had = 1;
+				break;
+			}
+		}
+	}
+	pthread_mutex_unlock(&pstore_lock);
+	JS_FreeCString(js, cname);
+	return JS_NewBool(js, had);
+}
+
+static JSValue n_storage_estimate(JSContext *js, JSValueConst this, int argc,
+	JSValueConst *argv)
+{
+	struct sctx *c = ctx_of(js);
+	char okey[320], base[512], oenc[128], dir[1300];
+	size_t usage = 0, quota = 512u << 20;
+	int disk;
+	JSValue o;
+
+	(void)this;
+	(void)argc;
+	(void)argv;
+	disk = pstore_origin_info(c, okey, sizeof(okey), base, sizeof(base));
+	pthread_mutex_lock(&pstore_lock);
+	if (disk) {
+		pstore_enc(okey, oenc, sizeof(oenc));
+		snprintf(dir, sizeof(dir), "%s/idb/%s", base, oenc);
+		usage += pstore_dir_bytes(dir, 0);
+		snprintf(dir, sizeof(dir), "%s/caches/%s", base, oenc);
+		usage += pstore_dir_bytes(dir, 0);
+	} else {
+		usage = mem_cch_bytes;
+	}
+	pthread_mutex_unlock(&pstore_lock);
+	o = JS_NewObject(js);
+	JS_SetPropertyStr(js, o, "usage", JS_NewFloat64(js, (double)usage));
+	JS_SetPropertyStr(js, o, "quota", JS_NewFloat64(js, (double)quota));
+	return o;
+}
+
+/* Cross-context BroadcastChannel (Main Thread <-> Workers <-> same-origin tabs) */
+static void bcmsg_free_all(struct bcmsg *m)
+{
+	struct bcmsg *nx;
+
+	for (; m; m = nx) {
+		nx = m->next;
+		free(m->chan);
+		free(m);
+	}
+}
+
+static void deliver_bc(struct sctx *c)
+{
+	struct bcmsg *in, *m;
+
+	if (!c || JS_IsUndefined(c->bcevent))
+		return;
+	pthread_mutex_lock(&jobs_lock);
+	in = c->bc_in;
+	c->bc_in = c->bc_tail = NULL;
+	pthread_mutex_unlock(&jobs_lock);
+	for (m = in; m && !(c->self && stopped(c->self)) && !c->closing; m = m->next) {
+		JSValue v = JS_ReadObject(c->js, (const uint8_t *)m->data, m->len,
+			JS_READ_OBJ_REFERENCE);
+		JSValue args[3], res;
+
+		if (JS_IsException(v)) {
+			settle(c, v);
+			continue;
+		}
+		args[0] = JS_NewString(c->js, m->chan);
+		args[1] = JS_NewFloat64(c->js, (double)m->sender_id);
+		args[2] = v;
+		res = JS_Call(c->js, c->bcevent, JS_UNDEFINED, 3, args);
+		JS_FreeValue(c->js, args[0]);
+		JS_FreeValue(c->js, args[1]);
+		JS_FreeValue(c->js, args[2]);
+		settle(c, res);
+	}
+	bcmsg_free_all(in);
+}
+
+static JSValue n_bc_post(JSContext *js, JSValueConst this, int argc,
+	JSValueConst *argv)
+{
+	struct sctx *c = ctx_of(js), *dst;
+	const char *chan;
+	uint32_t sid = 0;
+	uint8_t *b;
+	size_t len = 0;
+	int priv;
+
+	(void)this;
+	if (argc < 3 || !strcmp(c->origin, "null"))
+		return JS_UNDEFINED;
+	if (!(chan = JS_ToCString(js, argv[0])))
+		return JS_EXCEPTION;
+	JS_ToUint32(js, &sid, argv[1]);
+	b = js_ser_val(js, argv[2], &len);
+	if (!b) {
+		JS_FreeCString(js, chan);
+		return JS_EXCEPTION;
+	}
+	priv = (c->host->flags & SOIE_REQ_PRIVATE) != 0;
+	pthread_mutex_lock(&jobs_lock);
+	for (dst = all_ctxs; dst; dst = dst->ctx_next) {
+		struct bcmsg *m;
+
+		if (dst == c)
+			continue;
+		if (((dst->host->flags & SOIE_REQ_PRIVATE) != 0) != priv)
+			continue;
+		if (strcmp(dst->origin, c->origin) != 0)
+			continue;
+		if (dst->self && (dst->self->done || stopped(dst->self)))
+			continue;
+		m = malloc(sizeof(*m) + len);
+		if (!m)
+			continue;
+		m->next = NULL;
+		m->chan = strdup(chan);
+		m->sender_id = sid;
+		m->len = len;
+		if (len)
+			memcpy(m->data, b, len);
+		if (dst->bc_tail)
+			dst->bc_tail->next = m;
+		else
+			dst->bc_in = m;
+		dst->bc_tail = m;
+		if (dst->self)
+			pthread_cond_signal(&dst->self->wake);
+	}
+	pthread_mutex_unlock(&jobs_lock);
+	js_free(js, b);
+	JS_FreeCString(js, chan);
+	return JS_UNDEFINED;
+}
+
 static const JSCFunctionListEntry natives[] = {
 	JS_CFUNC_DEF("type", 1, n_type),
 	JS_CFUNC_DEF("name", 1, n_name),
@@ -4855,6 +6631,25 @@ static const JSCFunctionListEntry natives[] = {
 	JS_CFUNC_DEF("wsOpen", 2, n_ws_open),
 	JS_CFUNC_DEF("wsSend", 3, n_ws_send),
 	JS_CFUNC_DEF("wsClose", 3, n_ws_close),
+	JS_CFUNC_DEF("idbMetaLoad", 1, n_idb_meta_load),
+	JS_CFUNC_DEF("idbMetaSave", 2, n_idb_meta_save),
+	JS_CFUNC_DEF("idbDeleteDb", 1, n_idb_delete_db),
+	JS_CFUNC_DEF("idbListDbs", 0, n_idb_list_dbs),
+	JS_CFUNC_DEF("idbPut", 6, n_idb_put),
+	JS_CFUNC_DEF("idbGet", 3, n_idb_get),
+	JS_CFUNC_DEF("idbDel", 3, n_idb_del),
+	JS_CFUNC_DEF("idbClear", 2, n_idb_clear),
+	JS_CFUNC_DEF("idbCount", 2, n_idb_count),
+	JS_CFUNC_DEF("idbAll", 3, n_idb_all),
+	JS_CFUNC_DEF("cacheOpen", 1, n_cache_open),
+	JS_CFUNC_DEF("cachePut", 4, n_cache_put),
+	JS_CFUNC_DEF("cacheGet", 2, n_cache_get),
+	JS_CFUNC_DEF("cacheDel", 2, n_cache_del),
+	JS_CFUNC_DEF("cacheScan", 1, n_cache_scan),
+	JS_CFUNC_DEF("cacheNames", 0, n_cache_names),
+	JS_CFUNC_DEF("cacheDrop", 1, n_cache_drop),
+	JS_CFUNC_DEF("storageEstimate", 0, n_storage_estimate),
+	JS_CFUNC_DEF("bcPost", 3, n_bc_post),
 };
 
 /* Modules: specifiers are URLs, fetched through the host. */
@@ -4970,6 +6765,7 @@ static struct sctx *ctx_new(soie_node *doc, const char *url,
 	c->wevent = JS_UNDEFINED;
 	c->fmessage = JS_UNDEFINED;
 	c->wsevent = JS_UNDEFINED;
+	c->bcevent = JS_UNDEFINED;
 	c->host = host;
 	c->self = self;
 	c->url = strdup(url);
@@ -5105,6 +6901,11 @@ static struct sctx *ctx_new(soie_node *doc, const char *url,
 	c->wevent = JS_GetPropertyStr(c->js, c->api, "workerEvent");
 	c->fmessage = JS_GetPropertyStr(c->js, c->api, "frameMessage");
 	c->wsevent = JS_GetPropertyStr(c->js, c->api, "wsEvent");
+	c->bcevent = JS_GetPropertyStr(c->js, c->api, "bcEvent");
+	pthread_mutex_lock(&jobs_lock);
+	c->ctx_next = all_ctxs;
+	all_ctxs = c;
+	pthread_mutex_unlock(&jobs_lock);
 	/* the document object */
 	if (doc) {
 		JSValue set = JS_GetPropertyStr(c->js, c->api, "setDocument");
@@ -5190,12 +6991,23 @@ static void stop(void *ctx)
 	JS_FreeValue(c->js, c->wevent);
 	JS_FreeValue(c->js, c->fmessage);
 	JS_FreeValue(c->js, c->wsevent);
+	JS_FreeValue(c->js, c->bcevent);
 	JS_FreeValue(c->js, c->api);
 	/* requests still out: abandoned, their threads free them */
 	{
 		struct job *j, *next;
 
 		pthread_mutex_lock(&jobs_lock);
+		{
+			struct sctx **cp;
+			for (cp = &all_ctxs; *cp; cp = &(*cp)->ctx_next)
+				if (*cp == c) {
+					*cp = c->ctx_next;
+					break;
+				}
+			bcmsg_free_all(c->bc_in);
+			c->bc_in = c->bc_tail = NULL;
+		}
 		for (j = all_jobs; j; j = j->anext)
 			if (j->c == c)
 				j->c = NULL;
@@ -5372,6 +7184,7 @@ static int tick(void *ctx)
 	deliver(c);
 	deliver_workers(c);
 	deliver_wports(c);
+	deliver_bc(c);
 	settle(c, JS_Call(c->js, c->tick, JS_UNDEFINED, 0, NULL));
 	/* then the rendering step, its own microtasks after it */
 	c->deadline = now_ms() + RUN_MS;

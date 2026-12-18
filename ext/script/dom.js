@@ -9223,6 +9223,11 @@ const navigator = Object.create(Navigator.prototype, {
 	vibrate: { value: () => false, writable: true, configurable: true },
 	registerProtocolHandler: { value: () => {}, writable: true,
 		configurable: true },
+	storage: { value: {
+		estimate: () => Promise.resolve(api.storageEstimate ? api.storageEstimate() : { usage: 0, quota: 536870912 }),
+		persisted: () => Promise.resolve(true),
+		persist: () => Promise.resolve(true),
+	}, enumerable: true },
 	mediaCapabilities: { value: {
 		/* what MediaSource takes plays well: the media extension
 		 * refuses what a small machine does not */
@@ -11020,645 +11025,833 @@ item(i) { return (i >= 0 && i < this.length) ? this[i] : null; }
 }
 
 const _bcChannels = new Map();
+let _bcNextId = 0;
 class BroadcastChannel extends EventTarget {
-constructor(name) {
-super();
-this.name = String(name);
-this._closed = false;
-let set = _bcChannels.get(this.name);
-if (!set) {
-set = new Set();
-_bcChannels.set(this.name, set);
-}
-set.add(this);
-}
-postMessage(data) {
-if (this._closed)
-throw new DOMException('BroadcastChannel is closed', 'InvalidStateError');
-const set = _bcChannels.get(this.name);
-if (!set) return;
-for (const peer of set) {
-if (peer === this || peer._closed) continue;
-addTimer(() => {
-if (peer._closed) return;
-dispatch(peer, new MessageEvent('message', {
-data,
-origin: (typeof location !== 'undefined' && location.origin) || '',
-}));
-}, 0, [], false);
-}
-}
-close() {
-if (this._closed) return;
-this._closed = true;
-const set = _bcChannels.get(this.name);
-if (set) {
-set.delete(this);
-if (!set.size) _bcChannels.delete(this.name);
-}
-}
+	constructor(name) {
+		super();
+		this.name = String(name);
+		this._id = ++_bcNextId;
+		this._closed = false;
+		let set = _bcChannels.get(this.name);
+		if (!set) {
+			set = new Set();
+			_bcChannels.set(this.name, set);
+		}
+		set.add(this);
+	}
+	postMessage(data) {
+		if (this._closed)
+			throw new DOMException('BroadcastChannel is closed', 'InvalidStateError');
+		const enc = encodeTransferData(data, null);
+		const set = _bcChannels.get(this.name);
+		if (set && set.size > 1) {
+			const cloned = decodeTransferData(api.cloneValue(enc), null);
+			const orig = (typeof location !== 'undefined' && location.origin) || '';
+			for (const peer of set) {
+				if (peer === this || peer._closed) continue;
+				addTimer(() => {
+					if (peer._closed) return;
+					dispatch(peer, new MessageEvent('message', { data: cloned, origin: orig }));
+				}, 0, [], false);
+			}
+		}
+		if (api.bcPost) {
+			try { api.bcPost(this.name, this._id, enc); } catch (_) {}
+		}
+	}
+	close() {
+		if (this._closed) return;
+		this._closed = true;
+		const set = _bcChannels.get(this.name);
+		if (set) {
+			set.delete(this);
+			if (!set.size) _bcChannels.delete(this.name);
+		}
+	}
 }
 _bindOn(BroadcastChannel.prototype, ['message', 'messageerror']);
+api.bcEvent = function (chan, senderId, raw) {
+	const set = _bcChannels.get(String(chan));
+	if (!set || !set.size) return;
+	const data = decodeTransferData(raw, null);
+	const orig = (typeof location !== 'undefined' && location.origin) || '';
+	for (const peer of Array.from(set)) {
+		if (peer._closed) continue;
+		dispatch(peer, new MessageEvent('message', { data, origin: orig }));
+	}
+};
 
-/* In-memory async IndexedDB */
-const _idbDbs = new Map();
+/* Persistent & cross-worker IndexedDB backed by C pstore */
 function _idbClone(v) {
-if (v === undefined || v === null || typeof v !== 'object') return v;
-try { return decodeTransferData(api.cloneValue(encodeTransferData(v, null)), null); } catch (_) {}
-if (v instanceof Date) return new Date(v.getTime());
-if (v instanceof Uint8Array) return new Uint8Array(v);
-if (v instanceof ArrayBuffer) return v.slice(0);
-if (ArrayBuffer.isView(v)) return new v.constructor(v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength));
-if (Array.isArray(v)) return v.map(_idbClone);
-const o = {};
-for (const k of Object.keys(v)) o[k] = _idbClone(v[k]);
-return o;
+	if (v === undefined || v === null || typeof v !== 'object') return v;
+	try { return decodeTransferData(api.cloneValue(encodeTransferData(v, null)), null); } catch (_) {}
+	if (v instanceof Date) return new Date(v.getTime());
+	if (v instanceof Uint8Array) return new Uint8Array(v);
+	if (v instanceof ArrayBuffer) return v.slice(0);
+	if (ArrayBuffer.isView(v)) return new v.constructor(v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength));
+	if (Array.isArray(v)) return v.map(_idbClone);
+	const o = {};
+	for (const k of Object.keys(v)) o[k] = _idbClone(v[k]);
+	return o;
+}
+function _idbKeyType(k) {
+	if (typeof k === 'number') return 0;
+	if (k instanceof Date) return 1;
+	if (typeof k === 'string') return 2;
+	if (k instanceof ArrayBuffer || ArrayBuffer.isView(k)) return 3;
+	if (Array.isArray(k)) return 4;
+	return 5;
+}
+function _idbBytesOf(k) {
+	if (k instanceof Uint8Array) return k;
+	if (k instanceof ArrayBuffer) return new Uint8Array(k);
+	if (ArrayBuffer.isView(k)) return new Uint8Array(k.buffer, k.byteOffset, k.byteLength);
+	return null;
 }
 function _idbKey(k) {
-if (Array.isArray(k)) return 'a:' + JSON.stringify(k.map(_idbKey));
-if (k instanceof Date) return 'd:' + k.getTime();
-return typeof k + ':' + String(k);
+	if (Array.isArray(k)) return 'a:' + JSON.stringify(k.map(_idbKey));
+	if (k instanceof Date) return 'd:' + k.getTime();
+	const b = _idbBytesOf(k);
+	if (b) {
+		let h = 'b:';
+		for (let i = 0; i < b.length; i++) h += b[i].toString(16).padStart(2, '0');
+		return h;
+	}
+	return typeof k + ':' + String(k);
 }
 function _idbCmp(a, b) {
-if (typeof a === 'number' && typeof b === 'number') return a < b ? -1 : a > b ? 1 : 0;
-if (typeof a === 'string' && typeof b === 'string') return a < b ? -1 : a > b ? 1 : 0;
-const ka = _idbKey(a), kb = _idbKey(b);
-return ka < kb ? -1 : ka > kb ? 1 : 0;
+	const ta = _idbKeyType(a), tb = _idbKeyType(b);
+	if (ta !== tb) return ta < tb ? -1 : 1;
+	if (ta === 0) return a < b ? -1 : a > b ? 1 : 0;
+	if (ta === 1) { const da = a.getTime(), db = b.getTime(); return da < db ? -1 : da > db ? 1 : 0; }
+	if (ta === 2) return a < b ? -1 : a > b ? 1 : 0;
+	if (ta === 3) {
+		const ba = _idbBytesOf(a), bb = _idbBytesOf(b);
+		const n = Math.min(ba.length, bb.length);
+		for (let i = 0; i < n; i++) if (ba[i] !== bb[i]) return ba[i] < bb[i] ? -1 : 1;
+		return ba.length < bb.length ? -1 : ba.length > bb.length ? 1 : 0;
+	}
+	if (ta === 4) {
+		const n = Math.min(a.length, b.length);
+		for (let i = 0; i < n; i++) { const c = _idbCmp(a[i], b[i]); if (c !== 0) return c; }
+		return a.length < b.length ? -1 : a.length > b.length ? 1 : 0;
+	}
+	const ka = _idbKey(a), kb = _idbKey(b);
+	return ka < kb ? -1 : ka > kb ? 1 : 0;
 }
 function _idbInRange(k, r) {
-if (!r) return true;
-if (!(r instanceof IDBKeyRange)) return _idbCmp(k, r) === 0;
-if (r.lower !== undefined) {
-const c = _idbCmp(k, r.lower);
-if (c < 0 || (c === 0 && r.lowerOpen)) return false;
+	if (r === undefined || r === null) return true;
+	if (!(r instanceof IDBKeyRange)) return _idbCmp(k, r) === 0;
+	if (r.lower !== undefined) {
+		const c = _idbCmp(k, r.lower);
+		if (c < 0 || (c === 0 && r.lowerOpen)) return false;
+	}
+	if (r.upper !== undefined) {
+		const c = _idbCmp(k, r.upper);
+		if (c > 0 || (c === 0 && r.upperOpen)) return false;
+	}
+	return true;
 }
-if (r.upper !== undefined) {
-const c = _idbCmp(k, r.upper);
-if (c > 0 || (c === 0 && r.upperOpen)) return false;
-}
-return true;
+function _idbReadPath(val, kp) {
+	if (kp === null || kp === undefined || kp === '') return undefined;
+	if (Array.isArray(kp)) {
+		const out = [];
+		for (const p of kp) {
+			const v = _idbReadPath(val, p);
+			if (v === undefined) return undefined;
+			out.push(v);
+		}
+		return out;
+	}
+	if (!val || typeof val !== 'object') return undefined;
+	let cur = val;
+	for (const p of String(kp).split('.')) {
+		if (!cur || typeof cur !== 'object') return undefined;
+		cur = cur[p];
+	}
+	return cur;
 }
 
 class IDBKeyRange {
-constructor(lower, upper, lowerOpen, upperOpen) {
-this.lower = lower;
-this.upper = upper;
-this.lowerOpen = !!lowerOpen;
-this.upperOpen = !!upperOpen;
-}
-includes(k) { return _idbInRange(k, this); }
-static only(v) { return new IDBKeyRange(v, v, false, false); }
-static lowerBound(v, open) { return new IDBKeyRange(v, undefined, !!open, true); }
-static upperBound(v, open) { return new IDBKeyRange(undefined, v, true, !!open); }
-static bound(l, u, lo, uo) { return new IDBKeyRange(l, u, !!lo, !!uo); }
+	constructor(lower, upper, lowerOpen, upperOpen) {
+		this.lower = lower;
+		this.upper = upper;
+		this.lowerOpen = !!lowerOpen;
+		this.upperOpen = !!upperOpen;
+	}
+	includes(k) { return _idbInRange(k, this); }
+	static only(v) { return new IDBKeyRange(v, v, false, false); }
+	static lowerBound(v, open) { return new IDBKeyRange(v, undefined, !!open, true); }
+	static upperBound(v, open) { return new IDBKeyRange(undefined, v, true, !!open); }
+	static bound(l, u, lo, uo) { return new IDBKeyRange(l, u, !!lo, !!uo); }
 }
 
 class IDBRequest extends EventTarget {
-constructor(source, tx) {
-super();
-this.source = source || null;
-this.transaction = tx || null;
-this.result = undefined;
-this.error = null;
-this.readyState = 'pending';
-}
-_resolve(val) {
-this.result = val;
-this.readyState = 'done';
-addTimer(() => dispatch(this, new Event('success')), 0, [], false);
-}
-_reject(err) {
-this.error = err instanceof Error ? err : new DOMException(String(err || 'IDBError'), 'AbortError');
-this.readyState = 'done';
-addTimer(() => dispatch(this, new Event('error')), 0, [], false);
-}
+	constructor(source, tx) {
+		super();
+		this.source = source || null;
+		this.transaction = tx || null;
+		this.result = undefined;
+		this.error = null;
+		this.readyState = 'pending';
+	}
+	_resolve(val) {
+		this.result = val;
+		this.readyState = 'done';
+		addTimer(() => dispatch(this, new Event('success')), 0, [], false);
+	}
+	_reject(err) {
+		this.error = err instanceof Error ? err : new DOMException(String(err || 'IDBError'), 'AbortError');
+		this.readyState = 'done';
+		addTimer(() => dispatch(this, new Event('error')), 0, [], false);
+	}
 }
 _bindOn(IDBRequest.prototype, ['success', 'error']);
 
 class IDBOpenDBRequest extends IDBRequest {
-constructor(db) {
-super(null, null);
-this._db = db;
-}
+	constructor(db) {
+		super(null, null);
+		this._db = db;
+	}
 }
 _bindOn(IDBOpenDBRequest.prototype, ['upgradeneeded', 'blocked']);
 
+function _idbSerializeMeta(db) {
+	const stores = {};
+	for (const [name, rec] of db._stores.entries()) {
+		const idxs = [];
+		for (const idx of rec.indexes.values())
+			idxs.push({ name: idx.name, keyPath: idx.keyPath, opts: idx.opts || {} });
+		stores[name] = {
+			name: rec.name,
+			keyPath: rec.keyPath,
+			autoIncrement: !!rec.autoIncrement,
+			seq: rec.seq || 0,
+			indexes: idxs,
+		};
+	}
+	return JSON.stringify({ name: db.name, version: db.version, stores });
+}
+function _idbSaveMeta(db) {
+	if (api.idbMetaSave)
+		api.idbMetaSave(db.name, _idbSerializeMeta(db));
+}
+function _idbLoadSchema(name) {
+	if (!api.idbMetaLoad) return null;
+	const raw = api.idbMetaLoad(name);
+	if (!raw) return null;
+	try { return JSON.parse(raw); } catch (_) { return null; }
+}
+
 class IDBObjectStore {
-constructor(name, tx, storeRec) {
-this.name = String(name);
-this.transaction = tx;
-this._rec = storeRec;
-this.keyPath = storeRec.keyPath;
-this.autoIncrement = !!storeRec.autoIncrement;
-this.indexNames = new DOMStringList(...Array.from(storeRec.indexes.keys()));
-}
-_extractKey(val, key) {
-if (key !== undefined && key !== null) return key;
-if (this.keyPath && val && typeof val === 'object') {
-let cur = val;
-for (const p of String(this.keyPath).split('.')) {
-if (!cur || typeof cur !== 'object') return undefined;
-cur = cur[p];
-}
-return cur;
-}
-if (this.autoIncrement) return ++this._rec.seq;
-return undefined;
-}
-_setKey(val, key) {
-if (this.keyPath && val && typeof val === 'object' && !ArrayBuffer.isView(val) && !(val instanceof ArrayBuffer)) {
-const parts = String(this.keyPath).split('.');
-let cur = val;
-for (let i = 0; i < parts.length - 1; i++) {
-if (!cur[parts[i]] || typeof cur[parts[i]] !== 'object') cur[parts[i]] = {};
-cur = cur[parts[i]];
-}
-cur[parts[parts.length - 1]] = key;
-}
-}
-_req(fn) {
-const req = new IDBRequest(this, this.transaction);
-this.transaction._pending++;
-addTimer(() => {
-try { req._resolve(fn()); } catch (e) { req._reject(e); }
-this.transaction._finishOne();
-}, 0, [], false);
-return req;
-}
-put(val, key) {
-return this._req(() => {
-let k = this._extractKey(val, key);
-if (k === undefined && this.autoIncrement) k = ++this._rec.seq;
-if (k === undefined) throw new DOMException('DataError', 'DataError');
-this._setKey(val, k);
-this._rec.entries.set(_idbKey(k), { key: _idbClone(k), value: _idbClone(val) });
-return _idbClone(k);
-});
-}
-add(val, key) {
-return this._req(() => {
-let k = this._extractKey(val, key);
-if (k === undefined && this.autoIncrement) k = ++this._rec.seq;
-if (k === undefined) throw new DOMException('DataError', 'DataError');
-const kk = _idbKey(k);
-if (this._rec.entries.has(kk)) throw new DOMException('Key already exists', 'ConstraintError');
-this._setKey(val, k);
-this._rec.entries.set(kk, { key: _idbClone(k), value: _idbClone(val) });
-return _idbClone(k);
-});
-}
-get(query) {
-return this._req(() => {
-if (query instanceof IDBKeyRange) {
-for (const ent of this._rec.entries.values())
-if (_idbInRange(ent.key, query)) return _idbClone(ent.value);
-return undefined;
-}
-const hit = this._rec.entries.get(_idbKey(query));
-return hit ? _idbClone(hit.value) : undefined;
-});
-}
-getKey(query) {
-return this._req(() => {
-if (query instanceof IDBKeyRange) {
-for (const ent of this._rec.entries.values())
-if (_idbInRange(ent.key, query)) return _idbClone(ent.key);
-return undefined;
-}
-const hit = this._rec.entries.get(_idbKey(query));
-return hit ? _idbClone(hit.key) : undefined;
-});
-}
-getAll(query, count) {
-return this._req(() => {
-const out = [];
-for (const ent of this._rec.entries.values()) {
-if (query !== undefined && query !== null && !_idbInRange(ent.key, query)) continue;
-out.push(_idbClone(ent.value));
-if (count && out.length >= count) break;
-}
-return out;
-});
-}
-getAllKeys(query, count) {
-return this._req(() => {
-const out = [];
-for (const ent of this._rec.entries.values()) {
-if (query !== undefined && query !== null && !_idbInRange(ent.key, query)) continue;
-out.push(_idbClone(ent.key));
-if (count && out.length >= count) break;
-}
-return out;
-});
-}
-delete(query) {
-return this._req(() => {
-if (query instanceof IDBKeyRange) {
-for (const [kk, ent] of Array.from(this._rec.entries.entries()))
-if (_idbInRange(ent.key, query)) this._rec.entries.delete(kk);
-} else {
-this._rec.entries.delete(_idbKey(query));
-}
-return undefined;
-});
-}
-clear() { return this._req(() => { this._rec.entries.clear(); return undefined; }); }
-count(query) {
-return this._req(() => {
-if (query === undefined || query === null) return this._rec.entries.size;
-let c = 0;
-for (const ent of this._rec.entries.values()) if (_idbInRange(ent.key, query)) c++;
-return c;
-});
-}
-openCursor(query, direction) {
-const req = new IDBRequest(this, this.transaction);
-const dir = direction || 'next';
-const items = [];
-for (const ent of this._rec.entries.values()) {
-if (query !== undefined && query !== null && !_idbInRange(ent.key, query)) continue;
-items.push(ent);
-}
-items.sort((a, b) => _idbCmp(a.key, b.key));
-if (dir === 'prev' || dir === 'prevunique') items.reverse();
-let pos = 0;
-const store = this;
-this.transaction._pending++;
-const step = () => {
-if (pos >= items.length) {
-req.result = null;
-req.readyState = 'done';
-dispatch(req, new Event('success'));
-store.transaction._finishOne();
-return;
-}
-const ent = items[pos];
-req.result = {
-source: store,
-direction: dir,
-key: _idbClone(ent.key),
-primaryKey: _idbClone(ent.key),
-value: _idbClone(ent.value),
-continue() { pos++; addTimer(step, 0, [], false); },
-advance(n) { pos += Math.max(1, n | 0); addTimer(step, 0, [], false); },
-delete() { return store.delete(ent.key); },
-update(v) { return store.put(v, ent.key); },
-};
-req.readyState = 'done';
-dispatch(req, new Event('success'));
-};
-addTimer(step, 0, [], false);
-return req;
-}
-openKeyCursor(query, direction) { return this.openCursor(query, direction); }
-createIndex(name, keyPath, opts) {
-const n = String(name);
-this._rec.indexes.set(n, { name: n, keyPath, opts: opts || {} });
-this.indexNames = new DOMStringList(...Array.from(this._rec.indexes.keys()));
-return { name: n, keyPath };
-}
-index(name) {
-const idx = this._rec.indexes.get(String(name));
-if (!idx) throw new DOMException('NotFoundError', 'NotFoundError');
-const rec = this._rec, kp = idx.keyPath;
-const readField = (v) => {
-if (!kp || !v || typeof v !== 'object') return undefined;
-let cur = v;
-for (const p of String(kp).split('.')) {
-if (!cur || typeof cur !== 'object') return undefined;
-cur = cur[p];
-}
-return cur;
-};
-return {
-name: idx.name,
-keyPath: kp,
-get: (k) => this._req(() => {
-for (const ent of rec.entries.values())
-if (_idbInRange(readField(ent.value), k)) return _idbClone(ent.value);
-return undefined;
-}),
-getAll: (k, cnt) => this._req(() => {
-const out = [];
-for (const ent of rec.entries.values()) {
-if (k === undefined || k === null || _idbInRange(readField(ent.value), k)) {
-out.push(_idbClone(ent.value));
-if (cnt && out.length >= cnt) break;
-}
-}
-return out;
-}),
-};
-}
+	constructor(name, tx, storeRec) {
+		this.name = String(name);
+		this.transaction = tx;
+		this._db = tx.db;
+		this._rec = storeRec;
+		this.keyPath = storeRec.keyPath;
+		this.autoIncrement = !!storeRec.autoIncrement;
+		this.indexNames = new DOMStringList(...Array.from(storeRec.indexes.keys()));
+	}
+	_nextSeq() {
+		const meta = _idbLoadSchema(this._db.name);
+		if (meta && meta.stores && meta.stores[this.name] && meta.stores[this.name].seq > this._rec.seq)
+			this._rec.seq = meta.stores[this.name].seq;
+		this._rec.seq = (this._rec.seq || 0) + 1;
+		_idbSaveMeta(this._db);
+		return this._rec.seq;
+	}
+	_extractKey(val, key) {
+		if (key !== undefined && key !== null) return key;
+		if (this.keyPath !== null && this.keyPath !== undefined) {
+			const v = _idbReadPath(val, this.keyPath);
+			if (v !== undefined) return v;
+		}
+		if (this.autoIncrement) return this._nextSeq();
+		return undefined;
+	}
+	_setKey(val, key) {
+		if (typeof this.keyPath === 'string' && this.keyPath && val && typeof val === 'object' &&
+		    !ArrayBuffer.isView(val) && !(val instanceof ArrayBuffer)) {
+			const parts = this.keyPath.split('.');
+			let cur = val;
+			for (let i = 0; i < parts.length - 1; i++) {
+				if (!cur[parts[i]] || typeof cur[parts[i]] !== 'object') cur[parts[i]] = {};
+				cur = cur[parts[i]];
+			}
+			cur[parts[parts.length - 1]] = key;
+		}
+	}
+	_req(fn) {
+		const req = new IDBRequest(this, this.transaction);
+		this.transaction._pending++;
+		addTimer(() => {
+			try { req._resolve(fn()); } catch (e) { req._reject(e); }
+			this.transaction._finishOne();
+		}, 0, [], false);
+		return req;
+	}
+	_allRows(keysOnly) {
+		const raw = api.idbAll(this._db.name, this.name, !!keysOnly);
+		const out = [];
+		for (const r of raw) {
+			const k = decodeTransferData(r[1], null);
+			const v = keysOnly ? undefined : decodeTransferData(r[2], null);
+			out.push({ nkey: r[0], key: k, value: v });
+		}
+		out.sort((a, b) => _idbCmp(a.key, b.key));
+		return out;
+	}
+	_putCore(val, key, overwrite) {
+		let k = this._extractKey(val, key);
+		if (k === undefined && this.autoIncrement) k = this._nextSeq();
+		if (k === undefined || k === null) throw new DOMException('DataError', 'DataError');
+		if (typeof k === 'number' && this.autoIncrement && k > (this._rec.seq || 0)) {
+			this._rec.seq = Math.floor(k);
+			_idbSaveMeta(this._db);
+		}
+		this._setKey(val, k);
+		const nk = _idbKey(k);
+		const kEnc = encodeTransferData(k, null);
+		const vEnc = encodeTransferData(val, null);
+		const rc = api.idbPut(this._db.name, this.name, nk, kEnc, vEnc, overwrite);
+		if (rc === 0) throw new DOMException('Key already exists', 'ConstraintError');
+		if (rc < 0) throw new DOMException('DataCloneError', 'DataCloneError');
+		return _idbClone(k);
+	}
+	put(val, key) { return this._req(() => this._putCore(val, key, true)); }
+	add(val, key) { return this._req(() => this._putCore(val, key, false)); }
+	get(query) {
+		return this._req(() => {
+			if (query === undefined || query === null) return undefined;
+			if (!(query instanceof IDBKeyRange)) {
+				const hit = api.idbGet(this._db.name, this.name, _idbKey(query));
+				return hit ? decodeTransferData(hit[1], null) : undefined;
+			}
+			for (const ent of this._allRows(false))
+				if (_idbInRange(ent.key, query)) return ent.value;
+			return undefined;
+		});
+	}
+	getKey(query) {
+		return this._req(() => {
+			if (query === undefined || query === null) return undefined;
+			if (!(query instanceof IDBKeyRange)) {
+				const hit = api.idbGet(this._db.name, this.name, _idbKey(query));
+				return hit ? decodeTransferData(hit[0], null) : undefined;
+			}
+			for (const ent of this._allRows(true))
+				if (_idbInRange(ent.key, query)) return ent.key;
+			return undefined;
+		});
+	}
+	getAll(query, count) {
+		return this._req(() => {
+			const out = [];
+			for (const ent of this._allRows(false)) {
+				if (query !== undefined && query !== null && !_idbInRange(ent.key, query)) continue;
+				out.push(ent.value);
+				if (count && out.length >= count) break;
+			}
+			return out;
+		});
+	}
+	getAllKeys(query, count) {
+		return this._req(() => {
+			const out = [];
+			for (const ent of this._allRows(true)) {
+				if (query !== undefined && query !== null && !_idbInRange(ent.key, query)) continue;
+				out.push(ent.key);
+				if (count && out.length >= count) break;
+			}
+			return out;
+		});
+	}
+	delete(query) {
+		return this._req(() => {
+			if (query === undefined || query === null) return undefined;
+			if (!(query instanceof IDBKeyRange)) {
+				api.idbDel(this._db.name, this.name, _idbKey(query));
+				return undefined;
+			}
+			for (const ent of this._allRows(true))
+				if (_idbInRange(ent.key, query))
+					api.idbDel(this._db.name, this.name, ent.nkey);
+			return undefined;
+		});
+	}
+	clear() {
+		return this._req(() => {
+			api.idbClear(this._db.name, this.name);
+			return undefined;
+		});
+	}
+	count(query) {
+		return this._req(() => {
+			if (query === undefined || query === null)
+				return api.idbCount(this._db.name, this.name);
+			let c = 0;
+			for (const ent of this._allRows(true))
+				if (_idbInRange(ent.key, query)) c++;
+			return c;
+		});
+	}
+	_runCursor(items, direction, keysOnly, source) {
+		const req = new IDBRequest(source, this.transaction);
+		const dir = direction || 'next';
+		if (dir === 'prev' || dir === 'prevunique') items.reverse();
+		const unique = (dir === 'nextunique' || dir === 'prevunique');
+		const filtered = [];
+		let lastKey = null, hasLast = false;
+		for (const it of items) {
+			if (unique && hasLast && _idbCmp(it.key, lastKey) === 0) continue;
+			filtered.push(it);
+			lastKey = it.key;
+			hasLast = true;
+		}
+		let pos = 0;
+		const store = this;
+		this.transaction._pending++;
+		const step = () => {
+			if (pos >= filtered.length) {
+				req.result = null;
+				req.readyState = 'done';
+				dispatch(req, new Event('success'));
+				store.transaction._finishOne();
+				return;
+			}
+			const ent = filtered[pos];
+			const cur = {
+				source,
+				direction: dir,
+				key: ent.key,
+				primaryKey: ent.primaryKey !== undefined ? ent.primaryKey : ent.key,
+				continue(k) {
+					pos++;
+					if (k !== undefined) {
+						const rev = (dir === 'prev' || dir === 'prevunique');
+						while (pos < filtered.length &&
+						       (rev ? _idbCmp(filtered[pos].key, k) > 0 : _idbCmp(filtered[pos].key, k) < 0))
+							pos++;
+					}
+					addTimer(step, 0, [], false);
+				},
+				advance(n) { pos += Math.max(1, n | 0); addTimer(step, 0, [], false); },
+				delete() { return store.delete(cur.primaryKey); },
+				update(v) { return store.put(v, cur.primaryKey); },
+			};
+			if (!keysOnly) cur.value = ent.value;
+			req.result = cur;
+			req.readyState = 'done';
+			dispatch(req, new Event('success'));
+		};
+		addTimer(step, 0, [], false);
+		return req;
+	}
+	openCursor(query, direction) {
+		const items = this._allRows(false).filter((e) =>
+			query === undefined || query === null || _idbInRange(e.key, query));
+		return this._runCursor(items, direction, false, this);
+	}
+	openKeyCursor(query, direction) {
+		const items = this._allRows(true).filter((e) =>
+			query === undefined || query === null || _idbInRange(e.key, query));
+		return this._runCursor(items, direction, true, this);
+	}
+	createIndex(name, keyPath, opts) {
+		const n = String(name);
+		this._rec.indexes.set(n, { name: n, keyPath, opts: opts || {} });
+		this.indexNames = new DOMStringList(...Array.from(this._rec.indexes.keys()));
+		_idbSaveMeta(this._db);
+		return this.index(n);
+	}
+	deleteIndex(name) {
+		this._rec.indexes.delete(String(name));
+		this.indexNames = new DOMStringList(...Array.from(this._rec.indexes.keys()));
+		_idbSaveMeta(this._db);
+	}
+	index(name) {
+		const idx = this._rec.indexes.get(String(name));
+		if (!idx) throw new DOMException('NotFoundError', 'NotFoundError');
+		const store = this, kp = idx.keyPath, multi = !!(idx.opts && idx.opts.multiEntry);
+		const scan = (query) => {
+			const out = [];
+			for (const ent of store._allRows(false)) {
+				const fv = _idbReadPath(ent.value, kp);
+				if (fv === undefined) continue;
+				const ks = (multi && Array.isArray(fv)) ? fv : [fv];
+				for (const ik of ks) {
+					if (ik === undefined) continue;
+					if (query !== undefined && query !== null && !_idbInRange(ik, query)) continue;
+					out.push({ key: ik, primaryKey: ent.key, value: ent.value });
+				}
+			}
+			out.sort((a, b) => _idbCmp(a.key, b.key) || _idbCmp(a.primaryKey, b.primaryKey));
+			return out;
+		};
+		const apiIdx = {
+			name: idx.name,
+			objectStore: store,
+			keyPath: kp,
+			multiEntry: multi,
+			unique: !!(idx.opts && idx.opts.unique),
+			get: (k) => store._req(() => { const r = scan(k); return r.length ? r[0].value : undefined; }),
+			getKey: (k) => store._req(() => { const r = scan(k); return r.length ? r[0].primaryKey : undefined; }),
+			getAll: (k, cnt) => store._req(() => { const r = scan(k).map((x) => x.value); return cnt ? r.slice(0, cnt) : r; }),
+			getAllKeys: (k, cnt) => store._req(() => { const r = scan(k).map((x) => x.primaryKey); return cnt ? r.slice(0, cnt) : r; }),
+			count: (k) => store._req(() => scan(k).length),
+			openCursor: (k, dir) => store._runCursor(scan(k), dir, false, apiIdx),
+			openKeyCursor: (k, dir) => store._runCursor(scan(k), dir, true, apiIdx),
+		};
+		return apiIdx;
+	}
 }
 
 class IDBTransaction extends EventTarget {
-constructor(db, names, mode) {
-super();
-this.db = db;
-this.mode = mode || 'readonly';
-this.objectStoreNames = new DOMStringList(...(Array.isArray(names) ? names : [names]).map(String));
-this.error = null;
-this._pending = 0;
-this._doneScheduled = false;
-}
-objectStore(name) {
-const s = String(name);
-const rec = this.db._stores.get(s);
-if (!rec) throw new DOMException('NotFoundError', 'NotFoundError');
-return new IDBObjectStore(s, this, rec);
-}
-abort() { addTimer(() => dispatch(this, new Event('abort')), 0, [], false); }
-_finishOne() {
-if (this._pending > 0) this._pending--;
-if (this._pending === 0 && !this._doneScheduled) {
-this._doneScheduled = true;
-addTimer(() => dispatch(this, new Event('complete')), 0, [], false);
-}
-}
+	constructor(db, names, mode) {
+		super();
+		this.db = db;
+		this.mode = mode || 'readonly';
+		this.objectStoreNames = new DOMStringList(...(Array.isArray(names) ? names : [names]).map(String));
+		this.error = null;
+		this._pending = 0;
+		this._doneScheduled = false;
+		this._aborted = false;
+		this._onDone = null;
+		addTimer(() => {
+			if (!this._aborted && this._pending === 0 && !this._doneScheduled)
+				this._complete();
+		}, 0, [], false);
+	}
+	objectStore(name) {
+		const s = String(name);
+		const rec = this.db._stores.get(s);
+		if (!rec) throw new DOMException('NotFoundError', 'NotFoundError');
+		return new IDBObjectStore(s, this, rec);
+	}
+	commit() {}
+	abort() {
+		if (this._aborted || this._doneScheduled) return;
+		this._aborted = true;
+		this._doneScheduled = true;
+		addTimer(() => {
+			dispatch(this, new Event('abort'));
+			if (this._onDone) this._onDone();
+		}, 0, [], false);
+	}
+	_complete() {
+		this._doneScheduled = true;
+		addTimer(() => {
+			dispatch(this, new Event('complete'));
+			if (this._onDone) this._onDone();
+		}, 0, [], false);
+	}
+	_finishOne() {
+		if (this._pending > 0) this._pending--;
+		if (this._pending === 0 && !this._doneScheduled && !this._aborted)
+			this._complete();
+	}
 }
 _bindOn(IDBTransaction.prototype, ['complete', 'error', 'abort']);
 
 class IDBDatabase extends EventTarget {
-constructor(name, version) {
-super();
-this.name = String(name);
-this.version = version || 1;
-this._stores = new Map();
-this.objectStoreNames = new DOMStringList();
-}
-_syncNames() {
-this.objectStoreNames = new DOMStringList(...Array.from(this._stores.keys()));
-}
-createObjectStore(name, opts) {
-const n = String(name);
-let rec = this._stores.get(n);
-if (!rec) {
-rec = {
-name: n,
-keyPath: opts && opts.keyPath !== undefined ? opts.keyPath : null,
-autoIncrement: !!(opts && opts.autoIncrement),
-entries: new Map(),
-indexes: new Map(),
-seq: 0,
-};
-this._stores.set(n, rec);
-this._syncNames();
-}
-return new IDBObjectStore(n, this._upgradeTx || new IDBTransaction(this, [n], 'versionchange'), rec);
-}
-deleteObjectStore(name) { this._stores.delete(String(name)); this._syncNames(); }
-transaction(storeNames, mode) { return new IDBTransaction(this, storeNames, mode || 'readonly'); }
-close() {}
+	constructor(name, version) {
+		super();
+		this.name = String(name);
+		this.version = version || 1;
+		this._stores = new Map();
+		this.objectStoreNames = new DOMStringList();
+	}
+	_loadFromSchema(schema) {
+		this._stores.clear();
+		if (schema && schema.stores) {
+			for (const [sn, sr] of Object.entries(schema.stores)) {
+				const idxMap = new Map();
+				if (Array.isArray(sr.indexes)) {
+					for (const ix of sr.indexes)
+						idxMap.set(ix.name, { name: ix.name, keyPath: ix.keyPath, opts: ix.opts || {} });
+				}
+				this._stores.set(sn, {
+					name: sn,
+					keyPath: sr.keyPath !== undefined ? sr.keyPath : null,
+					autoIncrement: !!sr.autoIncrement,
+					seq: sr.seq || 0,
+					indexes: idxMap,
+				});
+			}
+		}
+		this._syncNames();
+	}
+	_syncNames() {
+		this.objectStoreNames = new DOMStringList(...Array.from(this._stores.keys()));
+	}
+	createObjectStore(name, opts) {
+		const n = String(name);
+		let rec = this._stores.get(n);
+		if (!rec) {
+			rec = {
+				name: n,
+				keyPath: opts && opts.keyPath !== undefined ? opts.keyPath : null,
+				autoIncrement: !!(opts && opts.autoIncrement),
+				seq: 0,
+				indexes: new Map(),
+			};
+			this._stores.set(n, rec);
+			this._syncNames();
+			_idbSaveMeta(this);
+		}
+		return new IDBObjectStore(n, this._upgradeTx || new IDBTransaction(this, [n], 'versionchange'), rec);
+	}
+	deleteObjectStore(name) {
+		const n = String(name);
+		this._stores.delete(n);
+		this._syncNames();
+		if (api.idbClear) api.idbClear(this.name, n);
+		_idbSaveMeta(this);
+	}
+	transaction(storeNames, mode) { return new IDBTransaction(this, storeNames, mode || 'readonly'); }
+	close() {}
 }
 _bindOn(IDBDatabase.prototype, ['close', 'error', 'versionchange', 'abort']);
 
 class IDBFactory {
-open(name, version) {
-const key = String(name);
-let db = _idbDbs.get(key);
-const oldVer = db ? db.version : 0;
-const newVer = version !== undefined ? Math.max(1, Number(version) || 1) : (oldVer || 1);
-const needUpgrade = !db || newVer > oldVer;
-if (!db) {
-db = new IDBDatabase(key, newVer);
-_idbDbs.set(key, db);
-} else if (needUpgrade) {
-db.version = newVer;
-}
-const req = new IDBOpenDBRequest(db);
-addTimer(() => {
-if (needUpgrade) {
-const utx = new IDBTransaction(db, Array.from(db._stores.keys()), 'versionchange');
-db._upgradeTx = utx;
-req.result = db;
-req.transaction = utx;
-req.readyState = 'done';
-const uev = new Event('upgradeneeded');
-uev.oldVersion = oldVer;
-uev.newVersion = newVer;
-dispatch(req, uev);
-db._upgradeTx = null;
-req.transaction = null;
-}
-req._resolve(db);
-}, 0, [], false);
-return req;
-}
-deleteDatabase(name) {
-_idbDbs.delete(String(name));
-const req = new IDBRequest(null, null);
-addTimer(() => req._resolve(undefined), 0, [], false);
-return req;
-}
-databases() {
-return Promise.resolve(Array.from(_idbDbs.values()).map((d) => ({ name: d.name, version: d.version })));
-}
-cmp(a, b) { return _idbCmp(a, b); }
+	open(name, version) {
+		const key = String(name);
+		const req = new IDBOpenDBRequest(null);
+		addTimer(() => {
+			const schema = _idbLoadSchema(key);
+			const oldVer = schema ? (schema.version || 1) : 0;
+			const newVer = version !== undefined ? Math.max(1, Number(version) || 1) : (oldVer || 1);
+			if (version !== undefined && newVer < oldVer) {
+				req._reject(new DOMException('VersionError', 'VersionError'));
+				return;
+			}
+			const db = new IDBDatabase(key, newVer);
+			if (schema) db._loadFromSchema(schema);
+			req._db = db;
+			const needUpgrade = !schema || newVer > oldVer;
+			if (needUpgrade) {
+				_idbSaveMeta(db);
+				const utx = new IDBTransaction(db, Array.from(db._stores.keys()), 'versionchange');
+				db._upgradeTx = utx;
+				req.result = db;
+				req.transaction = utx;
+				req.readyState = 'done';
+				const uev = new Event('upgradeneeded');
+				uev.oldVersion = oldVer;
+				uev.newVersion = newVer;
+				dispatch(req, uev);
+				_idbSaveMeta(db);
+				const finish = () => {
+					db._upgradeTx = null;
+					req.transaction = null;
+					req._resolve(db);
+				};
+				if (utx._pending > 0 && !utx._doneScheduled) {
+					utx._onDone = finish;
+				} else {
+					finish();
+				}
+			} else {
+				req._resolve(db);
+			}
+		}, 0, [], false);
+		return req;
+	}
+	deleteDatabase(name) {
+		const key = String(name);
+		const req = new IDBRequest(null, null);
+		addTimer(() => {
+			if (api.idbDeleteDb) api.idbDeleteDb(key);
+			req._resolve(undefined);
+		}, 0, [], false);
+		return req;
+	}
+	databases() {
+		const out = [];
+		if (api.idbListDbs) {
+			for (const raw of api.idbListDbs()) {
+				try {
+					const m = JSON.parse(raw);
+					if (m && m.name) out.push({ name: m.name, version: m.version || 1 });
+				} catch (_) {}
+			}
+		}
+		return Promise.resolve(out);
+	}
+	cmp(a, b) { return _idbCmp(a, b); }
 }
 const indexedDB = new IDBFactory();
 
-
-/* In-memory Cache API (Cache & CacheStorage) */
+/* Persistent & cross-worker Cache API (Cache & CacheStorage) backed by C pstore */
 function _cacheUrl(req, ignoreSearch) {
-const raw = (req && typeof req === 'object' && 'url' in req) ? String(req.url) : String(req);
-let u;
-try {
-u = new URL(raw, (typeof location !== 'undefined' && location.href) ? location.href : href);
-} catch (_) {
-return raw;
-}
-if (ignoreSearch) u.search = '';
-u.hash = '';
-return u.href;
+	const raw = (req && typeof req === 'object' && 'url' in req) ? String(req.url) : String(req);
+	let base = (typeof location !== 'undefined' && location.href) ? location.href : href;
+	if (/^blob:/i.test(base) && typeof location !== 'undefined' && location.origin && location.origin !== 'null')
+		base = location.origin + '/';
+	let u;
+	try {
+		u = new URL(raw, base);
+	} catch (_) {
+		return raw;
+	}
+	if (ignoreSearch) u.search = '';
+	u.hash = '';
+	return u.href;
 }
 
 class Cache {
-constructor(name) {
-this._name = String(name);
-this._entries = new Map();
-}
-_makeResponse(ent) {
-const h = new Headers();
-for (const [k, v] of ent.headers) {
-try { h.append(k, v); } catch (_) {}
-}
-return new Response(ent.body.slice(0), {
-status: ent.status,
-statusText: ent.statusText,
-headers: h,
-});
-}
-put(request, response) {
-const key = _cacheUrl(request, false);
-const hdrs = [];
-if (response && response.headers) {
-if (typeof response.headers.forEach === 'function') {
-response.headers.forEach((v, k) => hdrs.push([String(k), String(v)]));
-} else if (typeof response.headers.entries === 'function') {
-for (const [k, v] of response.headers.entries())
-hdrs.push([String(k), String(v)]);
-}
-}
-const srcRes = (response && typeof response.clone === 'function') ? response.clone() : response;
-const pBuf = (srcRes && typeof srcRes.arrayBuffer === 'function') ?
-srcRes.arrayBuffer() : Promise.resolve(new ArrayBuffer(0));
-return Promise.resolve(pBuf).then((buf) => {
-const bytes = buf instanceof ArrayBuffer ? buf.slice(0) :
-(ArrayBuffer.isView(buf) ?
-buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) :
-new ArrayBuffer(0));
-if (this._entries.has(key)) {
-const old = this._entries.get(key);
-this._bytes = Math.max(0, (this._bytes || 0) - (old && old.body ? old.body.byteLength : 0));
-this._entries.delete(key);
-}
-const rec = {
-url: key,
-status: (response && typeof response.status === 'number') ? response.status : 200,
-statusText: (response && typeof response.statusText === 'string') ? response.statusText : 'OK',
-headers: hdrs,
-body: bytes,
-};
-this._entries.set(key, rec);
-this._bytes = (this._bytes || 0) + bytes.byteLength;
-if (api.blobPut) {
-try {
-const meta = new TextEncoder().encode(JSON.stringify({
-status: rec.status, statusText: rec.statusText, headers: rec.headers,
-}));
-api.blobPut('blob:__soie_cm__/' + this._name + '/' + key, bufferOf(meta));
-api.blobPut('blob:__soie_cb__/' + this._name + '/' + key, bytes.byteLength ? bytes : new ArrayBuffer(0));
-} catch (_) {}
-}
-while (this._bytes > 67108864 && this._entries.size > 1) {
-const fk = this._entries.keys().next().value;
-const fe = this._entries.get(fk);
-this._entries.delete(fk);
-this._bytes = Math.max(0, this._bytes - (fe && fe.body ? fe.body.byteLength : 0));
-}
-});
-}
-add(request) {
-return fetch(request).then((res) => {
-if (!res.ok) throw new TypeError('Cache.add failed: HTTP ' + res.status);
-return this.put(request, res);
-});
-}
-addAll(requests) {
-return Promise.all(Array.from(requests || [], (r) => this.add(r))).then(() => undefined);
-}
-_sharedGet(key) {
-if (!api.blobGet) return null;
-try {
-const mb = api.blobGet('blob:__soie_cm__/' + this._name + '/' + key);
-if (!mb || !mb.byteLength) return null;
-const meta = JSON.parse(api.utf8Decode(new Uint8Array(mb)));
-const bb = api.blobGet('blob:__soie_cb__/' + this._name + '/' + key);
-const body = bb instanceof ArrayBuffer ? bb.slice(0) : new ArrayBuffer(0);
-return {
-url: key,
-status: meta.status || 200,
-statusText: meta.statusText || 'OK',
-headers: Array.isArray(meta.headers) ? meta.headers : [],
-body,
-};
-} catch (_) { return null; }
-}
-match(request, opts) {
-const ignoreSearch = !!(opts && opts.ignoreSearch);
-const key = _cacheUrl(request, ignoreSearch);
-if (!ignoreSearch) {
-let ent = this._entries.get(key);
-if (!ent) ent = this._sharedGet(key);
-return Promise.resolve(ent ? this._makeResponse(ent) : undefined);
-}
-for (const [k, ent] of this._entries.entries()) {
-if (_cacheUrl(k, true) === key)
-return Promise.resolve(this._makeResponse(ent));
-}
-return Promise.resolve(undefined);
-}
-matchAll(request, opts) {
-const out = [];
-if (request === undefined) {
-for (const ent of this._entries.values()) out.push(this._makeResponse(ent));
-return Promise.resolve(out);
-}
-const ignoreSearch = !!(opts && opts.ignoreSearch);
-const key = _cacheUrl(request, ignoreSearch);
-for (const [k, ent] of this._entries.entries()) {
-if ((ignoreSearch ? _cacheUrl(k, true) : k) === key)
-out.push(this._makeResponse(ent));
-}
-return Promise.resolve(out);
-}
-delete(request, opts) {
-const ignoreSearch = !!(opts && opts.ignoreSearch);
-const key = _cacheUrl(request, ignoreSearch);
-if (!ignoreSearch) {
-const had = this._entries.delete(key);
-if (api.blobDel) {
-try {
-api.blobDel('blob:__soie_cm__/' + this._name + '/' + key);
-api.blobDel('blob:__soie_cb__/' + this._name + '/' + key);
-} catch (_) {}
-}
-return Promise.resolve(had);
-}
-let deleted = false;
-for (const k of Array.from(this._entries.keys())) {
-if (_cacheUrl(k, true) === key) {
-this._entries.delete(k);
-deleted = true;
-}
-}
-return Promise.resolve(deleted);
-}
-keys(request, opts) {
-const out = [];
-if (request === undefined) {
-for (const k of this._entries.keys()) out.push(new Request(k));
-return Promise.resolve(out);
-}
-const ignoreSearch = !!(opts && opts.ignoreSearch);
-const key = _cacheUrl(request, ignoreSearch);
-for (const k of this._entries.keys()) {
-if ((ignoreSearch ? _cacheUrl(k, true) : k) === key)
-out.push(new Request(k));
-}
-return Promise.resolve(out);
-}
+	constructor(name) {
+		this._name = String(name);
+		if (api.cacheOpen) api.cacheOpen(this._name);
+	}
+	_makeResponse(meta, body) {
+		const h = new Headers();
+		if (Array.isArray(meta.headers)) {
+			for (const [k, v] of meta.headers) {
+				try { h.append(k, v); } catch (_) {}
+			}
+		}
+		const r = new Response(body instanceof ArrayBuffer ? body : new ArrayBuffer(0), {
+			status: typeof meta.status === 'number' ? meta.status : 200,
+			statusText: typeof meta.statusText === 'string' ? meta.statusText : 'OK',
+			headers: h,
+		});
+		if (meta.url) r.url = meta.url;
+		return r;
+	}
+	put(request, response) {
+		const key = _cacheUrl(request, false);
+		const hdrs = [];
+		if (response && response.headers) {
+			if (typeof response.headers.forEach === 'function')
+				response.headers.forEach((v, k) => hdrs.push([String(k), String(v)]));
+			else if (typeof response.headers.entries === 'function')
+				for (const [k, v] of response.headers.entries())
+					hdrs.push([String(k), String(v)]);
+		}
+		const srcRes = (response && typeof response.clone === 'function') ? response.clone() : response;
+		const pBuf = (srcRes && typeof srcRes.arrayBuffer === 'function') ?
+			srcRes.arrayBuffer() : Promise.resolve(new ArrayBuffer(0));
+		return Promise.resolve(pBuf).then((buf) => {
+			const bytes = buf instanceof ArrayBuffer ? buf :
+				(ArrayBuffer.isView(buf) ?
+					buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) :
+					new ArrayBuffer(0));
+			const meta = JSON.stringify({
+				url: key,
+				status: (response && typeof response.status === 'number') ? response.status : 200,
+				statusText: (response && typeof response.statusText === 'string') ? response.statusText : 'OK',
+				headers: hdrs,
+			});
+			api.cachePut(this._name, key, meta, bytes);
+		});
+	}
+	add(request) {
+		return fetch(request).then((res) => {
+			if (!res.ok) throw new TypeError('Cache.add failed: HTTP ' + res.status);
+			return this.put(request, res);
+		});
+	}
+	addAll(requests) {
+		return Promise.all(Array.from(requests || [], (r) => this.add(r))).then(() => undefined);
+	}
+	_loadOne(key) {
+		const hit = api.cacheGet(this._name, key);
+		if (!hit) return undefined;
+		try {
+			return this._makeResponse(JSON.parse(hit.meta), hit.body);
+		} catch (_) {
+			return undefined;
+		}
+	}
+	match(request, opts) {
+		const ignoreSearch = !!(opts && opts.ignoreSearch);
+		const key = _cacheUrl(request, ignoreSearch);
+		if (!ignoreSearch)
+			return Promise.resolve(this._loadOne(key));
+		for (const raw of api.cacheScan(this._name)) {
+			try {
+				const m = JSON.parse(raw);
+				if (m && m.url && _cacheUrl(m.url, true) === key)
+					return Promise.resolve(this._loadOne(m.url));
+			} catch (_) {}
+		}
+		return Promise.resolve(undefined);
+	}
+	matchAll(request, opts) {
+		const out = [];
+		const ignoreSearch = !!(opts && opts.ignoreSearch);
+		const key = request === undefined ? null : _cacheUrl(request, ignoreSearch);
+		for (const raw of api.cacheScan(this._name)) {
+			try {
+				const m = JSON.parse(raw);
+				if (!m || !m.url) continue;
+				if (key === null || (ignoreSearch ? _cacheUrl(m.url, true) : m.url) === key) {
+					const r = this._loadOne(m.url);
+					if (r) out.push(r);
+				}
+			} catch (_) {}
+		}
+		return Promise.resolve(out);
+	}
+	delete(request, opts) {
+		const ignoreSearch = !!(opts && opts.ignoreSearch);
+		const key = _cacheUrl(request, ignoreSearch);
+		if (!ignoreSearch)
+			return Promise.resolve(!!api.cacheDel(this._name, key));
+		let deleted = false;
+		for (const raw of api.cacheScan(this._name)) {
+			try {
+				const m = JSON.parse(raw);
+				if (m && m.url && _cacheUrl(m.url, true) === key) {
+					if (api.cacheDel(this._name, m.url)) deleted = true;
+				}
+			} catch (_) {}
+		}
+		return Promise.resolve(deleted);
+	}
+	keys(request, opts) {
+		const out = [];
+		const ignoreSearch = !!(opts && opts.ignoreSearch);
+		const key = request === undefined ? null : _cacheUrl(request, ignoreSearch);
+		for (const raw of api.cacheScan(this._name)) {
+			try {
+				const m = JSON.parse(raw);
+				if (!m || !m.url) continue;
+				if (key === null || (ignoreSearch ? _cacheUrl(m.url, true) : m.url) === key)
+					out.push(new Request(m.url));
+			} catch (_) {}
+		}
+		return Promise.resolve(out);
+	}
 }
 
 class CacheStorage {
-constructor() {
-this._caches = new Map();
-}
-open(name) {
-const k = String(name);
-let c = this._caches.get(k);
-if (!c) {
-c = new Cache(k);
-this._caches.set(k, c);
-}
-return Promise.resolve(c);
-}
-has(name) { return Promise.resolve(this._caches.has(String(name))); }
-delete(name) { return Promise.resolve(this._caches.delete(String(name))); }
-keys() { return Promise.resolve(Array.from(this._caches.keys())); }
-match(request, opts) {
-if (opts && opts.cacheName) {
-const c = this._caches.get(String(opts.cacheName));
-return c ? c.match(request, opts) : Promise.resolve(undefined);
-}
-const list = Array.from(this._caches.values());
-const step = (i) => {
-if (i >= list.length) return Promise.resolve(undefined);
-return list[i].match(request, opts).then((r) => (r !== undefined ? r : step(i + 1)));
-};
-return step(0);
-}
+	open(name) {
+		return Promise.resolve(new Cache(String(name)));
+	}
+	has(name) {
+		const k = String(name);
+		const list = api.cacheNames ? api.cacheNames() : [];
+		return Promise.resolve(list.includes(k));
+	}
+	delete(name) {
+		return Promise.resolve(api.cacheDrop ? !!api.cacheDrop(String(name)) : false);
+	}
+	keys() {
+		return Promise.resolve(api.cacheNames ? api.cacheNames() : []);
+	}
+	match(request, opts) {
+		if (opts && opts.cacheName)
+			return new Cache(String(opts.cacheName)).match(request, opts);
+		const names = api.cacheNames ? api.cacheNames() : [];
+		const step = (i) => {
+			if (i >= names.length) return Promise.resolve(undefined);
+			return new Cache(names[i]).match(request, opts).then((r) => (r !== undefined ? r : step(i + 1)));
+		};
+		return step(0);
+	}
 }
 const caches = new CacheStorage();
 
