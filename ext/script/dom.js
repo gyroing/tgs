@@ -513,7 +513,7 @@ if (portMap && portMap.has(v))
 return { __soie_w__: 'port', id: portMap.get(v) };
 if (v instanceof DataView)
 return { __soie_w__: 'DataView', b: v.buffer, o: v.byteOffset, l: v.byteLength };
-if (v instanceof ArrayBuffer || ArrayBuffer.isView(v) || v instanceof Date)
+if (v instanceof ArrayBuffer || (typeof SharedArrayBuffer === 'function' && v instanceof SharedArrayBuffer) || ArrayBuffer.isView(v) || v instanceof Date)
 return v;
 if (v instanceof RegExp)
 return { __soie_w__: 'RegExp', s: v.source, f: v.flags };
@@ -575,7 +575,7 @@ return out;
 function decodeTransferData(v, byId, seen = new WeakMap()) {
 if (v === null || typeof v !== 'object')
 return v;
-if (v instanceof ArrayBuffer || ArrayBuffer.isView(v) || v instanceof Date)
+if (v instanceof ArrayBuffer || (typeof SharedArrayBuffer === 'function' && v instanceof SharedArrayBuffer) || ArrayBuffer.isView(v) || v instanceof Date)
 return v;
 if (seen.has(v))
 return seen.get(v);
@@ -6539,6 +6539,10 @@ const baseOf = { gen: -1, href: '', url: '' };
 
 class Document extends Node {
 	get documentElement() { return api.root(this); }
+	get rootElement() {
+		const r = api.root(this);
+		return r && api.ns(r) === NS_SVG && api.name(r) === 'svg' ? r : null;
+	}
 	get head() {
 		return htmlChild(this, 'head');
 	}
@@ -6695,7 +6699,7 @@ class Document extends Node {
 		const e = new C('');
 		return e;
 	}
-	createRange() { return new Range(); }
+	createRange() { return new Range(this); }
 	createTreeWalker(root, what = 0xffffffff, filter = null) {
 		return new TreeWalker(root, what, filter);
 	}
@@ -6921,11 +6925,11 @@ function _cmpPoint(n1, o1, n2, o2) {
 	return (pos & 4) ? -1 : 1;
 }
 class Range {
-	constructor() {
-		this.startContainer = this.endContainer = document;
+	constructor(doc = document) {
+		this.startContainer = this.endContainer = doc;
 		this.startOffset = this.endOffset = 0;
 		this.collapsed = true;
-		this.commonAncestorContainer = document;
+		this.commonAncestorContainer = doc;
 	}
 	_sync() {
 		this.collapsed = (this.startContainer === this.endContainer && this.startOffset === this.endOffset);
@@ -6989,7 +6993,13 @@ class Range {
 	detach() {}
 	createContextualFragment(html) {
 		const c = this.startContainer;
-		const el = c && api.type(c) === S_EL ? c : (c && api.parent(c) && api.type(api.parent(c)) === S_EL ? api.parent(c) : null);
+		const t = c ? api.type(c) : 0;
+		let el = t === S_EL ? c :
+			((t === S_TEXT || t === S_COMMENT) && api.parent(c) && api.type(api.parent(c)) === S_EL ? api.parent(c) : null);
+		if (!el || (api.ns(el) === NS_HTML && api.name(el) === 'html')) {
+			const d = c ? (t === S_DOC ? c : api.ownerDoc(c)) : document;
+			el = (d && d.body) || api.createElement(NS_HTML, 'body', d || document);
+		}
 		return api.parse(el, String(html));
 	}
 	getBoundingClientRect() {
@@ -12291,11 +12301,12 @@ class WebAssemblyInstance {
 		const raw = info.exports || {};
 		for (const k of Object.keys(raw)) {
 			const desc = raw[k];
-			if (desc === 'func') {
+			if (typeof desc === 'number' || desc === 'func') {
 				const id = this._id;
+				const key = typeof desc === 'number' ? desc : k;
 				exports[k] = function (...args) {
 					try {
-						return api.wasmCall(id, k, ...args);
+						return api.wasmCall(id, key, ...args);
 					} catch (e) {
 						_wasmRethrow(e);
 					}
@@ -12368,14 +12379,1587 @@ const WebAssembly = {
 	[Symbol.toStringTag]: 'WebAssembly',
 };
 
+/* Web Audio API (AudioContext, webkitAudioContext, OfflineAudioContext)
+ * Real-time DSP graph backed by native PulseAudio/ALSA PCM ring sink
+ * (ext/script/webaudio.c) with graceful silent fallback when SOIE_AUDIO=none. */
+const WA_QUANTUM = 128;
+const WA_SILENCE = new Float32Array(WA_QUANTUM);
+
+class AudioParam {
+	constructor(ctx, def = 0, min = -3.4028235e38, max = 3.4028235e38, rate = 'a-rate') {
+		this._ctx = ctx;
+		this._val = def;
+		this.defaultValue = def;
+		this.minValue = min;
+		this.maxValue = max;
+		this.automationRate = rate;
+		this._events = [];
+		this._inputs = new Set();
+	}
+	get value() {
+		return this._valueAt(this._ctx ? this._ctx.currentTime : 0);
+	}
+	set value(v) {
+		v = Number(v);
+		if (!Number.isFinite(v))
+			return;
+		this._val = Math.min(this.maxValue, Math.max(this.minValue, v));
+	}
+	_addEv(ev) {
+		this._events.push(ev);
+		this._events.sort((a, b) => a.t - b.t);
+		return this;
+	}
+	setValueAtTime(value, startTime) {
+		return this._addEv({ k: 'set', v: Number(value), t: Math.max(0, Number(startTime)) });
+	}
+	linearRampToValueAtTime(value, endTime) {
+		return this._addEv({ k: 'lin', v: Number(value), t: Math.max(0, Number(endTime)) });
+	}
+	exponentialRampToValueAtTime(value, endTime) {
+		return this._addEv({ k: 'exp', v: Number(value), t: Math.max(0, Number(endTime)) });
+	}
+	setTargetAtTime(target, startTime, timeConstant) {
+		return this._addEv({ k: 'tgt', v: Number(target), t: Math.max(0, Number(startTime)),
+			tc: Math.max(0, Number(timeConstant)) });
+	}
+	setValueCurveAtTime(values, startTime, duration) {
+		const arr = Float32Array.from(values);
+		return this._addEv({ k: 'curve', arr, t: Math.max(0, Number(startTime)),
+			d: Math.max(1e-9, Number(duration)) });
+	}
+	cancelScheduledValues(cancelTime) {
+		const ct = Number(cancelTime);
+		this._events = this._events.filter((e) => e.t < ct);
+		return this;
+	}
+	cancelAndHoldAtTime(cancelTime) {
+		const ct = Math.max(0, Number(cancelTime));
+		const cur = this._valueAt(ct);
+		this._events = this._events.filter((e) => e.t < ct);
+		this._events.push({ k: 'set', v: cur, t: ct });
+		return this;
+	}
+	_valueAt(t) {
+		const evs = this._events;
+		let v = this._val;
+		if (!evs.length)
+			return v;
+		let prevT = 0, prevV = this._val;
+		for (let i = 0; i < evs.length; i++) {
+			const e = evs[i];
+			if (e.k === 'lin' || e.k === 'exp') {
+				if (t < e.t) {
+					const span = e.t - prevT;
+					const f = span > 0 ? Math.max(0, Math.min(1, (t - prevT) / span)) : 1;
+					if (e.k === 'lin')
+						v = prevV + (e.v - prevV) * f;
+					else if (prevV !== 0 && e.v !== 0 && (prevV > 0) === (e.v > 0))
+						v = prevV * Math.pow(e.v / prevV, f);
+					else
+						v = prevV + (e.v - prevV) * f;
+					return Math.min(this.maxValue, Math.max(this.minValue, v));
+				}
+				prevV = v = e.v;
+				prevT = e.t;
+			} else if (e.t > t) {
+				break;
+			} else if (e.k === 'set') {
+				prevV = v = e.v;
+				prevT = e.t;
+			} else if (e.k === 'tgt') {
+				const nextT = i + 1 < evs.length ? Math.min(t, evs[i + 1].t) : t;
+				const dt = Math.max(0, nextT - e.t);
+				v = e.tc > 0 ? e.v + (prevV - e.v) * Math.exp(-dt / e.tc) : e.v;
+				prevV = v;
+				prevT = nextT;
+			} else if (e.k === 'curve') {
+				const arr = e.arr;
+				if (arr.length === 0) {
+					prevT = e.t + e.d;
+				} else if (t >= e.t + e.d) {
+					prevV = v = arr[arr.length - 1];
+					prevT = e.t + e.d;
+				} else {
+					const pos = ((t - e.t) / e.d) * (arr.length - 1);
+					const idx = Math.floor(pos);
+					const frac = pos - idx;
+					v = idx + 1 < arr.length
+						? arr[idx] + (arr[idx + 1] - arr[idx]) * frac
+						: arr[arr.length - 1];
+					return Math.min(this.maxValue, Math.max(this.minValue, v));
+				}
+			}
+		}
+		return Math.min(this.maxValue, Math.max(this.minValue, v));
+	}
+	_modAt(t0, frames, sr, stamp) {
+		if (!this._inputs.size)
+			return null;
+		let sum = null;
+		for (const src of this._inputs) {
+			const pair = src._render(t0, frames, sr, stamp);
+			if (!pair)
+				continue;
+			if (!sum)
+				sum = new Float32Array(frames);
+			const l = pair[0];
+			for (let i = 0; i < frames; i++)
+				sum[i] += l[i];
+		}
+		return sum;
+	}
+}
+
+class AudioParamMap extends Map {}
+
+class AudioBuffer {
+	constructor(opts) {
+		if (!opts || typeof opts !== 'object')
+			throw new TypeError('AudioBuffer options required');
+		const nch = (opts.numberOfChannels ?? 1) | 0;
+		const len = (opts.length ?? 0) | 0;
+		const sr = Number(opts.sampleRate);
+		if (nch < 1 || nch > 32)
+			throw new DOMException('Invalid numberOfChannels', 'NotSupportedError');
+		if (len < 1)
+			throw new DOMException('Invalid AudioBuffer length', 'NotSupportedError');
+		if (!Number.isFinite(sr) || sr < 3000 || sr > 768000)
+			throw new DOMException('Invalid sampleRate', 'NotSupportedError');
+		this.numberOfChannels = nch;
+		this.length = len;
+		this.sampleRate = sr;
+		this.duration = len / sr;
+		this._ch = [];
+		for (let i = 0; i < nch; i++)
+			this._ch.push(new Float32Array(len));
+	}
+	getChannelData(ch) {
+		ch = ch | 0;
+		if (ch < 0 || ch >= this._ch.length)
+			throw new DOMException('Channel index out of bounds', 'IndexSizeError');
+		return this._ch[ch];
+	}
+	copyFromChannel(dest, ch, offset = 0) {
+		const src = this.getChannelData(ch);
+		const off = Math.max(0, offset | 0);
+		const n = Math.min(dest.length, Math.max(0, src.length - off));
+		for (let i = 0; i < n; i++)
+			dest[i] = src[off + i];
+	}
+	copyToChannel(src, ch, offset = 0) {
+		const dst = this.getChannelData(ch);
+		const off = Math.max(0, offset | 0);
+		const n = Math.min(src.length, Math.max(0, dst.length - off));
+		for (let i = 0; i < n; i++)
+			dst[off + i] = src[i];
+	}
+}
+
+class AudioNode extends EventTarget {
+	constructor(ctx, nIn = 1, nOut = 1) {
+		super();
+		this.context = ctx;
+		this.numberOfInputs = nIn;
+		this.numberOfOutputs = nOut;
+		this.channelCount = 2;
+		this.channelCountMode = 'max';
+		this.channelInterpretation = 'speakers';
+		this._inputs = new Set();
+		this._outputs = new Set();
+		this._paramOutputs = new Set();
+		this._lastStamp = -1;
+		this._lastPair = null;
+		this._visiting = false;
+	}
+	connect(dest, outputIndex = 0, inputIndex = 0) {
+		if (dest instanceof AudioParam) {
+			this._paramOutputs.add(dest);
+			dest._inputs.add(this);
+			return undefined;
+		}
+		if (!(dest instanceof AudioNode))
+			throw new TypeError('connect target must be AudioNode or AudioParam');
+		if (dest.context !== this.context)
+			throw new DOMException('Cannot connect across AudioContexts', 'InvalidAccessError');
+		this._outputs.add(dest);
+		dest._inputs.add(this);
+		if (this._onConnect)
+			this._onConnect(dest, outputIndex, inputIndex);
+		return dest;
+	}
+	disconnect(dest) {
+		if (dest === undefined || typeof dest === 'number') {
+			for (const d of this._outputs)
+				d._inputs.delete(this);
+			this._outputs.clear();
+			for (const p of this._paramOutputs)
+				p._inputs.delete(this);
+			this._paramOutputs.clear();
+		} else if (dest instanceof AudioParam) {
+			this._paramOutputs.delete(dest);
+			dest._inputs.delete(this);
+		} else if (dest instanceof AudioNode) {
+			this._outputs.delete(dest);
+			dest._inputs.delete(this);
+		}
+		if (this._onDisconnect)
+			this._onDisconnect();
+	}
+	_mixInputs(t0, frames, sr, stamp) {
+		let l = null, r = null;
+		for (const src of this._inputs) {
+			const pair = src._render(t0, frames, sr, stamp);
+			if (!pair)
+				continue;
+			if (!l) {
+				if (!this._mixL || this._mixL.length !== frames) {
+					this._mixL = new Float32Array(frames);
+					this._mixR = new Float32Array(frames);
+					this._mixPair = [this._mixL, this._mixR];
+				}
+				l = this._mixL;
+				r = this._mixR;
+				l.set(pair[0]);
+				r.set(pair[1]);
+			} else {
+				const sl = pair[0], sr2 = pair[1];
+				for (let i = 0; i < frames; i++) {
+					l[i] += sl[i];
+					r[i] += sr2[i];
+				}
+			}
+		}
+		return l ? this._mixPair : null;
+	}
+	_render(t0, frames, sr, stamp) {
+		if (this._lastStamp === stamp)
+			return this._lastPair;
+		if (this._visiting)
+			return null;
+		this._visiting = true;
+		try {
+			this._lastPair = this._process(t0, frames, sr, stamp);
+		} finally {
+			this._visiting = false;
+			this._lastStamp = stamp;
+		}
+		return this._lastPair;
+	}
+	_process(t0, frames, sr, stamp) {
+		return this._mixInputs(t0, frames, sr, stamp);
+	}
+}
+
+class AudioDestinationNode extends AudioNode {
+	constructor(ctx, maxCh = 2) {
+		super(ctx, 1, 0);
+		this.maxChannelCount = maxCh;
+	}
+	_process(t0, frames, sr, stamp) {
+		if (this._inputs.size === 1) {
+			for (const src of this._inputs)
+				return src._render(t0, frames, sr, stamp);
+		}
+		return this._mixInputs(t0, frames, sr, stamp);
+	}
+}
+
+class AudioScheduledSourceNode extends AudioNode {
+	constructor(ctx) {
+		super(ctx, 0, 1);
+		this._started = false;
+		this._startTime = 0;
+		this._stopTime = Infinity;
+		this._ended = false;
+	}
+	start(when = 0) {
+		if (this._started)
+			throw new DOMException('Cannot call start more than once', 'InvalidStateError');
+		this._started = true;
+		const now = this.context.currentTime;
+		this._startTime = Math.max(now, Number(when) || 0);
+		this.context._addActive(this);
+	}
+	stop(when = 0) {
+		if (!this._started)
+			throw new DOMException('Cannot call stop before start', 'InvalidStateError');
+		const now = this.context.currentTime;
+		this._stopTime = Math.max(now, Number(when) || 0);
+	}
+	_finish() {
+		if (this._ended)
+			return;
+		this._ended = true;
+		this.context._removeActive(this);
+		if (this.context._offline) {
+			dispatch(this, new Event('ended'));
+		} else {
+			addTimer(() => dispatch(this, new Event('ended')), 0, [], false);
+		}
+	}
+}
+handlerProps(AudioScheduledSourceNode.prototype, ['ended']);
+
+class AudioBufferSourceNode extends AudioScheduledSourceNode {
+	constructor(ctx, opts = {}) {
+		super(ctx);
+		this.buffer = opts.buffer || null;
+		this.playbackRate = new AudioParam(ctx, opts.playbackRate ?? 1, -3.4e38, 3.4e38);
+		this.detune = new AudioParam(ctx, opts.detune ?? 0, -3.4e38, 3.4e38);
+		this.loop = !!opts.loop;
+		this.loopStart = Number(opts.loopStart) || 0;
+		this.loopEnd = Number(opts.loopEnd) || 0;
+		this._pos = 0;
+		this._offset = 0;
+		this._dur = Infinity;
+		this._played = 0;
+	}
+	start(when = 0, offset = 0, duration) {
+		super.start(when);
+		this._offset = Math.max(0, Number(offset) || 0);
+		this._dur = duration !== undefined ? Math.max(0, Number(duration)) : Infinity;
+		this._pos = this.buffer ? this._offset * this.buffer.sampleRate : 0;
+		this._played = 0;
+	}
+	_process(t0, frames, sr, stamp) {
+		if (!this._started || this._ended || !this.buffer)
+			return null;
+		const dt = frames / sr;
+		if (t0 + dt <= this._startTime)
+			return null;
+		if (t0 >= this._stopTime) {
+			this._finish();
+			return null;
+		}
+		const buf = this.buffer;
+		const len = buf.length;
+		if (len === 0) {
+			this._finish();
+			return null;
+		}
+		const ch0 = buf._ch[0];
+		const ch1 = buf.numberOfChannels > 1 ? buf._ch[1] : ch0;
+		const mono = (ch1 === ch0);
+		if (!this._outL || this._outL.length !== frames) {
+			this._outL = new Float32Array(frames);
+			this._outR = new Float32Array(frames);
+			this._outPair = [this._outL, this._outR];
+		}
+		const l = this._outL;
+		const r = this._outR;
+		const rateBase = this.playbackRate._valueAt(t0);
+		const det = this.detune._valueAt(t0);
+		const step = (buf.sampleRate / sr) * rateBase * (det === 0 ? 1 : Math.pow(2, det / 1200));
+		const iStart = t0 < this._startTime ? Math.min(frames, Math.ceil((this._startTime - t0) * sr)) : 0;
+		let iEnd = frames;
+		let finished = false;
+		if (this._stopTime < t0 + dt) {
+			iEnd = Math.min(iEnd, Math.max(iStart, Math.ceil((this._stopTime - t0) * sr)));
+			finished = true;
+		}
+		if (this._dur !== Infinity) {
+			const rem = Math.ceil((this._dur - this._played) * sr);
+			if (iStart + rem < iEnd) {
+				iEnd = Math.max(iStart, iStart + rem);
+				finished = true;
+			}
+		}
+		if (!this.loop && step > 0) {
+			let p = this._pos;
+			if (p < 0 || p >= len) {
+				this._finish();
+				return null;
+			}
+			let n = iEnd - iStart;
+			const maxN = Math.ceil((len - p) / step);
+			if (maxN <= n) {
+				n = Math.max(0, maxN);
+				finished = true;
+			}
+			if (iStart > 0) {
+				l.fill(0, 0, iStart);
+				if (!mono) r.fill(0, 0, iStart);
+			}
+			const stopI = iStart + n;
+			if (step === 1 && p === (p | 0)) {
+				const p0 = p | 0;
+				const avail = Math.min(n, len - p0);
+				if (avail > 0) {
+					l.set(ch0.subarray(p0, p0 + avail), iStart);
+					if (!mono) r.set(ch1.subarray(p0, p0 + avail), iStart);
+				}
+				p += avail;
+				if (avail < n) {
+					l.fill(0, iStart + avail, stopI);
+					if (!mono) r.fill(0, iStart + avail, stopI);
+				}
+			} else if (mono) {
+				const last = len - 1;
+				for (let i = iStart; i < stopI; i++) {
+					const i0 = p | 0;
+					const frac = p - i0;
+					const s0 = ch0[i0];
+					const i1 = i0 < last ? i0 + 1 : last;
+					l[i] = s0 + (ch0[i1] - s0) * frac;
+					p += step;
+				}
+			} else {
+				const last = len - 1;
+				for (let i = iStart; i < stopI; i++) {
+					const i0 = p | 0;
+					const frac = p - i0;
+					const i1 = i0 < last ? i0 + 1 : last;
+					const s0 = ch0[i0];
+					const s1 = ch1[i0];
+					l[i] = s0 + (ch0[i1] - s0) * frac;
+					r[i] = s1 + (ch1[i1] - s1) * frac;
+					p += step;
+				}
+			}
+			if (stopI < frames) {
+				l.fill(0, stopI, frames);
+				if (!mono) r.fill(0, stopI, frames);
+			}
+			if (mono)
+				r.set(l);
+			this._pos = p;
+			this._played += n / sr;
+			if (finished)
+				this._finish();
+			return this._outPair;
+		}
+		l.fill(0);
+		r.fill(0);
+		let loopS = this.loopStart > 0 ? this.loopStart * buf.sampleRate : 0;
+		let loopE = this.loopEnd > loopS && this.loopEnd <= buf.duration
+			? this.loopEnd * buf.sampleRate : len;
+		if (loopE <= loopS) {
+			loopS = 0;
+			loopE = len;
+		}
+		const loopSpan = loopE - loopS;
+		let p = this._pos;
+		let played = this._played;
+		const invSr = 1 / sr;
+		for (let i = iStart; i < iEnd; i++) {
+			if (this.loop) {
+				if (p >= loopE)
+					p = loopS + ((p - loopS) % loopSpan);
+				else if (p < 0)
+					p = loopE - 1;
+			} else if (p < 0 || p >= len) {
+				finished = true;
+				break;
+			}
+			const i0 = Math.floor(p);
+			const frac = p - i0;
+			const i1 = i0 + 1 < len ? i0 + 1 : (this.loop ? Math.floor(loopS) : i0);
+			l[i] = ch0[i0] + (ch0[i1] - ch0[i0]) * frac;
+			r[i] = ch1[i0] + (ch1[i1] - ch1[i0]) * frac;
+			p += step;
+			played += invSr;
+		}
+		this._pos = p;
+		this._played = played;
+		if (finished)
+			this._finish();
+		return this._outPair;
+	}
+}
+
+class PeriodicWave {
+	constructor(ctx, opts = {}) {
+		this._real = opts.real ? Float32Array.from(opts.real) : new Float32Array([0, 0]);
+		this._imag = opts.imag ? Float32Array.from(opts.imag) : new Float32Array([0, 1]);
+		this._norm = !opts.disableNormalization;
+	}
+}
+
+class OscillatorNode extends AudioScheduledSourceNode {
+	constructor(ctx, opts = {}) {
+		super(ctx);
+		this.type = opts.type || 'sine';
+		this.frequency = new AudioParam(ctx, opts.frequency ?? 440, -srLimit(ctx), srLimit(ctx));
+		this.detune = new AudioParam(ctx, opts.detune ?? 0, -153600, 153600);
+		this._phase = 0;
+		this._wave = opts.periodicWave || null;
+		if (this._wave)
+			this.type = 'custom';
+	}
+	setPeriodicWave(wave) {
+		this._wave = wave;
+		this.type = 'custom';
+	}
+	_process(t0, frames, sr, stamp) {
+		if (!this._started || this._ended)
+			return null;
+		const dt = frames / sr;
+		if (t0 + dt <= this._startTime)
+			return null;
+		if (t0 >= this._stopTime) {
+			this._finish();
+			return null;
+		}
+		const l = new Float32Array(frames);
+		const r = new Float32Array(frames);
+		const fMod = this.frequency._modAt(t0, frames, sr, stamp);
+		const dMod = this.detune._modAt(t0, frames, sr, stamp);
+		const type = this.type;
+		const TWO_PI = Math.PI * 2;
+		let finished = false;
+		for (let i = 0; i < frames; i++) {
+			const t = t0 + i / sr;
+			if (t < this._startTime)
+				continue;
+			if (t >= this._stopTime) {
+				finished = true;
+				break;
+			}
+			const f = this.frequency._valueAt(t) + (fMod ? fMod[i] : 0);
+			const d = this.detune._valueAt(t) + (dMod ? dMod[i] : 0);
+			const hz = d !== 0 ? f * Math.pow(2, d / 1200) : f;
+			const ph = this._phase;
+			let s = 0;
+			if (type === 'sine') {
+				s = Math.sin(TWO_PI * ph);
+			} else if (type === 'square') {
+				s = ph < 0.5 ? 1 : -1;
+			} else if (type === 'sawtooth') {
+				s = 2 * ph - 1;
+			} else if (type === 'triangle') {
+				s = ph < 0.25 ? 4 * ph : ph < 0.75 ? 2 - 4 * ph : 4 * ph - 4;
+			} else if (type === 'custom' && this._wave) {
+				const re = this._wave._real, im = this._wave._imag;
+				const n = Math.min(re.length, im.length, 32);
+				for (let k = 1; k < n; k++) {
+					const a = TWO_PI * k * ph;
+					s += re[k] * Math.cos(a) + im[k] * Math.sin(a);
+				}
+			} else {
+				s = Math.sin(TWO_PI * ph);
+			}
+			l[i] = r[i] = s;
+			this._phase = ph + hz / sr;
+			if (this._phase >= 1)
+				this._phase -= Math.floor(this._phase);
+			else if (this._phase < 0)
+				this._phase -= Math.floor(this._phase);
+		}
+		if (finished)
+			this._finish();
+		return [l, r];
+	}
+}
+
+function srLimit(ctx) {
+	return ctx ? ctx.sampleRate / 2 : 22050;
+}
+
+class ConstantSourceNode extends AudioScheduledSourceNode {
+	constructor(ctx, opts = {}) {
+		super(ctx);
+		this.offset = new AudioParam(ctx, opts.offset ?? 1);
+	}
+	_process(t0, frames, sr, stamp) {
+		if (!this._started || this._ended)
+			return null;
+		if (t0 + frames / sr <= this._startTime)
+			return null;
+		if (t0 >= this._stopTime) {
+			this._finish();
+			return null;
+		}
+		const l = new Float32Array(frames);
+		const r = new Float32Array(frames);
+		const mod = this.offset._modAt(t0, frames, sr, stamp);
+		let finished = false;
+		for (let i = 0; i < frames; i++) {
+			const t = t0 + i / sr;
+			if (t < this._startTime)
+				continue;
+			if (t >= this._stopTime) {
+				finished = true;
+				break;
+			}
+			const v = this.offset._valueAt(t) + (mod ? mod[i] : 0);
+			l[i] = r[i] = v;
+		}
+		if (finished)
+			this._finish();
+		return [l, r];
+	}
+}
+
+class GainNode extends AudioNode {
+	constructor(ctx, opts = {}) {
+		super(ctx, 1, 1);
+		this.gain = new AudioParam(ctx, opts.gain ?? 1);
+	}
+	_process(t0, frames, sr, stamp) {
+		const inp = this._mixInputs(t0, frames, sr, stamp);
+		if (!inp)
+			return null;
+		const l = inp[0], r = inp[1];
+		const mod = this.gain._modAt(t0, frames, sr, stamp);
+		if (!mod && !this.gain._events.length) {
+			const g0 = this.gain._val;
+			if (g0 === 1)
+				return inp;
+			for (let i = 0; i < frames; i++) {
+				l[i] *= g0;
+				r[i] *= g0;
+			}
+			return inp;
+		}
+		for (let i = 0; i < frames; i++) {
+			const gv = this.gain._valueAt(t0 + i / sr) + (mod ? mod[i] : 0);
+			l[i] *= gv;
+			r[i] *= gv;
+		}
+		return inp;
+	}
+}
+
+class StereoPannerNode extends AudioNode {
+	constructor(ctx, opts = {}) {
+		super(ctx, 1, 1);
+		this.pan = new AudioParam(ctx, opts.pan ?? 0, -1, 1);
+	}
+	_process(t0, frames, sr, stamp) {
+		const inp = this._mixInputs(t0, frames, sr, stamp);
+		if (!inp)
+			return null;
+		const l = inp[0], r = inp[1];
+		const p = Math.max(-1, Math.min(1, this.pan._valueAt(t0)));
+		const x = (p + 1) * 0.5;
+		const gL = Math.cos(x * Math.PI * 0.5);
+		const gR = Math.sin(x * Math.PI * 0.5);
+		for (let i = 0; i < frames; i++) {
+			const lv = l[i], rv = r[i];
+			if (p <= 0) {
+				l[i] = lv + rv * gL;
+				r[i] = rv * gR;
+			} else {
+				l[i] = lv * gL;
+				r[i] = rv + lv * gR;
+			}
+		}
+		return inp;
+	}
+}
+
+class BiquadFilterNode extends AudioNode {
+	constructor(ctx, opts = {}) {
+		super(ctx, 1, 1);
+		this.type = opts.type || 'lowpass';
+		this.frequency = new AudioParam(ctx, opts.frequency ?? 350, 0, srLimit(ctx));
+		this.detune = new AudioParam(ctx, opts.detune ?? 0);
+		this.Q = new AudioParam(ctx, opts.Q ?? 1);
+		this.gain = new AudioParam(ctx, opts.gain ?? 0);
+		this._x1L = 0; this._x2L = 0; this._y1L = 0; this._y2L = 0;
+		this._x1R = 0; this._x2R = 0; this._y1R = 0; this._y2R = 0;
+	}
+	_coeffs(t, sr) {
+		const det = this.detune._valueAt(t);
+		const f0 = Math.max(1e-3, Math.min(sr * 0.499,
+			this.frequency._valueAt(t) * Math.pow(2, det / 1200)));
+		const Q = Math.max(1e-4, this.Q._valueAt(t));
+		const dB = this.gain._valueAt(t);
+		const w0 = 2 * Math.PI * f0 / sr;
+		const cw = Math.cos(w0), sw = Math.sin(w0);
+		const A = Math.pow(10, dB / 40);
+		let b0 = 1, b1 = 0, b2 = 0, a0 = 1, a1 = 0, a2 = 0;
+		const alpha = sw / (2 * Q);
+		switch (this.type) {
+		case 'lowpass':
+			b0 = (1 - cw) / 2; b1 = 1 - cw; b2 = (1 - cw) / 2;
+			a0 = 1 + alpha; a1 = -2 * cw; a2 = 1 - alpha;
+			break;
+		case 'highpass':
+			b0 = (1 + cw) / 2; b1 = -(1 + cw); b2 = (1 + cw) / 2;
+			a0 = 1 + alpha; a1 = -2 * cw; a2 = 1 - alpha;
+			break;
+		case 'bandpass':
+			b0 = alpha; b1 = 0; b2 = -alpha;
+			a0 = 1 + alpha; a1 = -2 * cw; a2 = 1 - alpha;
+			break;
+		case 'notch':
+			b0 = 1; b1 = -2 * cw; b2 = 1;
+			a0 = 1 + alpha; a1 = -2 * cw; a2 = 1 - alpha;
+			break;
+		case 'allpass':
+			b0 = 1 - alpha; b1 = -2 * cw; b2 = 1 + alpha;
+			a0 = 1 + alpha; a1 = -2 * cw; a2 = 1 - alpha;
+			break;
+		case 'peaking':
+			b0 = 1 + alpha * A; b1 = -2 * cw; b2 = 1 - alpha * A;
+			a0 = 1 + alpha / A; a1 = -2 * cw; a2 = 1 - alpha / A;
+			break;
+		case 'lowshelf': {
+			const sq = 2 * Math.sqrt(A) * sw / Math.SQRT2;
+			b0 = A * ((A + 1) - (A - 1) * cw + sq);
+			b1 = 2 * A * ((A - 1) - (A + 1) * cw);
+			b2 = A * ((A + 1) - (A - 1) * cw - sq);
+			a0 = (A + 1) + (A - 1) * cw + sq;
+			a1 = -2 * ((A - 1) + (A + 1) * cw);
+			a2 = (A + 1) + (A - 1) * cw - sq;
+			break;
+		}
+		case 'highshelf': {
+			const sq = 2 * Math.sqrt(A) * sw / Math.SQRT2;
+			b0 = A * ((A + 1) + (A - 1) * cw + sq);
+			b1 = -2 * A * ((A - 1) + (A + 1) * cw);
+			b2 = A * ((A + 1) + (A - 1) * cw - sq);
+			a0 = (A + 1) - (A - 1) * cw + sq;
+			a1 = 2 * ((A - 1) - (A + 1) * cw);
+			a2 = (A + 1) - (A - 1) * cw - sq;
+			break;
+		}
+		}
+		return [b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0];
+	}
+	getFrequencyResponse(freqHz, magOut, phaseOut) {
+		const sr = this.context.sampleRate;
+		const [b0, b1, b2, a1, a2] = this._coeffs(this.context.currentTime, sr);
+		for (let i = 0; i < freqHz.length; i++) {
+			const w = 2 * Math.PI * freqHz[i] / sr;
+			const c1 = Math.cos(w), s1 = Math.sin(w);
+			const c2 = Math.cos(2 * w), s2 = Math.sin(2 * w);
+			const nr = b0 + b1 * c1 + b2 * c2;
+			const ni = -b1 * s1 - b2 * s2;
+			const dr = 1 + a1 * c1 + a2 * c2;
+			const di = -a1 * s1 - a2 * s2;
+			const d2 = dr * dr + di * di || 1e-30;
+			const hr = (nr * dr + ni * di) / d2;
+			const hi = (ni * dr - nr * di) / d2;
+			magOut[i] = Math.hypot(hr, hi);
+			phaseOut[i] = Math.atan2(hi, hr);
+		}
+	}
+	_process(t0, frames, sr, stamp) {
+		const inp = this._mixInputs(t0, frames, sr, stamp);
+		if (!inp)
+			return null;
+		const [b0, b1, b2, a1, a2] = this._coeffs(t0, sr);
+		const l = inp[0], r = inp[1];
+		let x1L = this._x1L, x2L = this._x2L, y1L = this._y1L, y2L = this._y2L;
+		let x1R = this._x1R, x2R = this._x2R, y1R = this._y1R, y2R = this._y2R;
+		for (let i = 0; i < frames; i++) {
+			const xl = l[i];
+			const yl = b0 * xl + b1 * x1L + b2 * x2L - a1 * y1L - a2 * y2L;
+			x2L = x1L; x1L = xl; y2L = y1L; y1L = yl;
+			l[i] = yl;
+			const xr = r[i];
+			const yr = b0 * xr + b1 * x1R + b2 * x2R - a1 * y1R - a2 * y2R;
+			x2R = x1R; x1R = xr; y2R = y1R; y1R = yr;
+			r[i] = yr;
+		}
+		this._x1L = x1L; this._x2L = x2L; this._y1L = y1L; this._y2L = y2L;
+		this._x1R = x1R; this._x2R = x2R; this._y1R = y1R; this._y2R = y2R;
+		return inp;
+	}
+}
+
+class DelayNode extends AudioNode {
+	constructor(ctx, maxDelayTime = 1) {
+		super(ctx, 1, 1);
+		const maxD = typeof maxDelayTime === 'object'
+			? (maxDelayTime.maxDelayTime ?? 1) : Number(maxDelayTime);
+		this._maxD = Math.max(0.001, Math.min(180, maxD || 1));
+		this.delayTime = new AudioParam(ctx,
+			typeof maxDelayTime === 'object' ? (maxDelayTime.delayTime ?? 0) : 0,
+			0, this._maxD);
+		this._cap = Math.ceil(this._maxD * ctx.sampleRate) + WA_QUANTUM;
+		this._bufL = new Float32Array(this._cap);
+		this._bufR = new Float32Array(this._cap);
+		this._wp = 0;
+	}
+	_process(t0, frames, sr, stamp) {
+		const inp = this._mixInputs(t0, frames, sr, stamp);
+		const l = new Float32Array(frames);
+		const r = new Float32Array(frames);
+		const inL = inp ? inp[0] : null;
+		const inR = inp ? inp[1] : null;
+		const dS = Math.max(0, Math.min(this._cap - 1, Math.round(this.delayTime._valueAt(t0) * sr)));
+		const cap = this._cap;
+		for (let i = 0; i < frames; i++) {
+			this._bufL[this._wp] = inL ? inL[i] : 0;
+			this._bufR[this._wp] = inR ? inR[i] : 0;
+			const rp = (this._wp - dS + cap) % cap;
+			l[i] = this._bufL[rp];
+			r[i] = this._bufR[rp];
+			this._wp = (this._wp + 1) % cap;
+		}
+		return [l, r];
+	}
+}
+
+class WaveShaperNode extends AudioNode {
+	constructor(ctx, opts = {}) {
+		super(ctx, 1, 1);
+		this.curve = opts.curve || null;
+		this.oversample = opts.oversample || 'none';
+	}
+	_process(t0, frames, sr, stamp) {
+		const inp = this._mixInputs(t0, frames, sr, stamp);
+		if (!inp || !this.curve || this.curve.length < 2)
+			return inp;
+		const c = this.curve, n = c.length - 1;
+		const l = inp[0], r = inp[1];
+		for (let i = 0; i < frames; i++) {
+			const xl = Math.max(-1, Math.min(1, l[i]));
+			const pl = (xl + 1) * 0.5 * n;
+			const il = Math.min(n - 1, Math.floor(pl));
+			l[i] = c[il] + (c[il + 1] - c[il]) * (pl - il);
+			const xr = Math.max(-1, Math.min(1, r[i]));
+			const pr = (xr + 1) * 0.5 * n;
+			const ir = Math.min(n - 1, Math.floor(pr));
+			r[i] = c[ir] + (c[ir + 1] - c[ir]) * (pr - ir);
+		}
+		return inp;
+	}
+}
+
+class DynamicsCompressorNode extends AudioNode {
+	constructor(ctx, opts = {}) {
+		super(ctx, 1, 1);
+		this.threshold = new AudioParam(ctx, opts.threshold ?? -24, -100, 0);
+		this.knee = new AudioParam(ctx, opts.knee ?? 30, 0, 40);
+		this.ratio = new AudioParam(ctx, opts.ratio ?? 12, 1, 20);
+		this.attack = new AudioParam(ctx, opts.attack ?? 0.003, 0, 1);
+		this.release = new AudioParam(ctx, opts.release ?? 0.25, 0, 1);
+		this.reduction = 0;
+	}
+}
+
+class AnalyserNode extends AudioNode {
+	constructor(ctx, opts = {}) {
+		super(ctx, 1, 1);
+		this._fftSize = opts.fftSize || 2048;
+		this.minDecibels = opts.minDecibels ?? -100;
+		this.maxDecibels = opts.maxDecibels ?? -30;
+		this.smoothingTimeConstant = opts.smoothingTimeConstant ?? 0.8;
+		this._ring = new Float32Array(32768);
+		this._wp = 0;
+		this._prevMag = null;
+	}
+	get fftSize() { return this._fftSize; }
+	set fftSize(v) {
+		v = v | 0;
+		if (v >= 32 && v <= 32768 && (v & (v - 1)) === 0)
+			this._fftSize = v;
+	}
+	get frequencyBinCount() { return this._fftSize >> 1; }
+	_process(t0, frames, sr, stamp) {
+		const inp = this._mixInputs(t0, frames, sr, stamp);
+		if (inp) {
+			const l = inp[0], r = inp[1];
+			for (let i = 0; i < frames; i++) {
+				this._ring[this._wp] = 0.5 * (l[i] + r[i]);
+				this._wp = (this._wp + 1) & 32767;
+			}
+		}
+		return inp;
+	}
+	getFloatTimeDomainData(arr) {
+		const n = Math.min(arr.length, this._fftSize);
+		const start = (this._wp - n + 32768) & 32767;
+		for (let i = 0; i < n; i++)
+			arr[i] = this._ring[(start + i) & 32767];
+	}
+	getByteTimeDomainData(arr) {
+		const n = Math.min(arr.length, this._fftSize);
+		const start = (this._wp - n + 32768) & 32767;
+		for (let i = 0; i < n; i++) {
+			const s = this._ring[(start + i) & 32767];
+			arr[i] = Math.max(0, Math.min(255, Math.floor(128 * (s + 1))));
+		}
+	}
+	_computeFreqDb(bins) {
+		const N = this._fftSize;
+		const time = new Float32Array(N);
+		this.getFloatTimeDomainData(time);
+		const out = new Float32Array(bins);
+		const kMax = Math.min(bins, N >> 1);
+		const step = N > 256 ? Math.floor(N / 256) : 1;
+		const samples = Math.floor(N / step);
+		if (!this._prevMag || this._prevMag.length !== bins)
+			this._prevMag = new Float32Array(bins);
+		const sm = Math.max(0, Math.min(1, this.smoothingTimeConstant));
+		for (let k = 0; k < kMax; k++) {
+			let re = 0, im = 0;
+			const w = -2 * Math.PI * k / samples;
+			for (let n = 0; n < samples; n++) {
+				const s = time[n * step];
+				const win = 0.5 - 0.5 * Math.cos(2 * Math.PI * n / samples);
+				const a = w * n;
+				re += s * win * Math.cos(a);
+				im += s * win * Math.sin(a);
+			}
+			const mag = Math.hypot(re, im) / samples;
+			const smoothed = sm * this._prevMag[k] + (1 - sm) * mag;
+			this._prevMag[k] = smoothed;
+			out[k] = smoothed > 1e-12 ? 20 * Math.log10(smoothed) : -120;
+		}
+		return out;
+	}
+	getFloatFrequencyData(arr) {
+		const db = this._computeFreqDb(Math.min(arr.length, this.frequencyBinCount));
+		for (let i = 0; i < db.length; i++)
+			arr[i] = db[i];
+	}
+	getByteFrequencyData(arr) {
+		const db = this._computeFreqDb(Math.min(arr.length, this.frequencyBinCount));
+		const minD = this.minDecibels, span = (this.maxDecibels - minD) || 70;
+		for (let i = 0; i < db.length; i++)
+			arr[i] = Math.max(0, Math.min(255, Math.floor(255 * (db[i] - minD) / span)));
+	}
+}
+
+class AudioProcessingEvent extends Event {
+	constructor(type, init = {}) {
+		super(type);
+		this.playbackTime = init.playbackTime || 0;
+		this.inputBuffer = init.inputBuffer || null;
+		this.outputBuffer = init.outputBuffer || null;
+	}
+}
+
+class ScriptProcessorNode extends AudioNode {
+	constructor(ctx, bufferSize = 0, inCh = 2, outCh = 2) {
+		super(ctx, inCh > 0 ? 1 : 0, outCh > 0 ? 1 : 0);
+		let bs = bufferSize | 0;
+		if (bs <= 0) bs = 2048;
+		else {
+			let p = 256;
+			while (p < bs && p < 16384) p <<= 1;
+			bs = p;
+		}
+		this.bufferSize = bs;
+		this._inCh = Math.max(1, Math.min(32, inCh | 0 || 2));
+		this._outCh = Math.max(1, Math.min(32, outCh | 0 || 2));
+		this._fifoL = new Float32Array(bs);
+		this._fifoR = new Float32Array(bs);
+		this._fifoPos = bs;
+		this._inL = new Float32Array(bs);
+		this._inR = new Float32Array(bs);
+		this._inPos = 0;
+	}
+	_onConnect() {
+		this.context._addActive(this);
+	}
+	_onDisconnect() {
+		if (!this._outputs.size && !this._paramOutputs.size)
+			this.context._removeActive(this);
+	}
+	_process(t0, frames, sr, stamp) {
+		const inp = this._mixInputs(t0, frames, sr, stamp);
+		const l = new Float32Array(frames);
+		const r = new Float32Array(frames);
+		let done = 0;
+		while (done < frames) {
+			if (this._fifoPos >= this.bufferSize) {
+				const inBuf = new AudioBuffer({
+					numberOfChannels: this._inCh,
+					length: this.bufferSize,
+					sampleRate: sr,
+				});
+				inBuf._ch[0].set(this._inL);
+				if (this._inCh > 1)
+					inBuf._ch[1].set(this._inR);
+				const outBuf = new AudioBuffer({
+					numberOfChannels: this._outCh,
+					length: this.bufferSize,
+					sampleRate: sr,
+				});
+				const ev = new AudioProcessingEvent('audioprocess', {
+					playbackTime: t0 + done / sr,
+					inputBuffer: inBuf,
+					outputBuffer: outBuf,
+				});
+				dispatch(this, ev);
+				this._fifoL.set(outBuf._ch[0]);
+				this._fifoR.set(this._outCh > 1 ? outBuf._ch[1] : outBuf._ch[0]);
+				this._fifoPos = 0;
+				this._inPos = 0;
+			}
+			const take = Math.min(frames - done, this.bufferSize - this._fifoPos);
+			for (let i = 0; i < take; i++) {
+				l[done + i] = this._fifoL[this._fifoPos + i];
+				r[done + i] = this._fifoR[this._fifoPos + i];
+				if (inp && this._inPos < this.bufferSize) {
+					this._inL[this._inPos] = inp[0][done + i];
+					this._inR[this._inPos] = inp[1][done + i];
+					this._inPos++;
+				}
+			}
+			this._fifoPos += take;
+			done += take;
+		}
+		return [l, r];
+	}
+}
+handlerProps(ScriptProcessorNode.prototype, ['audioprocess']);
+
+class ChannelSplitterNode extends AudioNode {
+	constructor(ctx, n = 6) {
+		const c = typeof n === 'object' ? (n.numberOfOutputs ?? 6) : (n | 0 || 6);
+		super(ctx, 1, c);
+	}
+}
+class ChannelMergerNode extends AudioNode {
+	constructor(ctx, n = 6) {
+		const c = typeof n === 'object' ? (n.numberOfInputs ?? 6) : (n | 0 || 6);
+		super(ctx, c, 1);
+	}
+}
+class AudioListener {
+	constructor(ctx) {
+		this.positionX = new AudioParam(ctx, 0);
+		this.positionY = new AudioParam(ctx, 0);
+		this.positionZ = new AudioParam(ctx, 0);
+		this.forwardX = new AudioParam(ctx, 0);
+		this.forwardY = new AudioParam(ctx, 0);
+		this.forwardZ = new AudioParam(ctx, -1);
+		this.upX = new AudioParam(ctx, 0);
+		this.upY = new AudioParam(ctx, 1);
+		this.upZ = new AudioParam(ctx, 0);
+	}
+	setPosition(x, y, z) {
+		this.positionX.value = x; this.positionY.value = y; this.positionZ.value = z;
+	}
+	setOrientation(x, y, z, ux, uy, uz) {
+		this.forwardX.value = x; this.forwardY.value = y; this.forwardZ.value = z;
+		this.upX.value = ux; this.upY.value = uy; this.upZ.value = uz;
+	}
+}
+class PannerNode extends AudioNode {
+	constructor(ctx, opts = {}) {
+		super(ctx, 1, 1);
+		this.panningModel = opts.panningModel || 'equalpower';
+		this.distanceModel = opts.distanceModel || 'inverse';
+		this.positionX = new AudioParam(ctx, opts.positionX ?? 0);
+		this.positionY = new AudioParam(ctx, opts.positionY ?? 0);
+		this.positionZ = new AudioParam(ctx, opts.positionZ ?? 0);
+		this.orientationX = new AudioParam(ctx, opts.orientationX ?? 1);
+		this.orientationY = new AudioParam(ctx, opts.orientationY ?? 0);
+		this.orientationZ = new AudioParam(ctx, opts.orientationZ ?? 0);
+		this.refDistance = opts.refDistance ?? 1;
+		this.maxDistance = opts.maxDistance ?? 10000;
+		this.rolloffFactor = opts.rolloffFactor ?? 1;
+		this.coneInnerAngle = opts.coneInnerAngle ?? 360;
+		this.coneOuterAngle = opts.coneOuterAngle ?? 360;
+		this.coneOuterGain = opts.coneOuterGain ?? 0;
+	}
+	setPosition(x, y, z) {
+		this.positionX.value = x; this.positionY.value = y; this.positionZ.value = z;
+	}
+	setOrientation(x, y, z) {
+		this.orientationX.value = x; this.orientationY.value = y; this.orientationZ.value = z;
+	}
+}
+class ConvolverNode extends AudioNode {
+	constructor(ctx, opts = {}) {
+		super(ctx, 1, 1);
+		this.buffer = opts.buffer || null;
+		this.normalize = opts.disableNormalization ? false : true;
+	}
+}
+class IIRFilterNode extends AudioNode {
+	constructor(ctx, opts = {}) {
+		super(ctx, 1, 1);
+		this._ff = opts.feedforward || [1];
+		this._fb = opts.feedback || [1];
+	}
+	getFrequencyResponse(freqHz, magOut, phaseOut) {
+		for (let i = 0; i < freqHz.length; i++) {
+			magOut[i] = 1;
+			phaseOut[i] = 0;
+		}
+	}
+}
+class MediaElementAudioSourceNode extends AudioNode {
+	constructor(ctx, opts = {}) {
+		super(ctx, 0, 1);
+		this.mediaElement = opts.mediaElement || null;
+	}
+}
+class MediaStreamAudioSourceNode extends AudioNode {
+	constructor(ctx, opts = {}) {
+		super(ctx, 0, 1);
+		this.mediaStream = opts.mediaStream || null;
+	}
+}
+class MediaStreamAudioDestinationNode extends AudioNode {
+	constructor(ctx) {
+		super(ctx, 1, 0);
+		this.stream = null;
+	}
+}
+
+class AudioWorkletProcessor {
+	constructor(options) {
+		this.port = options && options._port ? options._port : new MessageChannel().port1;
+	}
+}
+
+class AudioWorklet {
+	constructor(ctx) {
+		this._ctx = ctx;
+	}
+	addModule(moduleURL) {
+		const u = api.resolve(href, String(moduleURL)) || String(moduleURL);
+		const runSrc = (src) => {
+			const ctx = this._ctx;
+			const registerProcessor = (name, cls) => {
+				if (typeof name !== 'string' || !name)
+					throw new DOMException('Invalid processor name', 'NotSupportedError');
+				if (typeof cls !== 'function')
+					throw new TypeError('Processor must be a constructor');
+				ctx._workletProcs.set(name, cls);
+			};
+			const fn = new FunctionNative(
+				'AudioWorkletProcessor', 'registerProcessor',
+				'sampleRate', 'currentTime', 'currentFrame',
+				src
+			);
+			fn(AudioWorkletProcessor, registerProcessor,
+				ctx.sampleRate, ctx.currentTime, ctx._renderedFrames);
+		};
+		const local = localURL(u);
+		if (local) {
+			try {
+				runSrc(new TextDecoder().decode(local.body));
+				return Promise.resolve();
+			} catch (e) {
+				return Promise.reject(e);
+			}
+		}
+		return fetch(u).then((r) => {
+			if (!r.ok)
+				throw new DOMException('Failed to load AudioWorklet module: HTTP ' + r.status, 'AbortError');
+			return r.text();
+		}).then(runSrc);
+	}
+}
+
+class AudioWorkletNode extends AudioNode {
+	constructor(ctx, name, opts = {}) {
+		const nIn = opts.numberOfInputs ?? 1;
+		const nOut = opts.numberOfOutputs ?? 1;
+		super(ctx, nIn, nOut);
+		const Cls = ctx._workletProcs.get(name);
+		if (!Cls)
+			throw new DOMException('AudioWorkletProcessor "' + name + '" not registered', 'InvalidStateError');
+		const mc = new MessageChannel();
+		this.port = mc.port1;
+		this.parameters = new AudioParamMap();
+		const descs = Array.isArray(Cls.parameterDescriptors) ? Cls.parameterDescriptors : [];
+		for (const d of descs) {
+			const p = new AudioParam(ctx, d.defaultValue ?? 0,
+				d.minValue ?? -3.4e38, d.maxValue ?? 3.4e38, d.automationRate || 'a-rate');
+			if (opts.parameterData && d.name in opts.parameterData)
+				p.value = opts.parameterData[d.name];
+			this.parameters.set(d.name, p);
+		}
+		const popts = Object.assign({}, opts, { _port: mc.port2 });
+		this._proc = new Cls(popts);
+		if (!this._proc.port)
+			this._proc.port = mc.port2;
+		this._alive = true;
+		this._outCh = (opts.outputChannelCount && opts.outputChannelCount[0]) || 2;
+	}
+	_onConnect() {
+		if (this._alive)
+			this.context._addActive(this);
+	}
+	_onDisconnect() {
+		if (!this._outputs.size && !this._paramOutputs.size)
+			this.context._removeActive(this);
+	}
+	_process(t0, frames, sr, stamp) {
+		if (!this._alive || !this._proc || typeof this._proc.process !== 'function')
+			return null;
+		const inp = this._mixInputs(t0, frames, sr, stamp);
+		const inputs = this.numberOfInputs > 0
+			? [inp ? [inp[0], inp[1]] : [new Float32Array(frames), new Float32Array(frames)]]
+			: [];
+		const outL = new Float32Array(frames);
+		const outR = new Float32Array(frames);
+		const outChs = this._outCh === 1 ? [outL] : [outL, outR];
+		const outputs = this.numberOfOutputs > 0 ? [outChs] : [];
+		const params = {};
+		for (const [k, p] of this.parameters.entries()) {
+			const arr = new Float32Array(1);
+			arr[0] = p._valueAt(t0);
+			params[k] = arr;
+		}
+		let keep = true;
+		try {
+			keep = this._proc.process(inputs, outputs, params);
+		} catch (e) {
+			dispatch(this, new ErrorEvent('processorerror', { message: String(e), error: e }));
+			keep = false;
+		}
+		if (keep === false) {
+			this._alive = false;
+			this.context._removeActive(this);
+		}
+		return this._outCh === 1 ? [outL, new Float32Array(outL)] : [outL, outR];
+	}
+}
+handlerProps(AudioWorkletNode.prototype, ['processorerror']);
+
+function _decodeWavBuffer(ab) {
+	if (ab.byteLength < 44)
+		throw new DOMException('Invalid audio data', 'EncodingError');
+	const dv = new DataView(ab);
+	const tag = (o) => String.fromCharCode(
+		dv.getUint8(o), dv.getUint8(o + 1), dv.getUint8(o + 2), dv.getUint8(o + 3));
+	if (tag(0) !== 'RIFF' || tag(8) !== 'WAVE')
+		throw new DOMException('Unsupported audio format (WAV/PCM supported)', 'EncodingError');
+	let off = 12;
+	let fmt = 0, nch = 0, sr = 0, bps = 0;
+	let dataOff = -1, dataLen = 0;
+	while (off + 8 <= ab.byteLength) {
+		const id = tag(off);
+		const sz = dv.getUint32(off + 4, true);
+		const next = off + 8 + sz + (sz & 1);
+		if (id === 'fmt ' && off + 24 <= ab.byteLength) {
+			fmt = dv.getUint16(off + 8, true);
+			nch = dv.getUint16(off + 10, true);
+			sr = dv.getUint32(off + 12, true);
+			bps = dv.getUint16(off + 22, true);
+			if (fmt === 0xfffe && sz >= 40 && off + 34 <= ab.byteLength)
+				fmt = dv.getUint16(off + 32, true);
+		} else if (id === 'data') {
+			dataOff = off + 8;
+			dataLen = Math.min(sz, ab.byteLength - dataOff);
+		}
+		off = next;
+	}
+	if (dataOff < 0 || !nch || !sr || !bps || (fmt !== 1 && fmt !== 3))
+		throw new DOMException('Unsupported WAV encoding', 'EncodingError');
+	const bytesPerSample = bps >> 3;
+	const frameBytes = bytesPerSample * nch;
+	const frames = Math.floor(dataLen / frameBytes);
+	if (frames < 1)
+		throw new DOMException('Empty WAV data', 'EncodingError');
+	const buf = new AudioBuffer({ numberOfChannels: nch, length: frames, sampleRate: sr });
+	let p = dataOff;
+	for (let i = 0; i < frames; i++) {
+		for (let c = 0; c < nch; c++) {
+			let s = 0;
+			if (fmt === 3 && bps === 32) {
+				s = dv.getFloat32(p, true);
+			} else if (fmt === 1 && bps === 8) {
+				s = (dv.getUint8(p) - 128) / 128;
+			} else if (fmt === 1 && bps === 16) {
+				s = dv.getInt16(p, true) / 32768;
+			} else if (fmt === 1 && bps === 24) {
+				let v = dv.getUint8(p) | (dv.getUint8(p + 1) << 8) | (dv.getUint8(p + 2) << 16);
+				if (v & 0x800000) v |= 0xff000000;
+				s = v / 8388608;
+			} else if (fmt === 1 && bps === 32) {
+				s = dv.getInt32(p, true) / 2147483648;
+			}
+			buf._ch[c][i] = s;
+			p += bytesPerSample;
+		}
+	}
+	return buf;
+}
+
+class BaseAudioContext extends EventTarget {
+	constructor(sr = 44100, offline = false) {
+		super();
+		this._sr = Math.max(8000, Math.min(192000, Number(sr) || 44100));
+		this._offline = offline;
+		this._state = offline ? 'suspended' : 'running';
+		this._renderedFrames = 0;
+		this._stamp = 0;
+		this._activeSources = new Set();
+		this._workletProcs = new Map();
+		this.destination = new AudioDestinationNode(this, 2);
+		this.listener = new AudioListener(this);
+		this.audioWorklet = new AudioWorklet(this);
+	}
+	get sampleRate() { return this._sr; }
+	get state() { return this._state; }
+	get currentTime() { return this._renderedFrames / this._sr; }
+	_addActive(n) { this._activeSources.add(n); }
+	_removeActive(n) { this._activeSources.delete(n); }
+	createBuffer(nch, length, sampleRate) {
+		return new AudioBuffer({ numberOfChannels: nch, length, sampleRate });
+	}
+	createBufferSource() { return new AudioBufferSourceNode(this); }
+	createGain() { return new GainNode(this); }
+	createOscillator() { return new OscillatorNode(this); }
+	createConstantSource() { return new ConstantSourceNode(this); }
+	createStereoPanner() { return new StereoPannerNode(this); }
+	createBiquadFilter() { return new BiquadFilterNode(this); }
+	createDelay(maxDelayTime = 1) { return new DelayNode(this, maxDelayTime); }
+	createDynamicsCompressor() { return new DynamicsCompressorNode(this); }
+	createWaveShaper() { return new WaveShaperNode(this); }
+	createAnalyser() { return new AnalyserNode(this); }
+	createScriptProcessor(bufferSize = 0, inCh = 2, outCh = 2) {
+		return new ScriptProcessorNode(this, bufferSize, inCh, outCh);
+	}
+	createChannelSplitter(n = 6) { return new ChannelSplitterNode(this, n); }
+	createChannelMerger(n = 6) { return new ChannelMergerNode(this, n); }
+	createPanner() { return new PannerNode(this); }
+	createConvolver() { return new ConvolverNode(this); }
+	createIIRFilter(ff, fb) { return new IIRFilterNode(this, { feedforward: ff, feedback: fb }); }
+	createPeriodicWave(real, imag, opts) {
+		return new PeriodicWave(this, Object.assign({ real, imag }, opts));
+	}
+	decodeAudioData(audioData, successCb, errorCb) {
+		const ab = audioData instanceof ArrayBuffer ? audioData
+			: (ArrayBuffer.isView(audioData)
+				? audioData.buffer.slice(audioData.byteOffset, audioData.byteOffset + audioData.byteLength)
+				: null);
+		return new Promise((resolve, reject) => {
+			try {
+				if (!ab)
+					throw new TypeError('First argument must be an ArrayBuffer');
+				const decoded = _decodeWavBuffer(ab);
+				if (typeof successCb === 'function')
+					successCb(decoded);
+				resolve(decoded);
+			} catch (e) {
+				if (typeof errorCb === 'function')
+					errorCb(e);
+				reject(e);
+			}
+		});
+	}
+}
+handlerProps(BaseAudioContext.prototype, ['statechange']);
+
+class AudioContext extends BaseAudioContext {
+	constructor(opts = {}) {
+		super(opts && opts.sampleRate ? opts.sampleRate : 44100, false);
+		this.baseLatency = 0.016;
+		this.outputLatency = 0.05;
+		this._hid = 0;
+		this._opened = false;
+		this._timer = 0;
+		this._clockBase = 0;
+		this._clockAt = api.now();
+		this._lastPumpMs = 0;
+	}
+	get currentTime() {
+		if (this._timer)
+			return this._renderedFrames / this._sr;
+		if (this._state === 'running') {
+			const elapsed = Math.max(0, (api.now() - this._clockAt) / 1000);
+			return this._clockBase + elapsed;
+		}
+		return this._clockBase;
+	}
+	_ensureDevice() {
+		if (!this._opened && this._state !== 'closed') {
+			this._opened = true;
+			this._hid = api.audioOpen ? api.audioOpen(this._sr, 2) : 0;
+		}
+	}
+	_addActive(n) {
+		super._addActive(n);
+		if (this._state === 'running')
+			this._startPump();
+	}
+	_removeActive(n) {
+		super._removeActive(n);
+		if (this._activeSources.size === 0)
+			this._stopPump();
+	}
+	_startPump() {
+		if (this._timer || this._state !== 'running' || this._activeSources.size === 0)
+			return;
+		this._ensureDevice();
+		const nowTime = this.currentTime;
+		this._renderedFrames = Math.max(this._renderedFrames, Math.floor(nowTime * this._sr));
+		this._lastPumpMs = api.now();
+		this._timer = addTimer(() => this._pump(), 16, [], true);
+		this._pump();
+	}
+	_stopPump() {
+		if (!this._timer)
+			return;
+		timers.delete(this._timer);
+		this._timer = 0;
+		this._clockBase = this._renderedFrames / this._sr;
+		this._clockAt = api.now();
+	}
+	_pump() {
+		if (this._state !== 'running' || this._activeSources.size === 0) {
+			this._stopPump();
+			return;
+		}
+		const nowMs = api.now();
+		let needFrames = 0;
+		if (this._hid > 0 && api.audioQueued) {
+			const target = Math.max(1024, Math.ceil(this._sr * 0.065));
+			const queued = api.audioQueued(this._hid);
+			needFrames = Math.max(0, target - queued);
+		} else {
+			const dtMs = Math.min(100, Math.max(16, nowMs - this._lastPumpMs));
+			needFrames = Math.ceil((dtMs * this._sr) / 1000);
+		}
+		this._lastPumpMs = nowMs;
+		const quanta = Math.min(32, Math.ceil(needFrames / WA_QUANTUM));
+		for (let q = 0; q < quanta; q++) {
+			if (this._activeSources.size === 0) {
+				this._stopPump();
+				break;
+			}
+			const t0 = this._renderedFrames / this._sr;
+			const pair = this.destination._render(t0, WA_QUANTUM, this._sr, ++this._stamp);
+			if (this._hid > 0 && api.audioWrite) {
+				if (pair)
+					api.audioWrite(this._hid, pair[0], pair[1], WA_QUANTUM);
+				else
+					api.audioWrite(this._hid, WA_SILENCE, null, WA_QUANTUM);
+			}
+			this._renderedFrames += WA_QUANTUM;
+		}
+	}
+	resume() {
+		if (this._state === 'closed')
+			return Promise.reject(new DOMException('AudioContext is closed', 'InvalidStateError'));
+		if (this._state !== 'running') {
+			this._state = 'running';
+			this._clockAt = api.now();
+			if (this._hid > 0 && api.audioSuspend)
+				api.audioSuspend(this._hid, false);
+			if (this._activeSources.size > 0)
+				this._startPump();
+			dispatch(this, new Event('statechange'));
+		}
+		return Promise.resolve();
+	}
+	suspend() {
+		if (this._state === 'closed')
+			return Promise.reject(new DOMException('AudioContext is closed', 'InvalidStateError'));
+		if (this._state !== 'suspended') {
+			this._clockBase = this.currentTime;
+			this._stopPump();
+			this._state = 'suspended';
+			if (this._hid > 0 && api.audioSuspend)
+				api.audioSuspend(this._hid, true);
+			dispatch(this, new Event('statechange'));
+		}
+		return Promise.resolve();
+	}
+	close() {
+		if (this._state !== 'closed') {
+			this._clockBase = this.currentTime;
+			this._stopPump();
+			this._state = 'closed';
+			if (this._hid > 0 && api.audioClose) {
+				api.audioClose(this._hid);
+				this._hid = 0;
+			}
+			dispatch(this, new Event('statechange'));
+		}
+		return Promise.resolve();
+	}
+	getOutputTimestamp() {
+		return { contextTime: this.currentTime, performanceTime: performance.now() };
+	}
+	createMediaElementSource(el) {
+		return new MediaElementAudioSourceNode(this, { mediaElement: el });
+	}
+	createMediaStreamSource(stream) {
+		return new MediaStreamAudioSourceNode(this, { mediaStream: stream });
+	}
+	createMediaStreamDestination() {
+		return new MediaStreamAudioDestinationNode(this);
+	}
+}
+
+class OfflineAudioCompletionEvent extends Event {
+	constructor(type, init = {}) {
+		super(type);
+		this.renderedBuffer = init.renderedBuffer || null;
+	}
+}
+
+class OfflineAudioContext extends BaseAudioContext {
+	constructor(a, b, c) {
+		let nch, len, sr;
+		if (a && typeof a === 'object') {
+			nch = a.numberOfChannels ?? 1;
+			len = a.length;
+			sr = a.sampleRate;
+		} else {
+			nch = a;
+			len = b;
+			sr = c;
+		}
+		super(sr, true);
+		this._nch = Math.max(1, Math.min(32, nch | 0 || 1));
+		this.length = Math.max(1, len | 0);
+		this._rendering = false;
+	}
+	startRendering() {
+		if (this._rendering)
+			return Promise.reject(new DOMException('Rendering already started', 'InvalidStateError'));
+		this._rendering = true;
+		this._state = 'running';
+		const out = new AudioBuffer({
+			numberOfChannels: this._nch,
+			length: this.length,
+			sampleRate: this._sr,
+		});
+		const total = this.length;
+		let pos = 0;
+		while (pos < total) {
+			const take = Math.min(WA_QUANTUM, total - pos);
+			const t0 = pos / this._sr;
+			const pair = this.destination._render(t0, take, this._sr, ++this._stamp);
+			if (pair) {
+				const l = pair[0], r = pair[1];
+				for (let i = 0; i < take; i++) {
+					out._ch[0][pos + i] = l[i];
+					if (this._nch > 1)
+						out._ch[1][pos + i] = r[i];
+				}
+			}
+			pos += take;
+			this._renderedFrames = pos;
+		}
+		this._state = 'closed';
+		dispatch(this, new OfflineAudioCompletionEvent('complete', { renderedBuffer: out }));
+		dispatch(this, new Event('statechange'));
+		return Promise.resolve(out);
+	}
+	suspend() { return Promise.resolve(); }
+	resume() { return Promise.resolve(); }
+}
+handlerProps(OfflineAudioContext.prototype, ['complete']);
+
 const globals = {
 	EventSource, ClipboardItem, MediaMetadata, MediaSession, WebAssembly,
+	BaseAudioContext, AudioContext, webkitAudioContext: AudioContext,
+	OfflineAudioContext, webkitOfflineAudioContext: OfflineAudioContext,
+	AudioNode, AudioScheduledSourceNode, AudioDestinationNode, AudioParam,
+	AudioParamMap, AudioBuffer, AudioBufferSourceNode, OscillatorNode,
+	ConstantSourceNode, GainNode, StereoPannerNode, BiquadFilterNode,
+	DelayNode, WaveShaperNode, DynamicsCompressorNode, AnalyserNode,
+	ScriptProcessorNode, ChannelSplitterNode, ChannelMergerNode,
+	PannerNode, AudioListener, ConvolverNode, IIRFilterNode, PeriodicWave,
+	MediaElementAudioSourceNode, MediaStreamAudioSourceNode,
+	MediaStreamAudioDestinationNode, AudioProcessingEvent,
+	OfflineAudioCompletionEvent, AudioWorklet, AudioWorkletNode,
+	AudioWorkletProcessor,
 	window: g, self: g,
 	top: topWinId && topWinId !== myWinId ? windowProxyFor(topWinId) : g,
 	parent: parentWinId ? windowProxyFor(parentWinId) : g,
 	frames: g, opener: null,
 	frameElement: null, closed: false, length: 0, name: initialWindowName,
-	status: '', origin: '', isSecureContext: true, crossOriginIsolated: false,
+	status: '', origin: '', isSecureContext: true, crossOriginIsolated: !!api.coi,
 	location, history, navigator, screen, visualViewport, performance, console, CSS,
 	crypto, CryptoKey,
 	CSSStyleSheet, CSSRule, CSSStyleRule: CSSRule, CSSMediaRule: CSSRule,
@@ -12593,7 +14177,7 @@ if (api.worker) {
 		'indexedDB', 'IDBFactory', 'IDBDatabase', 'IDBObjectStore', 'IDBTransaction',
 		'IDBRequest', 'IDBOpenDBRequest', 'IDBKeyRange', 'caches', 'CacheStorage', 'Cache', 'URL', 'URLSearchParams',
 		'TextEncoder', 'TextDecoder', 'Blob', 'File', 'FileReader', 'FileReaderSync', 'FormData',
-		'Headers', 'Request', 'Response', 'ReadableStream', 'WebSocket', 'fetch',
+		'Headers', 'Request', 'Response', 'ReadableStream', 'WebSocket', 'Worker', 'fetch',
 		'XMLHttpRequest', 'XMLHttpRequestEventTarget',
 		'XMLHttpRequestUpload', 'AbortController', 'AbortSignal', 'btoa',
 		'atob', 'setTimeout', 'setInterval', 'clearTimeout',

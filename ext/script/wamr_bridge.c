@@ -18,6 +18,14 @@ struct wamr_cb {
 	size_t nresults;
 };
 
+struct wamr_exp_func {
+	wasm_func_t *fn;
+	wasm_valkind_t *param_kinds;
+	size_t nparams;
+	wasm_valkind_t *result_kinds;
+	size_t nresults;
+};
+
 struct wamr_slot {
 	int used;
 	JSContext *js;
@@ -35,6 +43,7 @@ struct wamr_slot {
 	struct wamr_cb *imp_cbs;
 	size_t n_imp_cbs;
 	char **names;
+	struct wamr_exp_func *exp_funcs;
 	size_t nexports;
 };
 
@@ -104,6 +113,13 @@ static void wamr_free_slot(int id)
 		for (i = 0; i < s->nexports; i++)
 			free(s->names[i]);
 		free(s->names);
+	}
+	if (s->exp_funcs) {
+		for (i = 0; i < s->nexports; i++) {
+			free(s->exp_funcs[i].param_kinds);
+			free(s->exp_funcs[i].result_kinds);
+		}
+		free(s->exp_funcs);
 	}
 	if (s->module)
 		wasm_module_delete(s->module);
@@ -575,8 +591,10 @@ static JSValue n_wasm_instantiate(JSContext *js, JSValueConst this_val, int argc
 	wasm_instance_exports(s->instance, &s->exports);
 	wasm_module_exports(s->module, &ex_types);
 	s->nexports = s->exports.size;
-	if (s->nexports > 0)
+	if (s->nexports > 0) {
 		s->names = calloc(s->nexports, sizeof(char *));
+		s->exp_funcs = calloc(s->nexports, sizeof(struct wamr_exp_func));
+	}
 
 	out = JS_NewObject(js);
 	exp_obj = JS_NewObject(js);
@@ -593,7 +611,33 @@ static JSValue n_wasm_instantiate(JSContext *js, JSValueConst this_val, int argc
 		if (s->names)
 			s->names[i] = wamr_strdup(name);
 		if (kind == WASM_EXTERN_FUNC) {
-			JS_SetPropertyStr(js, exp_obj, name, JS_NewString(js, "func"));
+			if (s->exp_funcs && s->exports.data[i]) {
+				wasm_func_t *fn = wasm_extern_as_func(s->exports.data[i]);
+				wasm_functype_t *ft = fn ? wasm_func_type(fn) : NULL;
+				const wasm_valtype_vec_t *pt = ft ? wasm_functype_params(ft) : NULL;
+				const wasm_valtype_vec_t *rt = ft ? wasm_functype_results(ft) : NULL;
+				size_t j;
+				s->exp_funcs[i].fn = fn;
+				if (pt && pt->size > 0) {
+					s->exp_funcs[i].param_kinds = malloc(pt->size * sizeof(wasm_valkind_t));
+					if (s->exp_funcs[i].param_kinds) {
+						s->exp_funcs[i].nparams = pt->size;
+						for (j = 0; j < pt->size; j++)
+							s->exp_funcs[i].param_kinds[j] = wasm_valtype_kind(pt->data[j]);
+					}
+				}
+				if (rt && rt->size > 0) {
+					s->exp_funcs[i].result_kinds = malloc(rt->size * sizeof(wasm_valkind_t));
+					if (s->exp_funcs[i].result_kinds) {
+						s->exp_funcs[i].nresults = rt->size;
+						for (j = 0; j < rt->size; j++)
+							s->exp_funcs[i].result_kinds[j] = wasm_valtype_kind(rt->data[j]);
+					}
+				}
+				if (ft)
+					wasm_functype_delete(ft);
+			}
+			JS_SetPropertyStr(js, exp_obj, name, JS_NewInt32(js, i));
 		} else if (kind == WASM_EXTERN_MEMORY) {
 			if (!s->memory && s->exports.data[i])
 				s->memory = wasm_extern_as_memory(s->exports.data[i]);
@@ -633,64 +677,84 @@ static JSValue n_wasm_call(JSContext *js, JSValueConst this_val, int argc,
 	JSValueConst *argv)
 {
 	int32_t id = -1;
-	const char *fname = NULL;
 	struct wamr_slot *s;
 	size_t idx = 0, nparams = 0, nresults = 0, i;
 	wasm_func_t *fn = NULL;
-	wasm_functype_t *ft = NULL;
-	const wasm_valtype_vec_t *params = NULL, *results = NULL;
+	const wasm_valkind_t *param_kinds = NULL;
+	wasm_val_t stack_args[16], stack_rets[4];
 	wasm_val_vec_t args, rets;
 	wasm_trap_t *trap = NULL;
 	JSValue ret = JS_UNDEFINED;
 
 	(void)this_val;
 	if (argc < 2)
-		return JS_ThrowTypeError(js, "wasmCall(id, name, ...args)");
+		return JS_ThrowTypeError(js, "wasmCall(id, nameOrIdx, ...args)");
 	JS_ToInt32(js, &id, argv[0]);
 	if (!slot_valid_for(js, id))
 		return JS_ThrowRangeError(js, "Invalid WAMR instance id");
-	fname = JS_ToCString(js, argv[1]);
-	if (!fname)
-		return JS_EXCEPTION;
 
 	s = &g_slots[id];
-	if (!find_export_idx(s, fname, &idx) || !s->exports.data[idx]) {
+	if (JS_IsNumber(argv[1])) {
+		int32_t eidx = -1;
+		JS_ToInt32(js, &eidx, argv[1]);
+		if (eidx < 0 || (size_t)eidx >= s->nexports || !s->exports.data[eidx])
+			return JS_ThrowTypeError(js, "WAMR export function not found");
+		idx = (size_t)eidx;
+	} else {
+		const char *fname = JS_ToCString(js, argv[1]);
+		if (!fname)
+			return JS_EXCEPTION;
+		if (!find_export_idx(s, fname, &idx) || !s->exports.data[idx]) {
+			JS_FreeCString(js, fname);
+			return JS_ThrowTypeError(js, "WAMR export function not found");
+		}
 		JS_FreeCString(js, fname);
-		return JS_ThrowTypeError(js, "WAMR export function not found");
 	}
-	JS_FreeCString(js, fname);
 
-	fn = wasm_extern_as_func(s->exports.data[idx]);
-	if (!fn)
-		return JS_ThrowTypeError(js, "WAMR export is not a function");
-
-	ft = wasm_func_type(fn);
-	params = ft ? wasm_functype_params(ft) : NULL;
-	results = ft ? wasm_functype_results(ft) : NULL;
-	nparams = params ? params->size : 0;
-	nresults = results ? results->size : 0;
+	if (s->exp_funcs && s->exp_funcs[idx].fn) {
+		fn = s->exp_funcs[idx].fn;
+		param_kinds = s->exp_funcs[idx].param_kinds;
+		nparams = s->exp_funcs[idx].nparams;
+		nresults = s->exp_funcs[idx].nresults;
+	} else {
+		fn = wasm_extern_as_func(s->exports.data[idx]);
+		if (!fn)
+			return JS_ThrowTypeError(js, "WAMR export is not a function");
+	}
 
 	memset(&args, 0, sizeof(args));
 	memset(&rets, 0, sizeof(rets));
 	if (nparams > 0) {
-		wasm_val_vec_new_uninitialized(&args, nparams);
-		args.num_elems = nparams;
+		if (nparams <= 16) {
+			args.size = nparams;
+			args.num_elems = nparams;
+			args.size_of_elem = sizeof(wasm_val_t);
+			args.data = stack_args;
+		} else {
+			wasm_val_vec_new_uninitialized(&args, nparams);
+			args.num_elems = nparams;
+		}
 		for (i = 0; i < nparams; i++) {
-			wasm_valkind_t vk = wasm_valtype_kind(params->data[i]);
+			wasm_valkind_t vk = param_kinds ? param_kinds[i] : WASM_I32;
 			JSValue av = (2 + (int)i < argc) ? argv[2 + (int)i] : JS_UNDEFINED;
 			js_to_wasm_val(js, av, vk, &args.data[i]);
 		}
 	}
 	if (nresults > 0) {
-		wasm_val_vec_new_uninitialized(&rets, nresults);
-		rets.num_elems = nresults;
+		if (nresults <= 4) {
+			rets.size = nresults;
+			rets.num_elems = nresults;
+			rets.size_of_elem = sizeof(wasm_val_t);
+			rets.data = stack_rets;
+		} else {
+			wasm_val_vec_new_uninitialized(&rets, nresults);
+			rets.num_elems = nresults;
+		}
 	}
-	if (ft)
-		wasm_functype_delete(ft);
 
 	s->js_exc_pending = 0;
 	trap = wasm_func_call(fn, &args, &rets);
-	if (args.data)
+	if (args.data && args.data != stack_args)
 		wasm_val_vec_delete(&args);
 
 	/* If Wasm grew linear memory during the call, detach stale ArrayBuffer */
@@ -709,7 +773,7 @@ static JSValue n_wasm_call(JSContext *js, JSValueConst this_val, int argc,
 		wasm_trap_message(trap, &tmsg);
 		copy_wasm_name(&tmsg, tbuf, sizeof(tbuf));
 		wasm_name_delete(&tmsg);
-		if (rets.data)
+		if (rets.data && rets.data != stack_rets)
 			wasm_val_vec_delete(&rets);
 		wasm_trap_delete(trap);
 		s->js_exc_pending = 0;
@@ -729,7 +793,7 @@ static JSValue n_wasm_call(JSContext *js, JSValueConst this_val, int argc,
 			JS_SetPropertyUint32(js, ret, (uint32_t)i,
 				wasm_val_to_js(js, &rets.data[i]));
 	}
-	if (rets.data)
+	if (rets.data && rets.data != stack_rets)
 		wasm_val_vec_delete(&rets);
 	return ret;
 }

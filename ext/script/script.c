@@ -20,6 +20,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 static void tgs_log_console(int kind, const char *text) {
     const char *en = getenv("TGS_LOG_CONSOLE");
@@ -60,6 +61,9 @@ extern const JSCFunctionListEntry soie_wamr_natives[];
 extern const size_t soie_wamr_natives_count;
 extern void soie_wamr_cleanup_ctx(JSContext *js);
 #endif
+extern const JSCFunctionListEntry soie_webaudio_natives[];
+extern const size_t soie_webaudio_natives_count;
+extern void soie_webaudio_cleanup_ctx(JSContext *js);
 
 /* longest a script may run at once: a runaway loop stops there, but an
  * interrupted page is broken for good (its promises reject in silence),
@@ -110,6 +114,7 @@ struct sctx {
 	JSValue docw;		/* the page's document's wrapper, held */
 	double deadline;
 	double stopped;		/* the deadline already reported */
+	unsigned int intr_tick;	/* throttle clock_gettime in interrupt() */
 	soie_node *written;	/* document.write: the last inserted node */
 	char **map_from, **map_to;	/* the import map */
 	int nmap;
@@ -165,6 +170,8 @@ struct wmsg {
 	int kind, level;	/* W_*; a log's SOIE_MSG_* */
 	int nports;
 	unsigned int ports[MAX_WMSG_PORTS];
+	uint8_t **sabs;
+	size_t nsabs;
 	size_t len;
 	char data[];		/* serialized value, or text */
 };
@@ -413,7 +420,11 @@ static int interrupt(JSRuntime *rt, void *opaque)
 	/* a worker may compute as long as it likes, until terminated */
 	if (c->self)
 		return stopped(c->self);
-	if (!c->deadline || now_ms() <= c->deadline)
+	if (!c->deadline)
+		return 0;
+	if ((++c->intr_tick & 7u) != 0)
+		return 0;
+	if (now_ms() <= c->deadline)
 		return 0;
 	/* said once: inside a promise job the stop is a silent rejection,
 	 * the page just stays half done (a loader spinning for ever) */
@@ -3281,10 +3292,52 @@ static struct sctx *ctx_new(soie_node *doc, const char *url,
 	const soie_script_host *host, struct wk *self);
 static void stop(void *ctx);
 static int tick(void *ctx);
+static void deliver_workers(struct sctx *c);
 static void ws_dispatch(struct sctx *c, unsigned int ws_id, int kind,
 	int code, int was_clean, const void *bytes, size_t len);
 static int extract_port_ids(JSContext *js, JSValueConst arr,
 	unsigned int *out, int cap);
+
+/* SharedArrayBuffer allocator shared across the page and its workers */
+struct sab_hdr {
+	int ref;
+	int pad;
+	uint64_t align;
+};
+
+static void *sab_alloc(void *opaque, size_t size)
+{
+	struct sab_hdr *h = calloc(1, sizeof(*h) + size);
+
+	(void)opaque;
+	if (!h)
+		return NULL;
+	h->ref = 1;
+	return h + 1;
+}
+
+static void sab_free(void *opaque, void *ptr)
+{
+	struct sab_hdr *h;
+
+	(void)opaque;
+	if (!ptr)
+		return;
+	h = (struct sab_hdr *)ptr - 1;
+	if (__atomic_sub_fetch(&h->ref, 1, __ATOMIC_ACQ_REL) == 0)
+		free(h);
+}
+
+static void sab_dup(void *opaque, void *ptr)
+{
+	struct sab_hdr *h;
+
+	(void)opaque;
+	if (!ptr)
+		return;
+	h = (struct sab_hdr *)ptr - 1;
+	__atomic_add_fetch(&h->ref, 1, __ATOMIC_RELAXED);
+}
 
 /* Append m to *list; jobs_lock held */
 static void wmsg_add(struct wmsg **list, struct wmsg *m)
@@ -3305,25 +3358,35 @@ static struct wmsg *wmsg_text(int kind, int level, const char *text)
 	m->kind = kind;
 	m->level = level;
 	m->nports = 0;
+	m->sabs = NULL;
+	m->nsabs = 0;
 	m->len = n;
 	memcpy(m->data, text, n + 1);
 	return m;
 }
 
-/* A worker's message, log or error, for its page */
+/* A worker's message, log or error, for its page or parent worker */
 static void to_page(struct wk *w, struct wmsg *m)
 {
 	pthread_mutex_lock(&jobs_lock);
 	wmsg_add(&w->out, m);
+	if (w->page && w->page->self)
+		pthread_cond_signal(&w->page->self->wake);
 	pthread_mutex_unlock(&jobs_lock);
 }
 
 static void wmsg_free_all(struct wmsg *m)
 {
 	struct wmsg *next;
+	size_t i;
 
 	for (; m; m = next) {
 		next = m->next;
+		if (m->sabs) {
+			for (i = 0; i < m->nsabs; i++)
+				sab_free(NULL, m->sabs[i]);
+			free(m->sabs);
+		}
 		free(m);
 	}
 }
@@ -3376,32 +3439,60 @@ static void wk_ws_del(struct wk *w, unsigned int id)
 /* v serialized; NULL with an exception (a function, a symbol...) */
 static struct wmsg *wmsg_value(JSContext *js, JSValueConst v)
 {
-	size_t len;
-	uint8_t *b = JS_WriteObject(js, &len, v, JS_WRITE_OBJ_REFERENCE);
+	size_t len, nsabs = 0, i;
+	uint8_t **sab_tab = NULL;
+	int flags = JS_WRITE_OBJ_REFERENCE | JS_WRITE_OBJ_SAB;
+	uint8_t *b = JS_WriteObject2(js, &len, v, flags, &sab_tab, &nsabs);
 	struct wmsg *m;
 
 	if (!b) {
 		JS_FreeValue(js, JS_GetException(js));
 		JS_RunGC(JS_GetRuntime(js));
-		b = JS_WriteObject(js, &len, v, JS_WRITE_OBJ_REFERENCE);
+		sab_tab = NULL;
+		nsabs = 0;
+		b = JS_WriteObject2(js, &len, v, flags, &sab_tab, &nsabs);
 		if (!b)
 			return NULL;
 	}
 	m = malloc(sizeof(*m) + len);
 	if (!m)
 		abort();
+	m->next = NULL;
 	m->kind = W_MESSAGE;
+	m->level = 0;
 	m->nports = 0;
+	m->sabs = NULL;
+	m->nsabs = 0;
+	if (nsabs > 0) {
+		m->sabs = malloc(nsabs * sizeof(*m->sabs));
+		if (!m->sabs)
+			abort();
+		memcpy(m->sabs, sab_tab, nsabs * sizeof(*m->sabs));
+		m->nsabs = nsabs;
+		for (i = 0; i < nsabs; i++)
+			sab_dup(NULL, m->sabs[i]);
+	}
 	m->len = len;
 	memcpy(m->data, b, len);
 	js_free(js, b);
+	js_free(js, sab_tab);
 	return m;
 }
 
 static JSValue wmsg_read(JSContext *js, const struct wmsg *m)
 {
 	return JS_ReadObject(js, (const uint8_t *)m->data, m->len,
-		JS_READ_OBJ_REFERENCE);
+		JS_READ_OBJ_REFERENCE | JS_READ_OBJ_SAB);
+}
+
+static int workers_pending(const struct sctx *c)
+{
+	const struct wk *w;
+
+	for (w = c->workers; w; w = w->next)
+		if (w->out || w->done)
+			return 1;
+	return 0;
 }
 
 static struct wk *worker_of(struct sctx *c, int id)
@@ -3647,9 +3738,11 @@ static void *wk_main(void *arg)
 				we->was_clean, we->data, we->len);
 		wwsev_free_all(wsin);
 		deliver_wports(c);
+		deliver_workers(c);
 		d = tick(c);
-		if (!stopped(w) && !c->closing && wport_pending(c)) {
+		if (!stopped(w) && !c->closing && (wport_pending(c) || c->workers)) {
 			deliver_wports(c);
+			deliver_workers(c);
 			d = tick(c);
 		}
 		pthread_mutex_lock(&jobs_lock);
@@ -3657,7 +3750,8 @@ static void *wk_main(void *arg)
 			pthread_mutex_unlock(&jobs_lock);
 			break;
 		}
-		if (!w->in && !w->ws_in && !c->bc_in && !wport_pending(c) && !c->done && d != 0)
+		if (!w->in && !w->ws_in && !c->bc_in && !wport_pending(c) &&
+		    !workers_pending(c) && !c->done && d != 0)
 			wk_wait(w, d);
 		pthread_mutex_unlock(&jobs_lock);
 	}
@@ -3681,6 +3775,8 @@ static void *wk_main(void *arg)
 out:
 	pthread_mutex_lock(&jobs_lock);
 	w->done = 1;
+	if (w->page && w->page->self)
+		pthread_cond_signal(&w->page->self->wake);
 	pthread_mutex_unlock(&jobs_lock);
 	return NULL;
 }
@@ -3806,7 +3902,7 @@ static JSValue n_worker_post(JSContext *js, JSValueConst this, int argc,
 		memcpy(m->ports, ports, (size_t)nports * sizeof(*ports));
 	pthread_mutex_lock(&jobs_lock);
 	if (id && (w->done || stopped(w))) {
-		free(m);
+		wmsg_free_all(m);
 	} else {
 		if (nports > 0)
 			wport_mark_transit(root_page(c), m->ports, nports);
@@ -3815,6 +3911,8 @@ static JSValue n_worker_post(JSContext *js, JSValueConst this, int argc,
 			pthread_cond_signal(&w->wake);
 		} else {
 			wmsg_add(&c->self->out, m);
+			if (c->self->page && c->self->page->self)
+				pthread_cond_signal(&c->self->page->self->wake);
 		}
 	}
 	pthread_mutex_unlock(&jobs_lock);
@@ -7328,6 +7426,16 @@ static struct sctx *ctx_new(soie_node *doc, const char *url,
 		free(c);
 		return NULL;
 	}
+	{
+		JSSharedArrayBufferFunctions sf;
+
+		memset(&sf, 0, sizeof(sf));
+		sf.sab_alloc = sab_alloc;
+		sf.sab_free = sab_free;
+		sf.sab_dup = sab_dup;
+		JS_SetSharedArrayBufferFunctions(c->rt, &sf);
+	}
+	JS_SetCanBlock(c->rt, self ? 1 : 0);
 	JS_SetHostPromiseRejectionTracker(c->rt, promise_rejection, c);
 	(void)self;
 	JS_SetMemoryLimit(c->rt, memory_limit());
@@ -7381,8 +7489,12 @@ static struct sctx *ctx_new(soie_node *doc, const char *url,
 	JS_SetPropertyFunctionList(c->js, c->api, soie_wamr_natives,
 		soie_wamr_natives_count);
 #endif
+	JS_SetPropertyFunctionList(c->js, c->api, soie_webaudio_natives,
+		soie_webaudio_natives_count);
 	JS_SetPropertyStr(c->js, c->api, "url", JS_NewString(c->js, url));
 	JS_SetPropertyStr(c->js, c->api, "worker", JS_NewBool(c->js, !!self));
+	JS_SetPropertyStr(c->js, c->api, "coi",
+		JS_NewBool(c->js, host && (host->flags & SOIE_HOST_COI)));
 	{
 		const char *custom_ua = getenv("SOIE_USER_AGENT");
 		const char *ua_mode = getenv("SOIE_UA_MODE");
@@ -7583,6 +7695,7 @@ static void stop(void *ctx)
 #ifdef SOIE_WASM
 	soie_wamr_cleanup_ctx(c->js);
 #endif
+	soie_webaudio_cleanup_ctx(c->js);
 	JS_FreeContext(c->js);
 	JS_FreeRuntime(c->rt);
 	/* no wrapper points to them any more */

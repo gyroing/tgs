@@ -67,13 +67,26 @@ fi
 *)       WAMR_PLATFORM="linux" ;;
 esac
 
-# Standalone CMake wrapper inside vendor/wamr/tgs-cmake (gitignored)
+# Standalone CMake wrapper inside tools/wamr-cmake
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
 WAMR_DIR="${WAMR_DIR:-$REPO_ROOT/vendor/wamr}"
 CMAKE_SRC="$REPO_ROOT/tools/wamr-cmake"
 BUILD_DIR="${WAMR_DIR}/build"
+PATCH_FILE="$REPO_ROOT/patches/wamr-tgs.patch"
 mkdir -p "$CMAKE_SRC" "$BUILD_DIR"
+
+# Apply TGS WAMR patch (defer start/ctors until after C-API imports are linked)
+if [ -f "$PATCH_FILE" ]; then
+  if ! grep -q "disabled for WebAssembly JS spec" "${WAMR_DIR}/core/iwasm/interpreter/wasm_runtime.c" 2>/dev/null; then
+    echo "[wamr] Applying patches/wamr-tgs.patch ..."
+    if [ -d "${WAMR_DIR}/.git" ] && command -v git >/dev/null 2>&1; then
+      git -C "$WAMR_DIR" apply "$PATCH_FILE"
+    else
+      patch -p1 -d "$WAMR_DIR" < "$PATCH_FILE"
+    fi
+  fi
+fi
 
 
 GEN_ARGS=""
@@ -83,15 +96,21 @@ fi
 
 echo "[wamr] Configuring vmlib (platform=${WAMR_PLATFORM}, target=${WAMR_TARGET}) ..."
 rm -rf "$BUILD_DIR"
-# shellcheck disable=SC2086
-COMPAT_DIR="${BUILD_DIR}/compat"; COMPAT_CFLAGS=""; if ! printf "#include <sys/timeb.h>\n" | "${CC:-cc}" -fsyntax-only -x c - >/dev/null 2>&1; then mkdir -p "${COMPAT_DIR}/sys" && printf "#ifndef _TGS_COMPAT_SYS_TIMEB_H\n#define _TGS_COMPAT_SYS_TIMEB_H\n#include <sys/time.h>\nstruct timeb { time_t time; unsigned short millitm; short timezone; short dstflag; };\n#endif\n" > "${COMPAT_DIR}/sys/timeb.h" && COMPAT_CFLAGS="-isystem ${COMPAT_DIR}"; fi
 WAMR_ABS=$(CDPATH= cd -- "$WAMR_DIR" && pwd)
 COMPAT_CFLAGS=""
-if ! printf "#include <sys/timeb.h>\n" | "${CC:-cc}" -fsyntax-only -x c - >/dev/null 2>&1; then mkdir -p "${BUILD_DIR}/compat/sys" && printf "#ifndef _TGS_COMPAT_SYS_TIMEB_H\n#define _TGS_COMPAT_SYS_TIMEB_H\n#include <sys/time.h>\nstruct timeb { time_t time; unsigned short millitm; short timezone; short dstflag; };\n#endif\n" > "${BUILD_DIR}/compat/sys/timeb.h" && COMPAT_CFLAGS="-isystem ${BUILD_DIR}/compat"; fi
+if ! printf "#include <sys/timeb.h>\n" | "${CC:-cc}" -fsyntax-only -x c - >/dev/null 2>&1; then
+  mkdir -p "${BUILD_DIR}/compat/sys"
+  printf "#ifndef _TGS_COMPAT_SYS_TIMEB_H\n#define _TGS_COMPAT_SYS_TIMEB_H\n#include <sys/time.h>\nstruct timeb { time_t time; unsigned short millitm; short timezone; short dstflag; };\n#endif\n" > "${BUILD_DIR}/compat/sys/timeb.h"
+  COMPAT_CFLAGS="-isystem ${BUILD_DIR}/compat"
+fi
+WAMR_SIMD="${WAMR_SIMD:-1}"
+# shellcheck disable=SC2086
 cmake -S "$CMAKE_SRC" -B "$BUILD_DIR" -DWAMR_ROOT_DIR="$WAMR_ABS" $GEN_ARGS \
--DCMAKE_BUILD_TYPE=Release \
--DWAMR_BUILD_PLATFORM="$WAMR_PLATFORM" \
--DWAMR_BUILD_TARGET="$WAMR_TARGET" -DCMAKE_C_FLAGS="${COMPAT_CFLAGS}" ${COMPAT_CFLAGS:+-DCMAKE_C_FLAGS="$COMPAT_CFLAGS"}
+  -DCMAKE_BUILD_TYPE=Release \
+  -DWAMR_BUILD_PLATFORM="$WAMR_PLATFORM" \
+  -DWAMR_BUILD_TARGET="$WAMR_TARGET" \
+  -DWAMR_BUILD_SIMD="$WAMR_SIMD" \
+  ${COMPAT_CFLAGS:+-DCMAKE_C_FLAGS="$COMPAT_CFLAGS"}
 
 echo "[wamr] Building static libvmlib.a ..."
 cmake --build "$BUILD_DIR" --target vmlib --parallel

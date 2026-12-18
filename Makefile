@@ -143,10 +143,6 @@ ifeq ($(HAS_WEBP),1)
 EXTS += ext/webp.so
 endif
 
-FFMPEG_PKGS = libavformat libavcodec libswscale libswresample libavutil
-HAS_FFMPEG := $(shell $(PKG_CONFIG) --exists $(FFMPEG_PKGS) && echo 1 || echo 0)
-ifeq ($(HAS_FFMPEG),1)
-EXTS += ext/media.so
 HAS_PULSE := $(shell $(PKG_CONFIG) --exists libpulse-simple && echo 1 || echo 0)
 HAS_ALSA  := $(shell $(PKG_CONFIG) --exists alsa && echo 1 || echo 0)
 ifeq ($(AUDIO),)
@@ -168,6 +164,11 @@ else
   AUDIO_CFLAGS = -DSOIE_AUDIO_NONE
   AUDIO_LIBS   =
 endif
+
+FFMPEG_PKGS = libavformat libavcodec libswscale libswresample libavutil
+HAS_FFMPEG := $(shell $(PKG_CONFIG) --exists $(FFMPEG_PKGS) && echo 1 || echo 0)
+ifeq ($(HAS_FFMPEG),1)
+EXTS += ext/media.so
 endif
 
 # JavaScript (QuickJS): auto-fetched & patched if missing; never re-cloned if already present.
@@ -217,10 +218,10 @@ else
 		sh tools/build-wamr.sh; \
 	fi
 ifneq ($(QJS_OBJS),)
-	@$(MAKE) --no-print-directory QUICKJS_SRC="$(QUICKJS_SRC)" QUICKJS="$(QUICKJS)" NO_WASM="$(NO_WASM)" ext/script.so
+	@$(MAKE) --no-print-directory QUICKJS_SRC="$(QUICKJS_SRC)" QUICKJS="$(QUICKJS)" NO_WASM="$(NO_WASM)" AUDIO="$(AUDIO)" ext/script.so
 else
 	@sh tools/build-quickjs.sh --fetch-only
-	@$(MAKE) --no-print-directory QUICKJS_SRC="vendor/quickjs" NO_WASM="$(NO_WASM)" ext/script.so
+	@$(MAKE) --no-print-directory QUICKJS_SRC="vendor/quickjs" NO_WASM="$(NO_WASM)" AUDIO="$(AUDIO)" ext/script.so
 endif
 endif
 
@@ -300,9 +301,9 @@ ext/webp.so: EXT_LIBS = $(shell $(PKG_CONFIG) --libs libwebp)
 QJS_ATOMIC = $(shell echo 'int main(void){return 0;}' | \
 	$(CC) -x c - -latomic -o /dev/null 2>/dev/null && echo -latomic)
 
-# Compiled with -O1 -fno-strict-aliasing -fwrapv for rock-solid ARM64/Clang stability
+# Compiled with -O2 -fno-strict-aliasing -fwrapv for fast & rock-solid ARM64 stability
 ext/script/qjs-%.o: $(QUICKJS_SRC)/%.c
-	$(CC) -std=gnu99 -w -fPIC -O1 -fno-strict-aliasing -fwrapv -DNDEBUG -D_GNU_SOURCE \
+	$(CC) -std=gnu99 -w -fPIC -O2 -fno-strict-aliasing -fwrapv -DNDEBUG -D_GNU_SOURCE \
 		-DCONFIG_VERSION=\"$$(cat $(QUICKJS_SRC)/VERSION 2>/dev/null || echo 2025)\" \
 		-c -o $@ $<
 
@@ -336,17 +337,18 @@ ext/script/dom-js.c: ext/script/dom.js $(filter-out -%,$(QJS_OBJS))
 	rm -f ext/script/dom-bc
 
 ext/script/wamr_bridge.o: override CPPFLAGS += -isystem $(QJS_INC) $(WAMR_CPPFLAGS) $(SCRIPT_OS_CFLAGS)
+ext/script/webaudio.o: override CPPFLAGS += -isystem $(QJS_INC) $(AUDIO_CFLAGS) $(SCRIPT_OS_CFLAGS)
 ext/script/script.o: override CPPFLAGS += -isystem $(QJS_INC) $(WAMR_CPPFLAGS) $(SCRIPT_OS_CFLAGS)
 ext/script/script.o: $(wildcard $(QJS_INC)/quickjs.h)
 ext/script/script.o ext/script/dom-js.o: $(HEADERS)
 ext/script/script.o ext/script/digest.o ext/script/wamr_bridge.o: ext/script/digest.h
 
 ifneq ($(QJS_OBJS),)
-ext/script.so: ext/script/script.o ext/script/digest.o ext/script/dom-js.o ext/script/wamr_bridge.o \
+ext/script.so: ext/script/script.o ext/script/digest.o ext/script/dom-js.o ext/script/wamr_bridge.o ext/script/webaudio.o \
 	$(filter-out -%,$(QJS_OBJS)) $(filter-out -%,$(WAMR_LINK)) lib/libsoie.so.$(SOVERSION)
 	$(CC) -shared $(LDFLAGS) $(RPATH) -o $@ ext/script/script.o \
-		ext/script/digest.o ext/script/dom-js.o ext/script/wamr_bridge.o $(QJS_OBJS) $(WAMR_LINK) \
-		lib/libsoie.so.$(SOVERSION) -lm -lpthread $(QJS_ATOMIC)
+		ext/script/digest.o ext/script/dom-js.o ext/script/wamr_bridge.o ext/script/webaudio.o $(QJS_OBJS) $(WAMR_LINK) \
+		lib/libsoie.so.$(SOVERSION) $(AUDIO_LIBS) -lm -lpthread $(QJS_ATOMIC)
 else
 ext/script.so:
 	@sh tools/build-quickjs.sh

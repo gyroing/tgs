@@ -420,6 +420,33 @@ static int scheme_of(const char *url)
  * router, printer, a model server on localhost), a local network page
  * nothing of this machine. What the user types is not guarded.
  */
+static int headers_coi(const char *h)
+{
+	int coop = 0, coep = 0;
+
+	for (; h && *h; h = strchr(h, '\n') ? strchr(h, '\n') + 1 : NULL) {
+		const char *v;
+		size_t n;
+
+		if (!strncasecmp(h, "cross-origin-opener-policy:", 27)) {
+			v = h + 27;
+			while (*v == ' ' || *v == '\t') v++;
+			n = strcspn(v, "; \t\r\n");
+			if ((n == 11 && !strncasecmp(v, "same-origin", 11)) ||
+			    (n == 21 && !strncasecmp(v, "same-origin-plus-coep", 21)))
+				coop = 1;
+		} else if (!strncasecmp(h, "cross-origin-embedder-policy:", 29)) {
+			v = h + 29;
+			while (*v == ' ' || *v == '\t') v++;
+			n = strcspn(v, "; \t\r\n");
+			if ((n == 12 && !strncasecmp(v, "require-corp", 12)) ||
+			    (n == 14 && !strncasecmp(v, "credentialless", 14)))
+				coep = 1;
+		}
+	}
+	return coop && coep;
+}
+
 static int page_flags(struct shell *s)
 {
 	return s->private | s->frame_guard | (s->page.level == NET_PUBLIC ?
@@ -1721,7 +1748,8 @@ static void doc_arrived(struct shell *s, struct job *j)
 	s->page.doc = NULL;
 	/* before its scripts: their requests take the host's flags */
 	s->page.level = j->ok ? r->level : NET_PUBLIC;
-	s->host.flags = page_flags(s);
+	s->host.flags = page_flags(s) | (j->ok && headers_coi(r->headers) ?
+		SOIE_HOST_COI : 0);
 	if (!j->ok) {
 		/* The errors are translated here, where they show (not
 		 * "": gettext's header) */

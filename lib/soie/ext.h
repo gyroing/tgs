@@ -98,6 +98,8 @@ typedef struct {
 /* What a page's requests all carry of its host's flags */
 #define SOIE_REQ_PAGE (SOIE_REQ_PRIVATE | SOIE_REQ_NO_LAN | \
 	SOIE_REQ_NO_LOOPBACK)
+/* Host-only flag (not sent on requests): page has COOP + COEP headers */
+#define SOIE_HOST_COI 16
 
 typedef struct {
 	int status;		/* HTTP status, 200 for files */
