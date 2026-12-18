@@ -84,13 +84,14 @@ fi
 echo "[wamr] Configuring vmlib (platform=${WAMR_PLATFORM}, target=${WAMR_TARGET}) ..."
 rm -rf "$BUILD_DIR"
 # shellcheck disable=SC2086
+COMPAT_DIR="${BUILD_DIR}/compat"; COMPAT_CFLAGS=""; if ! printf "#include <sys/timeb.h>\n" | "${CC:-cc}" -fsyntax-only -x c - >/dev/null 2>&1; then mkdir -p "${COMPAT_DIR}/sys" && printf "#ifndef _TGS_COMPAT_SYS_TIMEB_H\n#define _TGS_COMPAT_SYS_TIMEB_H\n#include <sys/time.h>\nstruct timeb { time_t time; unsigned short millitm; short timezone; short dstflag; };\n#endif\n" > "${COMPAT_DIR}/sys/timeb.h" && COMPAT_CFLAGS="-isystem ${COMPAT_DIR}"; fi
 WAMR_ABS=$(CDPATH= cd -- "$WAMR_DIR" && pwd)
 COMPAT_CFLAGS=""
 if ! printf "#include <sys/timeb.h>\n" | "${CC:-cc}" -fsyntax-only -x c - >/dev/null 2>&1; then mkdir -p "${BUILD_DIR}/compat/sys" && printf "#ifndef _TGS_COMPAT_SYS_TIMEB_H\n#define _TGS_COMPAT_SYS_TIMEB_H\n#include <sys/time.h>\nstruct timeb { time_t time; unsigned short millitm; short timezone; short dstflag; };\n#endif\n" > "${BUILD_DIR}/compat/sys/timeb.h" && COMPAT_CFLAGS="-isystem ${BUILD_DIR}/compat"; fi
 cmake -S "$CMAKE_SRC" -B "$BUILD_DIR" -DWAMR_ROOT_DIR="$WAMR_ABS" $GEN_ARGS \
 -DCMAKE_BUILD_TYPE=Release \
 -DWAMR_BUILD_PLATFORM="$WAMR_PLATFORM" \
--DWAMR_BUILD_TARGET="$WAMR_TARGET" ${COMPAT_CFLAGS:+-DCMAKE_C_FLAGS="$COMPAT_CFLAGS"}
+-DWAMR_BUILD_TARGET="$WAMR_TARGET" -DCMAKE_C_FLAGS="${COMPAT_CFLAGS}" ${COMPAT_CFLAGS:+-DCMAKE_C_FLAGS="$COMPAT_CFLAGS"}
 
 echo "[wamr] Building static libvmlib.a ..."
 cmake --build "$BUILD_DIR" --target vmlib --parallel
