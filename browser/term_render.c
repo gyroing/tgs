@@ -41,14 +41,14 @@ static void term_text_sink_cb(void *data, const struct soie_text_span *sp) {
 
 	/* Opaque rect occlusion event (sp->utf8 == NULL): hide earlier spans
 	 * that sit behind a later opaque box (e.g. position: fixed footer/header/modal). */
-	if (!sp->utf8 || sp->len == 0) {
+	if (!(sp->flags & SOIE_TEXT_CARET) && (!sp->utf8 || sp->len == 0)) {
 		float ox0 = sp->clip[0], oy0 = sp->clip[1];
 		float ox1 = sp->clip[2], oy1 = sp->clip[3];
 		if ((ox1 - ox0) < 4.0f || (oy1 - oy0) < 4.0f)
 			return;
 		for (size_t i = 0; i < sl->count; i++) {
 			TermTextSpan *t = &sl->items[i];
-			if (!t->utf8 || t->len == 0)
+			if (!t->utf8 || (t->len == 0 && !(t->flags & SOIE_TEXT_CARET)))
 				continue;
 			float top_y = t->y - t->ascent;
 			float bot_y = t->y + t->descent;
@@ -98,7 +98,8 @@ static void term_text_sink_cb(void *data, const struct soie_text_span *sp) {
 	char *copy = (char *)malloc(sp->len + 1);
 	if (!copy)
 		return;
-	memcpy(copy, sp->utf8, sp->len);
+	if (sp->utf8 && sp->len > 0)
+		memcpy(copy, sp->utf8, sp->len);
 	copy[sp->len] = '\0';
 
 	TermTextSpan *dst = &sl->items[sl->count++];
@@ -412,6 +413,13 @@ static bool cp_is_wide(uint32_t cp) {
 	       (cp >= 0x1F300u && cp <= 0x1FAFFu);
 }
 
+typedef struct {
+	int r;
+	int c0, c1;
+	float x0, x1;
+	bool is_rtl;
+} PlacedSpan;
+
 static void overlay_native_spans(
 	const TermRenderer *tr,
 	OctCellGrid *grid,
@@ -424,10 +432,13 @@ static void overlay_native_spans(
 	float cw = (float)tr->cell_px_w;
 	float ch = (float)tr->cell_px_h;
 	uint8_t *used = (uint8_t *)calloc(cols * rows, 1);
+	PlacedSpan *placed = tr->spans.count ?
+		(PlacedSpan *)malloc(tr->spans.count * sizeof(*placed)) : NULL;
+	size_t nplaced = 0;
 
 	for (size_t i = 0; i < tr->spans.count; i++) {
 		const TermTextSpan *sp = &tr->spans.items[i];
-		if (!sp->utf8 || sp->len == 0)
+		if (!sp->utf8 || sp->len == 0 || (sp->flags & SOIE_TEXT_CARET))
 			continue;
 
 		float top_y = sp->y - sp->ascent;
@@ -630,10 +641,104 @@ static void overlay_native_spans(
 			cur_c += w;
 		}
 
+		if (placed && cur_c > c_start) {
+			placed[nplaced].r = r;
+			placed[nplaced].c0 = c_start;
+			placed[nplaced].c1 = cur_c;
+			placed[nplaced].x0 = sp->x;
+			placed[nplaced].x1 = sp->x + sp->w;
+			placed[nplaced].is_rtl = is_rtl;
+			nplaced++;
+		}
+
 		oct_buf_free(&shaped);
 		oct_buf_free(&visual);
 	}
 
+	/* Pass 2: render crisp terminal carets (inverse block on char, vertical bar on empty cell) */
+	for (size_t i = 0; i < tr->spans.count; i++) {
+		const TermTextSpan *sp = &tr->spans.items[i];
+		if (!(sp->flags & SOIE_TEXT_CARET))
+			continue;
+		float top_y = sp->y - sp->ascent;
+		float mid_y = top_y + 0.5f * (sp->ascent + sp->descent);
+		int r = (int)floorf(mid_y / ch);
+		bool is_rtl = (sp->flags & SOIE_TEXT_RTL) != 0;
+		int css_c0 = (int)floorf(sp->clip[0] / cw);
+		int css_c1 = (int)ceilf(sp->clip[2] / cw);
+		if (css_c0 < 0) css_c0 = 0;
+		if (css_c1 > (int)cols) css_c1 = (int)cols;
+
+		int best = -1;
+		float best_d = 1e30f;
+		if (placed) {
+			for (size_t j = 0; j < nplaced; j++) {
+				if (placed[j].r != r) continue;
+				float d = 0.0f;
+				if (sp->x < placed[j].x0) d = placed[j].x0 - sp->x;
+				else if (sp->x > placed[j].x1) d = sp->x - placed[j].x1;
+				if (d <= cw * 1.5f && d < best_d) {
+					best_d = d;
+					best = (int)j;
+				}
+			}
+		}
+
+		int c;
+		if (best >= 0) {
+			const PlacedSpan *ps = &placed[best];
+			int span_cols = ps->c1 - ps->c0;
+			int pfx_cols = (sp->utf8 && sp->len > 0) ?
+				(int)oct_text_measure_cells(sp->utf8, sp->len) : 0;
+			if (is_rtl) {
+				if (pfx_cols >= span_cols) {
+					c = ps->c0 - 1;
+					if (c < css_c0)
+						c = tr->shape_dumb_term ? ps->c0 : (ps->c1 - 1);
+				} else {
+					c = tr->shape_dumb_term ?
+						(ps->c1 - 1 - pfx_cols) : (ps->c0 + pfx_cols);
+				}
+			} else {
+				c = ps->c0 + pfx_cols;
+				if (css_c1 > 0 && c >= css_c1)
+					c = css_c1 - 1;
+			}
+		} else {
+			c = is_rtl ? (int)floorf((sp->x - 0.5f) / cw) :
+				(int)floorf(sp->x / cw + 0.25f);
+			if (css_c0 < css_c1) {
+				if (c < css_c0) c = css_c0;
+				if (c >= css_c1) c = css_c1 - 1;
+			}
+		}
+		if (c < 0) c = 0;
+		if (c >= (int)cols) c = (int)cols - 1;
+		if (r < lim_r0 || r >= lim_r1 || c < lim_c0 || c >= lim_c1)
+			continue;
+		if (sp->x < sp->clip[0] - cw || sp->x > sp->clip[2] + cw)
+			continue;
+		int gc = dst_col + c;
+		int gr = dst_row + r;
+		if (gc < 0 || (size_t)gc >= grid->cols || gr < 0 || (size_t)gr >= grid->rows)
+			continue;
+		if (used && used[(size_t)r * cols + (size_t)c]) {
+			grid->cells[(size_t)gr * grid->cols + (size_t)gc].flags |= OCT_CELL_INVERSE;
+		} else {
+			uint8_t bg[3], fg[3];
+			sample_cell_bg_rgb(tr, c, r, bg);
+			blend_fg_over_bg(sp->rgba, bg, fg);
+			OctCell cell;
+			memset(&cell, 0, sizeof(cell));
+			cell.cp = 0x2502u; /* '│' crisp vertical caret */
+			memcpy(cell.fg, fg, 3);
+			memcpy(cell.bg, bg, 3);
+			cell.flags = (uint8_t)(OCT_CELL_BOLD | OCT_CELL_HAS_FG | OCT_CELL_HAS_BG);
+			oct_grid_put_cell(grid, (size_t)gc, (size_t)gr, &cell);
+		}
+	}
+
+	free(placed);
 	free(used);
 }
 
@@ -744,7 +849,7 @@ static void overlay_octant_ttf_spans(
 
 	for (size_t i = 0; i < tr->spans.count; i++) {
 	const TermTextSpan *sp = &tr->spans.items[i];
-	if (!sp->utf8 || sp->len == 0)
+	if (!sp->utf8 || sp->len == 0 || (sp->flags & SOIE_TEXT_CARET))
 	continue;
 
 	int css_cx0 = (int)floor((double)sp->clip[0] * sx);

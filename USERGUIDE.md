@@ -16,9 +16,9 @@ Every web page is parsed, styled, laid out, and rasterized directly into an in-m
 
 ### Core Architecture Components
 1. **Web Engine (`lib/libsoie.so.0`):** HTML5 tokenizer/treebuilder, CSS3 cascade/selectors/Flexbox (including §9.9.1 intrinsic column sizing with $O(1)$ memoization and safe `<dialog>`/modal centering)/Grid/`@media`/`@font-face`/`calc()`/custom properties/`prefers-color-scheme`, SVG renderer, Canvas 2D, and native HTTP/HTTPS networking (`shell/` with GnuTLS, Gzip, Brotli, UA-partitioned disk cache, HTTP Basic Auth, and content blocking).
-2. **JavaScript Engine (`ext/script.so` — QuickJS):** ES2023 runtime with live `HTMLCollection` DOM APIs, spec-compliant `offsetParent`/`TreeWalker`, Events, Fetch/XHR, Promises, Web Workers, `MutationObserver`, `IntersectionObserver`, `ResizeObserver`, `MediaSource (MSE)`, `Shadow DOM`, and persistent `localStorage`. Uses adaptive tick pacing and compiles with `-O1 -fno-strict-aliasing -fwrapv` plus automated `WeakMap/WeakSet` primitive-key guards for ARM64/Clang stability.
+2. **JavaScript, WebAssembly & Web Audio (`ext/script.so` — QuickJS + WAMR):** ES2023 runtime with live `HTMLCollection` DOM APIs, `Range.prototype.createContextualFragment`, spec-compliant `offsetParent`/`TreeWalker`, Events, Fetch/XHR, Promises, Web Workers (with `MessagePort` transfer & rich `structuredClone`), RFC 6455 `WebSocket`, WebCrypto (`AES-CTR`/`CBC`/`GCM`), `IndexedDB`, `Cache API`, `BroadcastChannel`, `FileReader`, `MutationObserver`, `IntersectionObserver`, `ResizeObserver`, `MediaSource (MSE)`, `Shadow DOM`, `localStorage`, **embedded WAMR WebAssembly** (`-O3`, SIMD, bulk/shared memory, WASI preview1 stubs, cached export descriptors) + **`SharedArrayBuffer` / `Atomics` / `COOP`+`COEP`**, native pure-C99 **Web Audio API** (`AudioContext`/`AudioWorklet`), cross-frame `<iframe>` JS + **`window.open()` / `opener.postMessage()` / `window.close()`**, and blocking TUI modals for **`alert()` / `confirm()` / `prompt()`**. Compiles with `-O2 -fno-strict-aliasing -fwrapv`, throttled interrupt checks, and automated `WeakMap/WeakSet` primitive-key guards for ARM64/Clang stability.
 3. **Terminal Graphics, Text & Editor (`liboctant/liboctant.a`):**
-   * **`NATIVE` text mode:** Crisp native terminal font rendering with paragraph-level RTL/LTR BiDi alignment, preserved inside transformed containers and `background-clip: text` headings.
+   * **`NATIVE` text mode:** Crisp native terminal font rendering with paragraph-level RTL/LTR BiDi alignment, preserved inside transformed containers and `background-clip: text` headings, plus razor-sharp terminal carets (`│` / inverse block) in `<input>`, `<textarea>`, and **`contenteditable`** with accurate **RTL/LTR caret placement & click offset** (caret appears on the left after typing Persian/Arabic text).
    * **`OCT-TTF` text mode:** Direct integration with Soie's resolved `@font-face` and system TTF/OTF fonts via `FreeType + HarfBuzz + FriBidi`, using `FT_LOAD_TARGET_MONO` for sharp small text (`<= 11px`); optional `--font` override supports absolute, relative (`./...`, `../...`), and `~/...` paths.
    * **True Reflow & Flicker-Free Output:** Changing font scale (`[` / `]`), zoom (`+` / `-`), or terminal size consolidates into a single `shell_set_viewport()` relayout without clipping. Full paints overwrite every row cleanly (`\x1b[r;1H`, no `\x1b[2J` black boxes), while `SIGWINCH` bounce events self-heal automatically.
    * **Zero-Alloc Video Compositor & Cell-Diff:** Specialized `2×2` integer box filter on `4×8` cells with zero per-frame `malloc`, strict dirty-rect text/focus clipping (zero ghosting), and `oct_grid_render_ansi_diff()` for video frames and pointer updates.
@@ -57,11 +57,11 @@ make info    # Show detected platform, compiler, and optional libraries
 * `make check` — Run `tests/unit`, `tests/test_liboctant`, and offline `tools/tgs-render` smoke test.
 * `make package` — Package portable release tarball into `dist/tgs-<version>-<os>-<arch>.tar.gz`.
 * `make install` — Install binaries, libraries, headers, and extensions to `$(DESTDIR)$(PREFIX)`.
-* `make clean` — Remove compiled build artifacts while keeping `vendor/` intact.
-* `make upstream-sync` — Optionally clone pinned upstream Soie `0.2.1` into `vendor/soie-upstream` (skipped if present).
+* `make clean` — Remove compiled build artifacts while keeping `vendor/` (`vendor/quickjs` and `vendor/wamr`) intact.
 
 ### `Makefile` Build Variables Quick Reference
 * `NO_JS=0|1` — Toggle QuickJS auto-fetch and `ext/script.so` build (`1` for offline no-JS builds).
+* `NO_WASM=0|1` — Toggle embedded WAMR WebAssembly runtime inside `ext/script.so` (`0` = enabled with `-O3` + SIMD by default; `1` = disable WASM).
 * `NO_TTF=0|1` — Toggle `OCT-TTF` (`FreeType + HarfBuzz + FriBidi`) vs native-only build (auto-detected).
 * `AUDIO=pulse|alsa|none` — Select audio backend for `ext/media.so` (auto: `pulse` -> `alsa` -> `none`).
 * `HARFBUZZ=0|1` — Toggle HarfBuzz shaping inside `libsoie` (auto-detected).
@@ -78,7 +78,7 @@ Every environment variable recognized by `tgs`, `libsoie`, `shell`, `liboctant`,
 ### User-Agent, Viewport & Appearance
 | Variable | Default | Description |
 |---|---|---|
-| `SOIE_UA_MODE` | `auto` | Unified User-Agent mode for HTTP headers and JS `navigator.userAgent`:<br>• `auto`: Desktop Firefox (`AD`) by default; switches automatically to Mobile (`AM`) when effective CSS width `< 300px`; uses `Soie/0.2` (`AS`) on `youtube.com`/`youtu.be` for full ShadyDOM/MSE compatibility.<br>• `desktop`: Desktop Firefox 128 (`D`).<br>• `mobile`: Mobile Firefox Android (`M`), preserving YouTube compatibility.<br>• `mobile-strict`: Force Mobile UA on all sites including YouTube.<br>• `soie`: Native `Mozilla/5.0 (X11; Linux) Soie/0.2` (`S`). |
+| `SOIE_UA_MODE` | `mobile` | Unified User-Agent mode for HTTP headers and JS `navigator.userAgent`:<br>• `mobile` *(default)*: Mobile Firefox Android (`M`), preserving YouTube compatibility.<br>• `auto`: Desktop Firefox (`AD`) by default; switches automatically to Mobile (`AM`) when effective CSS width `< 300px`; uses `Soie/0.2` (`AS`) on `youtube.com`/`youtu.be` for full ShadyDOM/MSE compatibility.<br>• `desktop`: Desktop Firefox 128 (`D`).<br>• `mobile-strict`: Force Mobile UA on all sites including YouTube.<br>• `soie`: Native `Mozilla/5.0 (X11; Linux) Soie/0.2` (`S`). |
 | `SOIE_USER_AGENT` | Unset | Custom User-Agent string (overrides `SOIE_UA_MODE`; displays `C` in status badge). |
 | `SOIE_VIEW_CSS_W` | Managed by `tgs` | Effective viewport CSS width in pixels used by `auto` UA mode to detect very narrow viewports (`< 300px`). |
 | `SOIE_DARK` | `0` (site default) | `1` / `true`: force `prefers-color-scheme: dark`. `0` / unset: respect the website's own default theme (light unless the site itself is dark). |
@@ -129,7 +129,7 @@ Every environment variable recognized by `tgs`, `libsoie`, `shell`, `liboctant`,
 | Flag | Default | Description |
 |---|---|---|
 | `-h`, `--help` | — | Print CLI usage and shortcut summary. |
-| `--ua <mode\|string>` | `auto` | User-Agent policy: `auto`, `desktop`, `mobile`, `mobile-strict`, `soie`, or custom UA string. |
+| `--ua <mode\|string>` | `mobile` | User-Agent policy: `mobile` (default), `auto`, `desktop`, `mobile-strict`, `soie`, or custom UA string. |
 | `--text-mode <m>` | `native` | Text renderer: `native` (terminal font) or `octant` (`OCT-TTF` browser font). |
 | `--mode <spec>` | `auto` (`rgb2-fast-24c`) | Octant image pipeline: `rgb2-fast-24c`, `rgb2-fast-256c`, `fs-err-16c`, `bayer-lin-16c`, `clahe-stroke-1bit`, `luma-1bit`, `lab-km-24c`, `rgb2-exact-24c`. |
 | `--cell <WxH>` | `4x8` | CSS pixels per terminal cell (e.g., `4x8` compact default, `8x16` wider view). |
@@ -176,13 +176,14 @@ Shortcuts are cleanly split into **universal standard browser shortcuts** (`Ctrl
 
 | Shortcut | Action |
 |---|---|
-| `Ctrl+L` or `F6` | Focus Address Bar (selects current URL) |
+| `Ctrl+L` or `F6` | Focus Address Bar (selects current URL) with live **History + Bookmark autocomplete dropdown** (`Up`/`Down` to select, `Enter` to navigate) |
 | `Ctrl+Space` or `F2` | Cycle built-in IME keyboard layout (`EN` / `FA ISIRI-9147` / `AR` / `RU`) in Address Bar, Find Bar, and page text inputs |
-| `Ctrl+T` | Open a new tab |
+| `Ctrl+T` | Open a new tab (`about:tgs`) |
 | `Alt+Shift+N` | Open a new **Private Tab** (RAM-only private cookie jar, no history saved) |
-| `Ctrl+W` | Close the active tab |
-| `Ctrl+E` or `F4` or click `[1/N]` | Toggle floating Tab Switcher (`Up`/`Down`/`1..9`/`Enter` switch, `x` close, `+` new tab, `Esc` dismiss) |
-| `Ctrl+Tab` or `Ctrl+PgDn` | Switch to next tab |
+| `Ctrl+W` | Close the active tab (saved to closed-tab history stack) |
+| `Ctrl+Shift+T` or `Alt+U` | Reopen the last closed tab (also press `u` inside Tab Switcher; keeps up to 16 closed URLs) |
+| `Ctrl+E` or `F4` or click `[1/N]` | Toggle floating Tab Switcher (`Up`/`Down`/`1..9`/`Enter` switch, `x` close, `u` reopen closed, `+` new tab, `Esc` dismiss) |
+| `Alt+Tab` or `Ctrl+Tab` or `Ctrl+PgDn` | Switch to next tab (syncs URL bar & bookmark button immediately) |
 | `Ctrl+Shift+Tab` or `Ctrl+PgUp` | Switch to previous tab (`Alt+1`..`Alt+9` jump directly to tab) |
 | `Ctrl+B` / `Alt+Left` / `Backspace` / `[<]` | Navigate Back |
 | `Ctrl+N` / `Alt+Right` / `[>]` | Navigate Forward |
@@ -193,7 +194,7 @@ Shortcuts are cleanly split into **universal standard browser shortcuts** (`Ctrl
 | `Ctrl+S` | Save Page As (serialized HTML) using the native TUI File Browser |
 | `F7` or `Alt+Shift+M` | Open Context Menu at pointer or focused element (same as right-click) |
 | `Alt+Shift+F` | Drop / Upload File Here (fires `dragenter`/`dragover`/`drop` or attaches to `<input type="file">`) |
-| `Alt+Shift+B` | Toggle Bookmark for the current page |
+| `Alt+Shift+B` or click `[Bookmark it]` / `[Bookmarked]` | Toggle Bookmark for the current page (top-right button updates between `[Bookmark it]` and `[Bookmarked]`) |
 | `Ctrl+K` | Open Bookmarks page (`tgs:bookmarks`) |
 | `Ctrl+H` | Open Browsing History page (`tgs:history`) |
 | `F12` | Open built-in Settings page (`about:settings`) |
@@ -215,7 +216,7 @@ Shortcuts are cleanly split into **universal standard browser shortcuts** (`Ctrl
 |---|---|
 | `Alt+Shift+T` or `F9` | Toggle text rendering mode (`NATIVE` <-> `OCT-TTF`) with full reflow |
 | `Alt+Shift+R` or `F8` | Cycle Octant image pipeline (`rgb2-fast-24c`, `256c`, `fs-err-16c`, `1bit`, `lab-km-24c`, ...) |
-| `Alt+Shift+U` | Cycle User-Agent (`auto` -> `desktop` -> `mobile` -> `soie`) and reload |
+| `Alt+Shift+U` | Cycle User-Agent (`mobile` -> `auto` -> `desktop` -> `soie`) and reload |
 | `Alt+Shift+D` | Toggle Dark / Light theme (`prefers-color-scheme`) across all tabs |
 | `Alt+Shift+P` | Toggle terminal pinch resize mode (`Pinch-Zoom` <-> `Lock-Width HiDPI`) |
 | `Alt+Shift+S` or `F10` | Toggle manual Arabic/Persian shaping for legacy terminals without native BiDi |
@@ -225,7 +226,7 @@ Shortcuts are cleanly split into **universal standard browser shortcuts** (`Ctrl
 | Action | Behavior |
 |---|---|
 | **Hover (Mouse Move)** | Shows link target URL in bottom bar, `[LINK]`/`[TEXT]` cursor state, and subtle cell cursor highlight |
-| **Left Click** | Clicks links, buttons, video controls, inputs, and top-bar buttons (`[<]`, `[>]`, `[R]`, `[1/N]`, Address Bar — jumps cursor directly to URL end) |
+| **Left Click** | Clicks links, buttons, video controls, inputs, `contenteditable` fields (with RTL/LTR click offset), and top-bar buttons (`[<]`, `[>]`, `[R]`, `[1/N]`, Address Bar, `[Bookmark it]`/`[Bookmarked]`) |
 | **Click & Drag** | Selects page or input text with live blue selection highlight in both `NATIVE` and `OCT-TTF` modes |
 | **Double / Triple Click** | Selects word / selects paragraph |
 | **Middle Click** | Opens link under cursor in a background tab |
@@ -262,19 +263,20 @@ TGS includes a lightweight, native-font English TUI modal file browser (`browser
 ## 6. Built-In Pages, Status Badge & Data Files
 
 ### Built-In URLs
-* `about:soie` — Default home page.
+* `about:tgs` — Redesigned TGS start page with search box, quick links (`Bookmarks`, `History`, `Settings`), shortcuts card, and auto dark/light theme (`about:soie` is kept as a compatible alias).
 * `about:settings` (`F12`) — Persistent preferences (home page, search engine, scripts toggle, cookie policy, color scheme, default zoom, content blocking, download folder).
 * `tgs:bookmarks` (`Ctrl+K`) — Manage saved bookmarks with one-click delete (`[x]`).
 * `tgs:history` (`Ctrl+H`) — Last 200 visited URLs with one-click `[Clear]`.
 * `about:auth` — Automatic HTTP Basic Auth login form.
 * `about:blank` — Blank page.
 
-### Top-Right Status Badge Format
-Example: `AS|JS+AV|OCT-TTF 115%|rgb2-fast-24c`
-* **User-Agent:** `AD` (`auto` Desktop), `AM` (`auto` Mobile `<300px`), `AS` (`auto` YouTube `Soie/0.2`), or explicit `D` / `M` / `S` / `C`.
-* **Extensions:** `JS` / `!JS` (QuickJS loaded) and `+AV` / `!AV` (FFmpeg media loaded).
-* **Text & Zoom:** `NATIVE` or `OCT-TTF` + effective zoom percentage.
-* **Image Pipeline:** Active `liboctant` rendering spec.
+### Minimal Chrome & Bottom-Right Status Pill
+* **Top Chrome (1 single row):** `[<] [>] [R] [1/N] <URL bar> [Bookmark it]` (or `[Bookmarked]` when saved).
+* **Bottom-Right Status Pill:** Example: `M 100% NAT 24c` (or `!JS !AV M 100% OCT 16c` if JS or Audio/Video is disabled).
+  * **User-Agent:** `M` (`mobile`, default), `AD` (`auto` Desktop), `AM` (`auto` Mobile `<300px`), `AS` (`auto` YouTube `Soie/0.2`), `D` (`desktop`), `S` (`soie`), or `C` (custom).
+  * **Zoom & Text Mode:** Effective zoom percentage + `NAT` (`NATIVE`) or `OCT` (`OCT-TTF`).
+  * **Image Pipeline:** Short active `liboctant` spec (`24c`, `256c`, `16c`, `1bit`, `lab`, etc.).
+  * **Warnings:** `!JS` or `!AV` appear only when JavaScript or FFmpeg media is off/unavailable.
 
 ### On-Disk Files
 * `~/.config/soie/settings` — Settings from `about:settings`
@@ -310,7 +312,7 @@ Example: `AS|JS+AV|OCT-TTF 115%|rgb2-fast-24c`
    ```
 5. **WSL / PulseAudio shared-memory (`shm`) warnings or headless playback:**
    ```sh
-   SOIE_AUDIO=none ./browser/tgs [https://example.com](https://example.com)
+   SOIE_AUDIO=none ./browser/tgs https://example.com
    # Or build without an audio daemon dependency:
    make AUDIO=none
    ```

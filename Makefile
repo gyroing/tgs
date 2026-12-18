@@ -430,6 +430,7 @@ help:
 	  '' \
 	  'Build Variables:' \
 	  '  NO_JS=0|1              0=auto-fetch/patch/build QuickJS (default), 1=offline build without JS' \
+	  '  NO_WASM=0|1            0=auto-fetch/build WAMR WebAssembly runtime (default), 1=disable WASM' \
 	  '  NO_TTF=0|1             0=Octant-TTF (FreeType+HarfBuzz+FriBidi), 1=Native-only minimal build' \
 	  '  AUDIO=pulse|alsa|none  Audio backend for ext/media.so (auto: pulse -> alsa -> none)' \
 	  '  HARFBUZZ=0|1           Enable HarfBuzz shaping in libsoie (auto-detected via pkg-config)' \

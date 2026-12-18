@@ -123,6 +123,10 @@ void glyph_cache_clear(void);
 void paint_emit_occluder(struct canvas *c, float x0, float y0, float x1, float y1);
 void paint_text(struct canvas *c, const struct style *st, const char *s,
 	size_t len, float x, float base);
+int paint_text_is_rtl(const struct style *st, const char *s, size_t len);
+void paint_caret(struct canvas *c, float x, float top, float h,
+	const unsigned char rgba[4], int rtl, const char *prefix,
+	size_t prefix_len);
 void paint_control(struct canvas *c, const struct box *b);
 void blur_line(unsigned char *p, int n, int step, int d, unsigned char *t);
 

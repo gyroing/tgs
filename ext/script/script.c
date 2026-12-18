@@ -2903,12 +2903,20 @@ static JSValue n_show_url(JSContext *js, JSValueConst this, int argc,
 static JSValue n_message(JSContext *js, JSValueConst this, int argc,
 	JSValueConst *argv)
 {
+	struct sctx *c = ctx_of(js);
 	int32_t kind = 0;
 	STR(1, text);
 
 	(void)this;
 	JS_ToInt32(js, &kind, argv[0]);
-	message(ctx_of(js), kind, text);
+	if (kind == SOIE_MSG_ALERT) {
+		double saved = c->deadline;
+		c->deadline = 0; /* don't time out while user reads modal alert */
+		message(c, kind, text);
+		c->deadline = saved ? now_ms() + RUN_MS : 0;
+	} else {
+		message(c, kind, text);
+	}
 	JS_FreeCString(js, text);
 	return JS_UNDEFINED;
 }
@@ -7144,6 +7152,94 @@ static JSValue n_clip_read(JSContext *js, JSValueConst this, int argc,
 	return v;
 }
 
+static JSValue n_confirm(JSContext *js, JSValueConst this, int argc,
+	JSValueConst *argv)
+{
+	struct sctx *c = ctx_of(js);
+	const char *msg = argc > 0 ? JS_ToCString(js, argv[0]) : NULL;
+	int ok = 1;
+
+	(void)this;
+	if (!c->self && c->host && c->host->confirm) {
+		double saved = c->deadline;
+		c->deadline = 0; /* don't time out while user reads modal dialog */
+		ok = c->host->confirm(c->host->data, msg ? msg : "");
+		c->deadline = saved ? now_ms() + RUN_MS : 0;
+	}
+	if (msg)
+		JS_FreeCString(js, msg);
+	return JS_NewBool(js, ok != 0);
+}
+
+static JSValue n_prompt(JSContext *js, JSValueConst this, int argc,
+	JSValueConst *argv)
+{
+	struct sctx *c = ctx_of(js);
+	const char *msg = argc > 0 ? JS_ToCString(js, argv[0]) : NULL;
+	const char *def = argc > 1 ? JS_ToCString(js, argv[1]) : NULL;
+	char out[2048];
+	int ok = 0;
+
+	(void)this;
+	out[0] = '\0';
+	if (!c->self && c->host && c->host->prompt) {
+		double saved = c->deadline;
+		c->deadline = 0;
+		ok = c->host->prompt(c->host->data, msg ? msg : "",
+			def ? def : "", out, sizeof(out));
+		c->deadline = saved ? now_ms() + RUN_MS : 0;
+	}
+	if (msg)
+		JS_FreeCString(js, msg);
+	if (def)
+		JS_FreeCString(js, def);
+	return ok ? JS_NewString(js, out) : JS_NULL;
+}
+
+static JSValue n_win_open(JSContext *js, JSValueConst this, int argc,
+	JSValueConst *argv)
+{
+	struct sctx *c = ctx_of(js);
+	unsigned int wid = 0;
+	STR(0, url);
+
+	(void)this;
+	if (!c->self && c->host && c->host->win_open)
+		wid = c->host->win_open(c->host->data, url);
+	else if (!c->self && c->host && c->host->navigate)
+		c->host->navigate(c->host->data, url, 2);
+	JS_FreeCString(js, url);
+	return JS_NewUint32(js, wid);
+}
+
+static JSValue n_win_opener(JSContext *js, JSValueConst this, int argc,
+	JSValueConst *argv)
+{
+	struct sctx *c = ctx_of(js);
+	unsigned int wid = 0;
+
+	(void)this;
+	(void)argc;
+	(void)argv;
+	if (!c->self && c->host && c->host->win_opener)
+		wid = c->host->win_opener(c->host->data);
+	return JS_NewUint32(js, wid);
+}
+
+static JSValue n_win_close(JSContext *js, JSValueConst this, int argc,
+	JSValueConst *argv)
+{
+	struct sctx *c = ctx_of(js);
+	uint32_t wid = 0;
+
+	(void)this;
+	if (argc > 0)
+		JS_ToUint32(js, &wid, argv[0]);
+	if (!c->self && c->host && c->host->win_close)
+		c->host->win_close(c->host->data, wid);
+	return JS_UNDEFINED;
+}
+
 static const JSCFunctionListEntry natives[] = {
 	JS_CFUNC_DEF("type", 1, n_type),
 	JS_CFUNC_DEF("name", 1, n_name),
@@ -7278,6 +7374,11 @@ static const JSCFunctionListEntry natives[] = {
 	JS_CFUNC_DEF("wsOpen", 2, n_ws_open),
 	JS_CFUNC_DEF("wsSend", 3, n_ws_send),
 	JS_CFUNC_DEF("wsClose", 3, n_ws_close),
+	JS_CFUNC_DEF("confirm", 1, n_confirm),
+	JS_CFUNC_DEF("prompt", 2, n_prompt),
+	JS_CFUNC_DEF("winOpen", 1, n_win_open),
+	JS_CFUNC_DEF("winOpener", 0, n_win_opener),
+	JS_CFUNC_DEF("winClose", 1, n_win_close),
 	JS_CFUNC_DEF("idbMetaLoad", 1, n_idb_meta_load),
 	JS_CFUNC_DEF("idbMetaSave", 2, n_idb_meta_save),
 	JS_CFUNC_DEF("idbDeleteDb", 1, n_idb_delete_db),

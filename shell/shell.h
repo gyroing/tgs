@@ -18,7 +18,7 @@
 #include <stddef.h>
 #include <soie/soie.h>
 
-#define SHELL_HOME "about:soie"
+#define SHELL_HOME "about:tgs"
 
 /* What is under the pointer */
 enum { SHELL_ARROW, SHELL_HAND, SHELL_TEXT };
@@ -48,6 +48,13 @@ struct shell_ui {
 	void (*settings)(void *data);
 	int (*pick_file)(void *data, const char *accept, int multiple,
 		char *out, size_t size);
+	/* synchronous JS confirm(text) -> 1 OK, 0 Cancel; NULL: 1 */
+	int (*confirm)(void *data, const char *text);
+	/* synchronous JS prompt(text, def) -> 1 with answer in out, 0 Cancel; NULL: 0 */
+	int (*prompt)(void *data, const char *text, const char *def,
+		char *out, size_t size);
+	/* a script's window.close(): close this shell's tab; NULL: ignored */
+	void (*close)(void *data);
 };
 
 /* Load the extensions, start the fetch threads, once; returns the
@@ -122,7 +129,7 @@ int shell_system_dark(void);
 enum { SHELL_COOKIES_ALL, SHELL_COOKIES_NO_THIRD_PARTY, SHELL_COOKIES_NONE };
 enum { SHELL_COLORS_SYSTEM, SHELL_COLORS_LIGHT, SHELL_COLORS_DARK };
 struct shell_settings {
-	char home[1024];	/* the start page, "" for about:soie */
+	char home[1024];	/* the start page, "" for about:tgs */
 	char search[1024];	/* a URL with %s, "" for $SOIE_SEARCH or
 				 * DuckDuckGo Lite */
 	char downloads[1024];	/* a folder, "" for $XDG_DOWNLOAD_DIR or

@@ -1017,6 +1017,242 @@ static void draw_text(struct canvas *c, const struct style *st,
 	}
 }
 
+int paint_text_is_rtl(const struct style *st, const char *s, size_t len)
+{
+	size_t i = 0;
+
+	if (s && len > 0) {
+		while (i < len) {
+			unsigned char b0 = (unsigned char)s[i];
+			unsigned long cp;
+			int nb;
+
+			if (b0 < 0x80) {
+				if ((b0 >= 'A' && b0 <= 'Z') ||
+				    (b0 >= 'a' && b0 <= 'z'))
+					return 0;
+				i++;
+				continue;
+			}
+			nb = b0 >= 0xf0 ? 3 : b0 >= 0xe0 ? 2 : b0 >= 0xc0 ? 1 : 0;
+			cp = nb ? (unsigned long)(b0 & (0x3f >> nb)) : b0;
+			i++;
+			while (nb-- && i < len)
+				cp = (cp << 6) | ((unsigned char)s[i++] & 0x3f);
+			if ((cp >= 0x0590 && cp <= 0x08FF) ||
+			    (cp >= 0xFB1D && cp <= 0xFDFF) ||
+			    (cp >= 0xFE70 && cp <= 0xFEFF))
+				return 1;
+			if ((cp >= 0x00C0 && cp <= 0x058F) ||
+			    (cp >= 0x0900 && cp <= 0x1FFF) ||
+			    (cp >= 0x3040 && cp <= 0xD7AF))
+				return 0;
+		}
+	}
+	return st && kw(st, P_DIRECTION, "rtl");
+}
+
+void paint_caret(struct canvas *c, float x, float top, float h,
+	const unsigned char rgba[4], int rtl, const char *prefix,
+	size_t prefix_len)
+{
+	if (!c || h <= 0)
+		return;
+	if (text_sink && c->is_viewport && !text_mask_pass && text_tf_upright()) {
+		struct soie_text_span sp;
+		float px = x, py = top + h * 0.8f;
+		float pasc = h * 0.8f, pdesc = h * 0.2f;
+		float pc0 = (float)c->cx0 + c->ox, pc1 = (float)c->cy0 + c->oy;
+		float pc2 = (float)c->cx1 + c->ox, pc3 = (float)c->cy1 + c->oy;
+
+		memset(&sp, 0, sizeof(sp));
+		if (text_tf_depth > 0) {
+			const struct text_tf_ent *tf = &text_tf_stack[text_tf_depth - 1];
+			px = tf->sx * px + tf->tx;
+			py = tf->sy * py + tf->ty;
+			pasc *= tf->sy;
+			pdesc *= tf->sy;
+			pc0 = fmaxf(tf->clip[0], tf->sx * pc0 + tf->tx);
+			pc1 = fmaxf(tf->clip[1], tf->sy * pc1 + tf->ty);
+			pc2 = fminf(tf->clip[2], tf->sx * pc2 + tf->tx);
+			pc3 = fminf(tf->clip[3], tf->sy * pc3 + tf->ty);
+		}
+		sp.utf8 = (prefix && prefix_len > 0) ? prefix : "";
+		sp.len = (prefix && prefix_len > 0) ? prefix_len : 0;
+		sp.x = px - (float)paint_view_sx;
+		sp.y = py - (float)paint_view_sy;
+		sp.w = 2.0f;
+		sp.ascent = pasc;
+		sp.descent = pdesc;
+		sp.em = h;
+		sp.clip[0] = pc0 - (float)paint_view_sx;
+		sp.clip[1] = pc1 - (float)paint_view_sy;
+		sp.clip[2] = pc2 - (float)paint_view_sx;
+		sp.clip[3] = pc3 - (float)paint_view_sy;
+		if (text_off_depth > 0) {
+			const struct text_off_ent *te = &text_off_stack[text_off_depth - 1];
+			sp.x += te->dx;
+			sp.y += te->dy;
+			sp.clip[0] = fmaxf(te->clip[0], sp.clip[0] + te->dx);
+			sp.clip[1] = fmaxf(te->clip[1], sp.clip[1] + te->dy);
+			sp.clip[2] = fminf(te->clip[2], sp.clip[2] + te->dx);
+			sp.clip[3] = fminf(te->clip[3], sp.clip[3] + te->dy);
+		}
+		memcpy(sp.rgba, rgba, 4);
+		sp.flags = SOIE_TEXT_CARET | (rtl ? SOIE_TEXT_RTL : 0);
+		text_sink(text_sink_data, &sp);
+		if (text_sink_skip_raster)
+			return;
+	}
+	fill_rect(c, x, top, 2, h, rgba);
+}
+
+static int is_ce_node(const soie_node *n)
+{
+	const char *ce;
+
+	if (!n || n->type != SOIE_ELEMENT)
+		return 0;
+	ce = soie_element_get_attr(n, "contenteditable");
+	if (!ce)
+		return 0;
+	return !*ce || ascii_ieq(ce, "true") || ascii_ieq(ce, "plaintext-only");
+}
+
+struct ce_walk {
+	size_t pos;
+	size_t caret, lo, hi;
+	int found;
+	float cx, cy, ch;
+	int crtl;
+	const char *cpfx;
+	size_t cpfx_len;
+	int has_last;
+	float lx, ly, lh;
+	int lrtl;
+	const char *lpfx;
+	size_t lpfx_len;
+};
+
+static void ce_walk_box(struct canvas *c, const struct box *b, struct ce_walk *w)
+{
+	static const unsigned char sel_blue[4] = { 51, 144, 255, 89 };
+	const struct box *k;
+	int i, j;
+
+	if (!b)
+		return;
+	if ((b->flags & BF_INLINE_KIDS) && b->lines && b->nlines > 0) {
+		for (i = 0; i < b->nlines; i++) {
+			const struct line *l = &b->lines[i];
+			float lh = l->h > 0 ? l->h : 16.0f;
+
+			for (j = 0; j < l->n; j++) {
+				const struct frag *f = &b->frags[l->first + j];
+				const struct box *fb = f->box;
+				struct fontm fm;
+				float top, fh;
+				int rtl;
+
+				if (!fb || fb->type != B_TEXT || !fb->text)
+					continue;
+				font_metrics(fb->style, &fm);
+				fh = fm.ascent + fm.descent;
+				if (fh <= 0)
+					fh = lh;
+				top = l->baseline - fm.ascent;
+				rtl = paint_text_is_rtl(fb->style, fb->text + f->start, f->len);
+				if (w->lo < w->hi && w->lo < w->pos + f->len && w->hi > w->pos) {
+					size_t s0 = w->lo > w->pos ? w->lo - w->pos : 0;
+					size_t s1 = w->hi < w->pos + f->len ? w->hi - w->pos : f->len;
+					float x0 = text_width(fb->style, fb->text + f->start, s0);
+					float x1 = text_width(fb->style, fb->text + f->start, s1);
+					if (x1 > x0) {
+						if (rtl) {
+							float rx0 = f->x + f->w - x1;
+							if (rx0 < f->x) rx0 = f->x;
+							fill_rect(c, rx0, top, x1 - x0, fh, sel_blue);
+						} else {
+							fill_rect(c, f->x + x0, top, x1 - x0, fh, sel_blue);
+						}
+					}
+				}
+				if (!w->found && w->caret >= w->pos && w->caret <= w->pos + f->len) {
+					size_t sub = w->caret - w->pos;
+					float tw = text_width(fb->style, fb->text + f->start, sub);
+					if (rtl) {
+						w->cx = f->x + f->w - tw;
+						if (w->cx < f->x) w->cx = f->x;
+					} else {
+						w->cx = f->x + tw;
+					}
+					w->cy = top;
+					w->ch = fh;
+					w->crtl = rtl;
+					w->cpfx = fb->text + f->start;
+					w->cpfx_len = sub;
+					w->found = 1;
+				}
+				w->lx = rtl ? f->x : (f->x + f->w);
+				w->ly = top;
+				w->lh = fh;
+				w->lrtl = rtl;
+				w->lpfx = fb->text + f->start;
+				w->lpfx_len = f->len;
+				w->has_last = 1;
+				w->pos += f->len;
+			}
+			if (l->forced && i + 1 < b->nlines)
+				w->pos += 1;
+		}
+		return;
+	}
+	for (k = b->first; k; k = k->next)
+		ce_walk_box(c, k, w);
+}
+
+static void paint_ce_caret(struct canvas *c, const struct box *b)
+{
+	const soie_node *n = b->node;
+	struct ce_walk w;
+	unsigned char fg[4] = { 230, 235, 242, 255 };
+	struct fontm fm;
+	float lh;
+	int caret, anchor;
+
+	if (!n || !n->doc || !b->style)
+		return;
+	caret = n->doc->u.doc->caret;
+	anchor = n->doc->u.doc->anchor;
+	if (caret < 0) caret = 0;
+	if (anchor < 0) anchor = caret;
+	memset(&w, 0, sizeof(w));
+	w.caret = (size_t)caret;
+	w.lo = (size_t)(anchor < caret ? anchor : caret);
+	w.hi = (size_t)(anchor < caret ? caret : anchor);
+	ce_walk_box(c, b, &w);
+	if (w.lo < w.hi)
+		return;
+	color_to_rgba(b->style->v[P_COLOR].u.color, fg);
+	if (fg[3] == 0) {
+		fg[0] = fg[1] = fg[2] = 220;
+		fg[3] = 255;
+	}
+	if (w.found) {
+		paint_caret(c, w.cx, w.cy, w.ch, fg, w.crtl, w.cpfx, w.cpfx_len);
+	} else if (w.has_last) {
+		paint_caret(c, w.lx, w.ly, w.lh, fg, w.lrtl, w.lpfx, w.lpfx_len);
+	} else {
+		int rtl = kw(b->style, P_DIRECTION, "rtl");
+		float ex = rtl ? (b->x + b->w - 2.0f) : b->x;
+		if (ex < b->x) ex = b->x;
+		font_metrics(b->style, &fm);
+		lh = fm.ascent + fm.descent;
+		if (lh <= 0) lh = 16.0f;
+		paint_caret(c, ex, b->y, lh, fg, rtl, NULL, 0);
+	}
+}
+
 void paint_text(struct canvas *c, const struct style *st, const char *s,
 	size_t len, float x, float base)
 {
@@ -3087,6 +3323,10 @@ static void paint_box(struct canvas *c, struct box *b, int stacking)
 			else
 				paint_box(c, k, 0);
 	}
+	if (b->node && b->node->doc && b->node->doc->u.doc->focus == b->node &&
+	    is_ce_node(b->node) && !text_mask_pass &&
+	    !kw(b->style, P_VISIBILITY, "hidden"))
+		paint_ce_caret(c, b);
 	if (float_owner(b, stacking)) {
 		/* the floats met below, over the blocks */
 		int i;

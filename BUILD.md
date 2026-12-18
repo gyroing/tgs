@@ -36,7 +36,7 @@ pulseaudio --start 2>/dev/null || true
 
 ### Termux Notes
 * `PREFIX` is automatically detected as `/data/data/com.termux/files/usr`.
-* `ext/script.so` (QuickJS) is automatically cloned into `vendor/quickjs`, patched for ARM64/Clang WeakMap safety, and compiled with `-O1 -fno-strict-aliasing -fwrapv`. If `vendor/quickjs/quickjs.c` already exists, `git clone` is skipped.
+* `ext/script.so` (QuickJS + WAMR) is automatically cloned into `vendor/quickjs` & `vendor/wamr`, patched for ARM64/Clang WeakMap safety and WASI stubs, and compiled with `-O2 -fno-strict-aliasing -fwrapv` (and WAMR `-O3` + SIMD). If `vendor/` already exists, `git clone` is skipped.
 * Termux has native Unicode BiDi & Persian/Arabic shaping; keep `--shape` **off** (default) in `NATIVE` mode.
 * Both `NO_TTF=0` (`OCT-TTF`) and `AUDIO=pulse` are enabled automatically.
 
@@ -196,7 +196,6 @@ To build offline **with** JavaScript, place an unpacked QuickJS source tree in `
 | `make install` | Install binaries, libraries, headers, and `.so` extensions into `$(DESTDIR)$(PREFIX)`. |
 | `make info` | Print detected platform (`OS`, `arch`, `termux`, `wsl`), compiler, `PREFIX`, and all detected optional features. |
 | `make clean` | Remove build artifacts (`*.o`, `*.a`, `*.so`, binaries, `lib/ua-css.c`). **Preserves `vendor/`.** |
-| `make upstream-sync` | Optional: clone pinned upstream Soie `0.2.1` into `vendor/soie-upstream` for diffing (skipped if already cloned). |
 | `make help` | Print target and build-variable summary in the terminal. |
 
 ### Build Variables
@@ -204,6 +203,7 @@ To build offline **with** JavaScript, place an unpacked QuickJS source tree in `
 | Variable | Default | Description |
 |---|---|---|
 | `NO_JS` | `0` | `0`: auto-fetch/patch/build QuickJS (`ext/script.so`). `1`: skip JavaScript completely (C99 HTML forms + multipart uploads still work). |
+| `NO_WASM` | `0` | `0`: auto-fetch/build embedded WAMR WebAssembly runtime (`-O3` + SIMD) into `ext/script.so`. `1`: disable WebAssembly. |
 | `NO_TTF` | Auto (`0` if `freetype2 + harfbuzz + fribidi` exist) | `0`: enable `OCT-TTF` proportional font rendering. `1`: native terminal text + basic raster only. |
 | `AUDIO` | Auto (`pulse` -> `alsa` -> `none`) | Audio backend for `ext/media.so`: `pulse`, `alsa`, or `none`. |
 | `HARFBUZZ` | Auto (`1` if `harfbuzz` exists) | Enable HarfBuzz shaping inside `libsoie` (`-DSOIE_HARFBUZZ`). |
@@ -212,7 +212,7 @@ To build offline **with** JavaScript, place an unpacked QuickJS source tree in `
 | `PREFIX` | Auto (Termux usr, Homebrew, `/usr/local`, or `/usr`) | Installation prefix and default extension search directory (`$(PREFIX)/lib/soie/ext`). |
 | `DESTDIR` | Empty | Staging root directory for package managers (`make install DESTDIR=/tmp/pkg`). |
 | `CC` / `AR` / `PKG_CONFIG` | `cc` / `ar` / `pkg-config` | Toolchain overrides (e.g. `CC=clang`). |
-| `CFLAGS` / `CPPFLAGS` / `LDFLAGS` | `-O2 -g` / auto / empty | Compiler, preprocessor, and linker flag overrides. Required flags (`-std=c99`, `-fPIC`, `-Ilib`, and `pkg-config`/`libwebp` include paths) are preserved automatically via `override`; QuickJS always compiles with `-O1 -fno-strict-aliasing -fwrapv`. |
+| `CFLAGS` / `CPPFLAGS` / `LDFLAGS` | `-O2 -g` / auto / empty | Compiler, preprocessor, and linker flag overrides. Required flags (`-std=c99`, `-fPIC`, `-Ilib`, and `pkg-config`/`libwebp` include paths) are preserved automatically via `override`; QuickJS always compiles with `-O2 -fno-strict-aliasing -fwrapv`. |
 | `PKG_TAG` | `<os>-<arch>` (lowercase) | Custom architecture suffix for `make package`. |
 
 ---

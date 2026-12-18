@@ -74,6 +74,34 @@ static int is_password(const soie_node *n)
 	return n->tag == TAG_INPUT && t && ascii_ieq(t, "password");
 }
 
+static int is_ce_el(const soie_node *n)
+{
+	const char *ce;
+
+	if (!n || n->type != SOIE_ELEMENT)
+		return 0;
+	ce = soie_element_get_attr(n, "contenteditable");
+	if (!ce)
+		return 0;
+	return !*ce || ascii_ieq(ce, "true") || ascii_ieq(ce, "plaintext-only");
+}
+
+static void ce_collect_text(const soie_node *n, struct buf *t)
+{
+	const soie_node *c;
+
+	for (c = n->first; c; c = c->next) {
+		if (c->type == SOIE_TEXT)
+			buf_add(t, c->u.text.data, c->u.text.len);
+		else if (c->type == SOIE_ELEMENT) {
+			if (c->tag == TAG_BR)
+				buf_add(t, "\n", 1);
+			else
+				ce_collect_text(c, t);
+		}
+	}
+}
+
 /* The text shown in field n into t */
 static void field_shown(const soie_node *n, struct buf *t)
 {
@@ -82,7 +110,9 @@ static void field_shown(const soie_node *n, struct buf *t)
 
 	t->len = 0;
 	buf_add(t, "", 0);
-	if (n->tag == TAG_TEXTAREA && !v) {
+	if (is_ce_el(n)) {
+		ce_collect_text(n, t);
+	} else if (n->tag == TAG_TEXTAREA && !v) {
 		for (c = n->first; c; c = c->next)
 			if (c->type == SOIE_TEXT)
 				buf_add(t, c->u.text.data, c->u.text.len);
@@ -283,18 +313,24 @@ static size_t nearest(const struct style *st, const char *s, size_t len,
 	return best;
 }
 
-/* The selection's background from a to z of s, at x on a line; its
- * line break selected too (nl), a space more */
+/* The selection's background from a to z of s, at x on a line (of
+ * total width lw); its line break selected too (nl), a space more */
 static void paint_selected(struct canvas *c, const struct style *st,
-	const char *s, size_t a, size_t z, float x, float top, float h,
-	int nl)
+	const char *s, size_t a, size_t z, float x, float lw, float top,
+	float h, int nl, int rtl)
 {
 	static const unsigned char blue[4] = { 0, 120, 215, 102 };
 	float x0 = text_width(st, s, a), x1 = text_width(st, s, z);
 
 	if (nl)
 		x1 += text_width(st, " ", 1);
-	fill_rect(c, x + x0, top, x1 - x0, h, blue);
+	if (rtl) {
+		float rx0 = x + lw - x1;
+		if (rx0 < x) rx0 = x;
+		fill_rect(c, rx0, top, x1 - x0, h, blue);
+	} else {
+		fill_rect(c, x + x0, top, x1 - x0, h, blue);
+	}
 }
 
 int soie_field_offset(soie_node *doc, soie_node *el, float x, float y)
@@ -306,31 +342,65 @@ int soie_field_offset(soie_node *doc, soie_node *el, float x, float y)
 	int r;
 
 	if (doc->type != SOIE_DOCUMENT || !el || el->type != SOIE_ELEMENT ||
-	    (el->tag != TAG_INPUT && el->tag != TAG_TEXTAREA) ||
+	    (el->tag != TAG_INPUT && el->tag != TAG_TEXTAREA && !is_ce_el(el)) ||
 	    !(b = element_box(el)))
 		return -1;
 	font_metrics(b->style, &m);
 	field_shown(el, &t);
 	if (doc->u.doc->focus == el)
 		k = shown_off(el, doc->u.doc->caret, t.len);
-	if (el->tag == TAG_TEXTAREA) {
+	if (el->tag == TAG_TEXTAREA || is_ce_el(el)) {
 		float lh = m.ascent + m.descent;
 		struct row *rw;
 		int nr = wrap_rows(el, b->style, t.s, t.len, b->w, &rw);
 		int i = first_row(row_of(rw, nr, k), b->h, lh) +
 			(lh > 0 && y > b->y ? (int)((y - b->y) / lh) : 0);
+		const char *ls;
+		size_t ll;
+		int dir_rtl, rtl;
+		float dist;
 
 		if (i >= nr)
 			i = nr - 1;
-		r = (int)(rw[i].at + nearest(b->style, t.s + rw[i].at,
-			rw[i].len, x - b->x));
+		ls = t.s + rw[i].at;
+		ll = rw[i].len;
+		dir_rtl = kw(b->style, P_DIRECTION, "rtl");
+		rtl = paint_text_is_rtl(b->style, ls, ll);
+		if (rtl) {
+			float lw = text_width(b->style, ls, ll);
+			float right_x = (dir_rtl && lw < b->w) ?
+				(b->x + b->w) : (b->x + lw);
+			dist = right_x - x;
+			if (dist < 0) dist = 0;
+		} else {
+			dist = x - b->x;
+			if (dist < 0) dist = 0;
+		}
+		r = (int)(rw[i].at + nearest(b->style, ls, ll, dist));
 		free(rw);
 	} else {
-		float sh = doc->u.doc->focus == el ?
-			field_shift(b->style, &t, k, b->w) : 0;
+		int dir_rtl = kw(b->style, P_DIRECTION, "rtl");
+		int rtl = paint_text_is_rtl(b->style, t.s, t.len);
 
-		r = value_off(el, nearest(b->style, t.s, t.len,
-			x - (b->x - sh)));
+		if (rtl) {
+			float total_w = text_width(b->style, t.s, t.len);
+			float right_x = dir_rtl ? (b->x + b->w) :
+				(total_w <= b->w ? b->x + total_w : b->x + b->w);
+			if (doc->u.doc->focus == el && total_w > b->w) {
+				float d = text_width(b->style, t.s, k);
+				if (d > b->w)
+					right_x += d - b->w;
+			}
+			float dist = right_x - x;
+			if (dist < 0) dist = 0;
+			r = value_off(el, nearest(b->style, t.s, t.len, dist));
+		} else {
+			float sh = doc->u.doc->focus == el ?
+				field_shift(b->style, &t, k, b->w) : 0;
+
+			r = value_off(el, nearest(b->style, t.s, t.len,
+				x - (b->x - sh)));
+		}
 	}
 	buf_free(&t);
 	return r;
@@ -345,7 +415,7 @@ int soie_field_move(soie_node *doc, soie_node *el, int off, int how)
 	int nr, i, r;
 
 	if (doc->type != SOIE_DOCUMENT || !el || el->type != SOIE_ELEMENT ||
-	    el->tag != TAG_TEXTAREA || !(b = element_box(el)))
+	    (el->tag != TAG_TEXTAREA && !is_ce_el(el)) || !(b = element_box(el)))
 		return -1;
 	field_shown(el, &t);
 	k = off < 0 || (size_t)off > t.len ? t.len : (size_t)off;
@@ -589,19 +659,35 @@ void paint_control(struct canvas *c, const struct box *b)
 		clip_to(&c->cx1, (int)(b->x + b->w + b->p[1] - c->ox + 1), 0);
 		clip_to(&c->cy0, (int)(b->y - b->p[0] - c->oy), 1);
 		clip_to(&c->cy1, (int)(b->y + b->h + b->p[2] - c->oy + 1), 0);
+		int dir_rtl = kw(st, P_DIRECTION, "rtl");
 		for (i = first_row(cr, b->h, lh);
 		     i < nr && base < b->y + b->h + m.ascent; i++) {
 			const char *s = text.s + rw[i].at;
 			size_t at = rw[i].at, ll = rw[i].len;
+			int rtl = paint_text_is_rtl(st, s, ll);
+			float lw = text_width(st, s, ll);
+			float lx = (dir_rtl && lw < b->w) ?
+				(b->x + b->w - lw) : x;
 
 			if (lo < hi && lo <= at + ll && hi > at)
 				paint_selected(c, st, s, lo > at ? lo - at : 0,
-					hi > at + ll ? ll : hi - at, x,
-					base - m.ascent, lh, hi > at + ll);
-			paint_text(c, st, s, ll, x, base);
-			if (focused && lo == hi && i == cr)
-				fill_rect(c, x + row_x(st, text.s, &rw[i], k,
-					b->w), base - m.ascent, 1, lh, fg);
+					hi > at + ll ? ll : hi - at, lx, lw,
+					base - m.ascent, lh, hi > at + ll, rtl);
+			paint_text(c, st, s, ll, lx, base);
+			if (focused && lo == hi && i == cr) {
+				size_t sub = k > at ? (k - at <= ll ? k - at : ll) : 0;
+				float cx;
+				if (ll == 0 && rtl) {
+					cx = b->x + b->w - 2.0f;
+					if (cx < b->x) cx = b->x;
+				} else if (rtl) {
+					cx = lx + lw - text_width(st, s, sub);
+					if (cx < lx) cx = lx;
+				} else {
+					cx = lx + row_x(st, text.s, &rw[i], k, b->w);
+				}
+				paint_caret(c, cx, base - m.ascent, lh, fg, rtl, s, sub);
+			}
 			base += lh;
 		}
 		c->cx0 = cx0, c->cy0 = cy0, c->cx1 = cx1, c->cy1 = cy1;
@@ -625,9 +711,16 @@ void paint_control(struct canvas *c, const struct box *b)
 	    (v = soie_element_get_attr(n, "placeholder"))) {
 		/* the text's colour, faded as browsers do (Firefox 0.54) */
 		float a = c->alpha;
+		size_t pl = strlen(v);
+		float px = x;
 
+		if (kw(st, P_DIRECTION, "rtl")) {
+			float pw = text_width(st, v, pl);
+			if (pw < b->w)
+				px = b->x + b->w - pw;
+		}
 		c->alpha *= 0.55f;
-		paint_text(c, st, v, strlen(v), x, base);
+		paint_text(c, st, v, pl, px, base);
 		c->alpha = a;
 		buf_free(&text);
 		return;
@@ -635,9 +728,12 @@ void paint_control(struct canvas *c, const struct box *b)
 	{
 		int cx0 = c->cx0, cx1 = c->cx1;
 		int l = (int)(b->x - b->p[3] - c->ox);
-		int r = (int)(b->x + b->w - c->ox + 1);
+		int r = (int)(b->x + b->w + b->p[1] - c->ox + 1);
 		size_t k = 0, a = 0;
-		float sh = 0;
+		int dir_rtl = kw(st, P_DIRECTION, "rtl");
+		int rtl = paint_text_is_rtl(st, v, text.len);
+		float total_w = text_width(st, v, text.len);
+		float tx = x;
 
 		if (l > c->cx0)
 			c->cx0 = l;
@@ -646,16 +742,38 @@ void paint_control(struct canvas *c, const struct box *b)
 		if (focused) {
 			k = shown_off(n, n->doc->u.doc->caret, text.len);
 			a = shown_off(n, n->doc->u.doc->anchor, text.len);
-			sh = field_shift(st, &text, k, b->w);
+		}
+		if (rtl) {
+			float right_x = dir_rtl ? (b->x + b->w) :
+				(total_w <= b->w ? x + total_w : b->x + b->w);
+			if (focused && total_w > b->w) {
+				float d = text_width(st, v, k);
+				if (d > b->w)
+					right_x += d - b->w;
+			}
+			tx = right_x - total_w;
+		} else {
+			float sh = focused ? field_shift(st, &text, k, b->w) : 0;
+			tx = x - sh;
 		}
 		if (a != k)
 			paint_selected(c, st, v, a < k ? a : k, a < k ? k : a,
-				x - sh, base - m.ascent, m.ascent + m.descent, 0);
-		paint_text(c, st, v, text.len, x - sh, base);
+				tx, total_w, base - m.ascent,
+				m.ascent + m.descent, 0, rtl);
+		paint_text(c, st, v, text.len, tx, base);
 		if (focused && a == k) {
-			tw = text_width(st, v, k);
-			fill_rect(c, x - sh + tw, base - m.ascent, 1,
-				m.ascent + m.descent, fg);
+			float cx;
+			if (text.len == 0 && rtl) {
+				cx = b->x + b->w - 2.0f;
+				if (cx < b->x) cx = b->x;
+			} else if (rtl) {
+				cx = tx + total_w - text_width(st, v, k);
+				if (cx < tx) cx = tx;
+			} else {
+				cx = tx + text_width(st, v, k);
+			}
+			paint_caret(c, cx, base - m.ascent,
+				m.ascent + m.descent, fg, rtl, v, k);
 		}
 		c->cx0 = cx0;
 		c->cx1 = cx1;

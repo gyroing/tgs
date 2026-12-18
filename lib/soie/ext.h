@@ -269,6 +269,15 @@ typedef struct {
 		size_t len, int binary);
 	void (*ws_close)(void *data, unsigned int ws_id, int code,
 		const char *reason);
+	/* Synchronous JS modal dialogs (confirm / prompt). Optional (may be NULL). */
+	int (*confirm)(void *data, const char *text);
+	int (*prompt)(void *data, const char *text, const char *def,
+		char *out, size_t size);
+	/* window.open(url) -> new window's win_id (0 if blocked/same tab) */
+	unsigned int (*win_open)(void *data, const char *url);
+	/* window.opener win_id (0 if none) and window.close() */
+	unsigned int (*win_opener)(void *data);
+	void (*win_close)(void *data, unsigned int win_id);
 } soie_script_host;
 
 enum {

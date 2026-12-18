@@ -677,7 +677,7 @@ adds(&b, "<form method=post action=\"" SETTINGS_URL "\">"
 adds(&b, "<section><h2>");
 adds(&b, _("Browsing"));
 adds(&b, "</h2>");
-field(&b, "home", _("Start page"), set.home, "about:soie");
+field(&b, "home", _("Start page"), set.home, "about:tgs");
 /* xgettext:no-c-format */
 field(&b, "search", _("Search URL (%s = query)"),
 set.search, "https://lite.duckduckgo.com/lite/?q=%s");

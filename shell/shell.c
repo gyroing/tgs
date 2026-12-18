@@ -49,15 +49,60 @@
 #endif
 #define N_(s) s
 
+static int is_home_url(const char *url)
+{
+	return url && (!strcasecmp(url, HOME) || !strcasecmp(url, "about:soie"));
+}
+
 static const char home_html[] =
-	"<!DOCTYPE html><title>Soie</title><style>body{font-family:sans-serif;"
-	"max-width:40em;margin:3em auto;color:#333}h1{color:#5a3e9c}"
-	"code{background:#eee;padding:1px 4px}</style><h1>Soie</h1>"
-	"<p>A lightweight HTML rendering engine, and this browser.</p>"
-	"<p>Type an address or words to search for above. "
-	"<code>Alt+\xe2\x86\x90</code> back, <code>F5</code> reload, "
-	"<code>Ctrl+L</code> address bar, <code>Ctrl+F</code> find, "
-	"<code>Ctrl+Q</code> quit.</p>";
+	"<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>TGS</title><style>"
+	"body{font-family:sans-serif;background:#12161f;color:#e6ebf2;margin:0;padding:10px 14px}"
+	".wrap{max-width:560px;margin:0 auto}"
+	".brand{text-align:center;margin:2px 0 10px}"
+	".brand h1{margin:0;font-size:26px;letter-spacing:4px;color:#ffd166}"
+	".brand p{margin:2px 0 0;color:#8e9db2;font-size:12px}"
+	".search{display:flex;gap:8px;margin:0 0 10px}"
+	".search input{flex:1;padding:6px 10px;background:#1c2331;color:#f0f4fa;"
+	"border:1px solid #354259;border-radius:4px;font-size:13px}"
+	".search button{padding:6px 14px;background:#2b6cb0;color:#ffffff;"
+	"border:1px solid #3c82cc;border-radius:4px;font-size:13px;font-weight:bold}"
+	".links{display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin:0 0 12px}"
+	".links a{padding:4px 12px;background:#1a202c;border:1px solid #2d3748;"
+	"border-radius:4px;color:#7cc4ff;text-decoration:none;font-size:13px}"
+	".card{background:#181e29;border:1px solid #283142;border-radius:6px;padding:8px 12px}"
+	".card h2{margin:0 0 6px;font-size:12px;color:#ffd166;letter-spacing:1px}"
+	".row{margin:3px 0;font-size:12px;color:#b8c4d4;line-height:1.5}"
+	".k{color:#ffe082;font-weight:bold}"
+	"@media (prefers-color-scheme: light){"
+	"body{background:#f5f7fb;color:#1a202c}"
+	".brand h1{color:#2b6cb0}.brand p{color:#4a5568}"
+	".search input{background:#ffffff;color:#1a202c;border-color:#cbd5e0}"
+	".links a{background:#ffffff;border-color:#cbd5e0;color:#2b6cb0}"
+	".card{background:#ffffff;border-color:#d8e0ea}.card h2{color:#2b6cb0}"
+	".row{color:#2d3748}.k{color:#1a365d}}"
+	"</style></head><body><div class=\"wrap\">"
+	"<div class=\"brand\"><h1>TGS</h1><p>Terminal Graphical Browser</p></div>"
+	"<form class=\"search\" action=\"https://www.google.com/search\" method=\"get\">"
+	"<input type=\"text\" name=\"q\" placeholder=\"Search the web or press Ctrl+L for URL...\">"
+	"<button type=\"submit\">Search</button></form>"
+	"<div class=\"links\">"
+	"<a href=\"tgs:bookmarks\">Bookmarks</a>"
+	"<a href=\"tgs:history\">History</a>"
+	"<a href=\"about:settings\">Settings</a></div>"
+	"<div class=\"card\"><h2>SHORTCUTS</h2>"
+	"<div class=\"row\"><span class=\"k\">Ctrl+L</span> Address &nbsp; "
+	"<span class=\"k\">Ctrl+T</span> New Tab &nbsp; "
+	"<span class=\"k\">Ctrl+W</span> Close &nbsp; "
+	"<span class=\"k\">Alt+U</span> Reopen</div>"
+	"<div class=\"row\"><span class=\"k\">Alt+Tab</span> Next Tab &nbsp; "
+	"<span class=\"k\">Alt+1..9</span> Jump &nbsp; "
+	"<span class=\"k\">Alt+\xe2\x86\x90/\xe2\x86\x92</span> Back/Fwd &nbsp; "
+	"<span class=\"k\">Alt+Shift+B</span> Bookmark</div>"
+	"<div class=\"row\"><span class=\"k\">Ctrl+F</span> Find &nbsp; "
+	"<span class=\"k\">F5</span> Reload &nbsp; "
+	"<span class=\"k\">F12</span> Settings &nbsp; "
+	"<span class=\"k\">Ctrl+Q</span> Quit</div>"
+	"</div></div></body></html>";
 
 /*
  * Resources of the current page, fetched once, in the background:
@@ -287,6 +332,7 @@ struct shell {
 	int fdirty;		/* fdmg is to paint: page px x0 y0 x1 y1 */
 	int fdmg[4];
 	unsigned int win_id;	/* unique window id for cross-frame messaging */
+	unsigned int opener_win; /* window.opener win_id (0 if none) */
 	struct xmsg *msg_inbox, *msg_tail;
 	char ws_origin[300];	/* immutable snapshot for worker-thread ws_open */
 	char ws_fp[4096];
@@ -1142,7 +1188,7 @@ static void js_message(void *data, int kind, const char *text)
 
 	if (kind == SOIE_MSG_ALERT) {
 		s->ui.alert(s->ui_data, text);
-		fprintf(stderr, "alert: %s\n", text);
+		debug(1, "alert: %s", text);
 	} else {
 		debug(kind == SOIE_MSG_ERROR ? 1 : 2, "js %s: %s",
 			kind == SOIE_MSG_ERROR ? "error" : kind == SOIE_MSG_WARN ?
@@ -1911,7 +1957,7 @@ static void first_render(struct shell *s)
 	s->ui.address(s->ui_data, s->page.url);
 	/* none on the shell's own pages: nothing to run, nothing to
 	 * reach about:settings from inside it */
-	s->page.loading = scripts_on(s) && strcmp(s->page.url, HOME) &&
+	s->page.loading = scripts_on(s) && !is_home_url(s->page.url) &&
 		!settings_url(s->page.url) && !auth_url(s->page.url) ?
 		L_SCRIPTS : L_NONE;
 	if (s->page.loading == L_SCRIPTS && !res_pending(s, K_SCRIPT))
@@ -2102,7 +2148,7 @@ static void load_ex(struct shell *s, const char *url, const void *post,
 		push = 2;
 	debug(1, "load%s %s", post ? " (POST)" : "", url);
 	load_start(s, url, push);
-	if (!strcmp(url, HOME)) {
+	if (is_home_url(url)) {
 		load_here(s, HOME, home_html);
 		return;
 	}
@@ -3293,6 +3339,61 @@ static void js_ws_close(void *data, unsigned int ws_id, int code,
 {
 	(void)data;
 	ws_close(ws_id, code, reason);
+}
+
+static int js_confirm(void *data, const char *text)
+{
+	struct shell *s = data;
+
+	if (!s || !s->ui.confirm)
+		return 1;
+	return s->ui.confirm(s->ui_data, text ? text : "") ? 1 : 0;
+}
+
+static int js_prompt(void *data, const char *text, const char *def,
+	char *out, size_t size)
+{
+	struct shell *s = data;
+
+	if (!s || !s->ui.prompt || !out || !size)
+		return 0;
+	return s->ui.prompt(s->ui_data, text ? text : "", def ? def : "",
+		out, size) ? 1 : 0;
+}
+
+static unsigned int js_win_open(void *data, const char *url)
+{
+	struct shell *s = data;
+	struct shell *prev = shells;
+
+	if (!s || !url || !*url || !s->ui.open)
+		return 0;
+	if (!scheme_allowed(s->page.url, url))
+		return 0;
+	s->ui.open(s->ui_data, url);
+	if (shells && shells != prev) {
+		shells->opener_win = s->win_id;
+		return shells->win_id;
+	}
+	return 0;
+}
+
+static unsigned int js_win_opener(void *data)
+{
+	struct shell *s = data;
+
+	if (!s || !s->opener_win)
+		return 0;
+	return shell_by_win(s->opener_win) ? s->opener_win : 0;
+}
+
+static void js_win_close(void *data, unsigned int win_id)
+{
+	struct shell *s = data;
+	struct shell *dst = win_id ? shell_by_win(win_id) : s;
+
+	if (dst && dst->ui.close)
+		dst->ui.close(dst->ui_data);
 }
 
 static int target_origin_ok(const struct shell *s, const struct xmsg *m)
@@ -5767,7 +5868,8 @@ static int field_key(soie_node *doc, soie_node *el, int *ap, int *cp,
 	const char *v = field_value(el);
 	int len = (int)strlen(v), c = *cp, a = *ap, lo, hi, nc = -1;
 	int shift = mods & SOIE_MOD_SHIFT, ctrl = mods & SOIE_MOD_CTRL;
-	int multi = !strcmp(soie_element_name(el), "textarea");
+	int is_ta = !strcmp(soie_element_name(el), "textarea");
+	int multi = is_ta || is_editable_host(el);
 	const char *ins = NULL;
 	size_t n;
 	char *buf;
@@ -5829,7 +5931,7 @@ static int field_key(soie_node *doc, soie_node *el, int *ap, int *cp,
 		}
 		if (lo == hi)
 			return 0;
-	} else if (!strcmp(key, "Enter") && (multi || (is_editable_host(el) && shift)) && !ctrl) {
+	} else if (!strcmp(key, "Enter") && (is_ta || (is_editable_host(el) && shift)) && !ctrl) {
 		ins = "\n";
 	} else if (text && (unsigned char)text[0] >= 0x20 &&
 		   text[0] != 0x7f) {
@@ -7331,6 +7433,11 @@ struct shell *shell_new(const struct shell_ui *ui, void *data, int js)
 	s->host.ws_open = js_ws_open;
 	s->host.ws_send = js_ws_send;
 	s->host.ws_close = js_ws_close;
+	s->host.confirm = js_confirm;
+	s->host.prompt = js_prompt;
+	s->host.win_open = js_win_open;
+	s->host.win_opener = js_win_opener;
+	s->host.win_close = js_win_close;
 	s->win_id = ++next_win_id;
 	s->scripts = js;
 	s->hist.cur = -1;

@@ -752,7 +752,9 @@ function windowProxyFor(winId) {
 			return null;
 		if (p === 'location')
 			return locStub;
-		if (p === 'focus' || p === 'blur' || p === 'close')
+		if (p === 'close')
+			return () => { if (api.winClose) api.winClose(winId); };
+		if (p === 'focus' || p === 'blur')
 			return proxyNoop;
 		return undefined;
 	};
@@ -14026,26 +14028,24 @@ const globals = {
 	structuredClone: (v) => decodeTransferData(api.cloneValue(encodeTransferData(v, null)), null),
 	reportError: report,
 	alert: (m) => api.message(3, str(m === undefined ? '' : m)),
-	confirm: (m) => {
-		api.message(3, str(m === undefined ? '' : m));
-		return true;
-	},
-	prompt: () => null,
+	confirm: (m) => api.confirm ? !!api.confirm(str(m === undefined ? '' : m)) : true,
+	prompt: (m, d) => api.prompt ? api.prompt(str(m === undefined ? '' : m), d === undefined ? '' : str(d)) : null,
 	print: () => {},
 	focus: () => {},
 	blur: () => {},
 	stop: () => {},
 	open: (url, target) => {
-		if (!url)
-			return null;
-		if (target === undefined || newWindow(String(target)))
-			api.navigate(api.resolve(href, String(url)) ||
-				String(url), 2);
-		else
-			navigate(String(url), false);
-		return null;
+		const raw = (url === undefined || url === null) ? '' : String(url);
+		const resolved = raw ? (api.resolve(href, raw) || raw) : 'about:blank';
+		if (target === undefined || target === null || String(target) === '' || newWindow(String(target))) {
+			const wid = api.winOpen ? api.winOpen(resolved) : 0;
+			return wid ? windowProxyFor(wid) : null;
+		}
+		if (raw)
+			navigate(raw, false);
+		return g;
 	},
-	close: () => {},
+	close: () => { if (api.winClose) api.winClose(0); },
 	postMessage: (data, targetOrigin, transfer) => {
 		const [to, xfer] = parsePostArgs(targetOrigin, transfer);
 		if (to !== '*' && to !== '/' && to !== location.origin) {
@@ -14207,6 +14207,17 @@ for (const k of Object.keys(globals))
  */
 Object.defineProperty(g, 'length', {
 	get: () => api.frameCount ? api.frameCount(0) : 0,
+	configurable: true,
+});
+let openerOverride = undefined;
+Object.defineProperty(g, 'opener', {
+	get: () => {
+		if (openerOverride !== undefined)
+			return openerOverride;
+		const oid = api.winOpener ? api.winOpener() : 0;
+		return oid ? windowProxyFor(oid) : null;
+	},
+	set: (v) => { openerOverride = v; },
 	configurable: true,
 });
 const namedProps = Object.create(Object.getPrototypeOf(Window.prototype));

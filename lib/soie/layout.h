@@ -219,7 +219,8 @@ enum {
 	SOIE_TEXT_STRIKE       = 1 << 3,
 	SOIE_TEXT_RTL          = 1 << 4,
 	SOIE_TEXT_ALIGN_RIGHT  = 1 << 5,
-	SOIE_TEXT_ALIGN_CENTER = 1 << 6
+	SOIE_TEXT_ALIGN_CENTER = 1 << 6,
+	SOIE_TEXT_CARET        = 1 << 7
 };
 
 struct soie_text_span {

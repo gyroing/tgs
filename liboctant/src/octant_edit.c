@@ -488,6 +488,12 @@ void oct_ed_parse_escape_seq(const char *seq, size_t len, OctEdKey *k) {
     if (!k) return;
     if (!seq || len == 0) { k->kind = OCT_KEY_ESC; return; }
 
+    if (len == 1 && seq[0] == '\t') {
+        k->kind = OCT_KEY_TAB;
+        k->alt = true;
+        return;
+    }
+
     if (len == 1 && (unsigned char)seq[0] >= 0x20 && (unsigned char)seq[0] < 0x7F) {
         if (seq[0] == ' ') { k->kind = OCT_KEY_ALT_SPACE; return; }
         k->kind = OCT_KEY_ALT_CHAR;
