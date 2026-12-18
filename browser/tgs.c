@@ -2949,13 +2949,20 @@ int main(int argc, char **argv) {
 		                      (now_ts.tv_nsec - last_paint_ts.tv_nsec) / 1000000L;
 		long min_frame_ms = 30;
 		if (g_last_render_ms > 35) {
-			min_frame_ms = g_last_render_ms + 16;
-			if (min_frame_ms > 100) min_frame_ms = 100;
+			min_frame_ms = g_last_render_ms * 2;
+			if (min_frame_ms > 160) min_frame_ms = 160;
 		}
 		if (!resize_pending && app.need_paint && (input_dirty || since_paint_ms >= min_frame_ms)) {
 			app_render(&app);
 			clock_gettime(CLOCK_MONOTONIC, &last_paint_ts);
 			input_dirty = false;
+			/* Immediately pump WS/network events that arrived during paint */
+			if (sh && poll(&npfd, 1, 0) > 0 && (npfd.revents & POLLIN)) {
+				int rep2 = 0;
+				int w2 = shell_tick(sh, &rep2);
+				if (rep2) app.need_paint = true;
+				if (w2 >= 0 && (wait_ms < 0 || w2 < wait_ms)) wait_ms = w2;
+			}
 		} else if (!resize_pending && app.need_present) {
 			app_render(&app);
 		} else if (!resize_pending && app.need_paint) {

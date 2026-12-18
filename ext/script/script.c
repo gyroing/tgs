@@ -3622,6 +3622,10 @@ static void *wk_main(void *arg)
 		wwsev_free_all(wsin);
 		deliver_wports(c);
 		d = tick(c);
+		if (!stopped(w) && !c->closing && wport_pending(c)) {
+			deliver_wports(c);
+			d = tick(c);
+		}
 		pthread_mutex_lock(&jobs_lock);
 		if (stopped(w) || c->closing) {
 			pthread_mutex_unlock(&jobs_lock);
@@ -4362,13 +4366,46 @@ static JSValue n_hmac(JSContext *js, JSValueConst this, int argc,
 /* pbkdf2(hash, password, salt, iterations, bytes): an ArrayBuffer of
  * that many bytes (64 KB at most), null for a hash we do not have */
 
-/* Pure-C99 FIPS-197 AES-128/192/256 + CTR / CBC / GCM for crypto.subtle */
+/* Pure-C99 FIPS-197 AES-128/192/256 (32-bit T-tables) + CTR / CBC / GCM */
 static pthread_once_t aes_once = PTHREAD_ONCE_INIT;
 static uint8_t aes_sbox[256], aes_inv_sbox[256], aes_exp[256], aes_log[256], aes_rcon[11];
+static uint32_t aes_te0[256], aes_te1[256], aes_te2[256], aes_te3[256];
+static uint32_t aes_td0[256], aes_td1[256], aes_td2[256], aes_td3[256];
 
 static uint8_t aes_xtime(uint8_t x)
 {
 	return (uint8_t)((x << 1) ^ ((x & 0x80) ? 0x1b : 0));
+}
+
+static uint32_t aes_rotr32(uint32_t v, unsigned n)
+{
+	return (v >> n) | (v << (32u - n));
+}
+
+static uint32_t aes_get32(const uint8_t *p)
+{
+	return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+		((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static void aes_put32(uint8_t *p, uint32_t v)
+{
+	p[0] = (uint8_t)(v >> 24);
+	p[1] = (uint8_t)(v >> 16);
+	p[2] = (uint8_t)(v >> 8);
+	p[3] = (uint8_t)v;
+}
+
+static uint8_t aes_gmul(uint8_t a, uint8_t b)
+{
+	int s;
+
+	if (!a || !b)
+		return 0;
+	s = (int)aes_log[a] + (int)aes_log[b];
+	if (s >= 255)
+		s -= 255;
+	return aes_exp[s];
 }
 
 static void aes_init_tables(void)
@@ -4391,21 +4428,28 @@ static void aes_init_tables(void)
 	}
 	for (i = 0; i < 11; i++, r = aes_xtime(r))
 		aes_rcon[i] = r;
+	for (x = 0; x < 256; x++) {
+		uint8_t s = aes_sbox[x], s2 = aes_xtime(s), s3 = s2 ^ s;
+		uint32_t te = ((uint32_t)s2 << 24) | ((uint32_t)s << 16) |
+			((uint32_t)s << 8) | (uint32_t)s3;
+		uint8_t is = aes_inv_sbox[x];
+		uint32_t td = ((uint32_t)aes_gmul(is, 14) << 24) |
+			((uint32_t)aes_gmul(is, 9) << 16) |
+			((uint32_t)aes_gmul(is, 13) << 8) |
+			(uint32_t)aes_gmul(is, 11);
+
+		aes_te0[x] = te;
+		aes_te1[x] = aes_rotr32(te, 8);
+		aes_te2[x] = aes_rotr32(te, 16);
+		aes_te3[x] = aes_rotr32(te, 24);
+		aes_td0[x] = td;
+		aes_td1[x] = aes_rotr32(td, 8);
+		aes_td2[x] = aes_rotr32(td, 16);
+		aes_td3[x] = aes_rotr32(td, 24);
+	}
 }
 
-static uint8_t aes_gmul(uint8_t a, uint8_t b)
-{
-	int s;
-
-	if (!a || !b)
-		return 0;
-	s = (int)aes_log[a] + (int)aes_log[b];
-	if (s >= 255)
-		s -= 255;
-	return aes_exp[s];
-}
-
-static int aes_expand(const uint8_t *key, size_t klen, uint8_t rk[240])
+static int aes_expand(const uint8_t *key, size_t klen, uint32_t rk[60])
 {
 	int nk, nr, i, total;
 
@@ -4414,89 +4458,135 @@ static int aes_expand(const uint8_t *key, size_t klen, uint8_t rk[240])
 		return 0;
 	nk = (int)(klen >> 2);
 	nr = nk + 6;
-	memcpy(rk, key, klen);
+	for (i = 0; i < nk; i++)
+		rk[i] = aes_get32(key + i * 4);
 	total = 4 * (nr + 1);
 	for (i = nk; i < total; i++) {
-		int o = (i - 1) * 4, prev = (i - nk) * 4, cur = i * 4;
-		uint8_t t0 = rk[o], t1 = rk[o + 1], t2 = rk[o + 2], t3 = rk[o + 3];
+		uint32_t t = rk[i - 1];
 
 		if (i % nk == 0) {
-			uint8_t tmp = t0;
-			t0 = aes_sbox[t1] ^ aes_rcon[(i / nk) - 1];
-			t1 = aes_sbox[t2];
-			t2 = aes_sbox[t3];
-			t3 = aes_sbox[tmp];
+			t = ((uint32_t)aes_sbox[(t >> 16) & 255] << 24) |
+				((uint32_t)aes_sbox[(t >> 8) & 255] << 16) |
+				((uint32_t)aes_sbox[t & 255] << 8) |
+				(uint32_t)aes_sbox[t >> 24];
+			t ^= (uint32_t)aes_rcon[(i / nk) - 1] << 24;
 		} else if (nk > 6 && i % nk == 4) {
-			t0 = aes_sbox[t0]; t1 = aes_sbox[t1];
-			t2 = aes_sbox[t2]; t3 = aes_sbox[t3];
+			t = ((uint32_t)aes_sbox[t >> 24] << 24) |
+				((uint32_t)aes_sbox[(t >> 16) & 255] << 16) |
+				((uint32_t)aes_sbox[(t >> 8) & 255] << 8) |
+				(uint32_t)aes_sbox[t & 255];
 		}
-		rk[cur] = rk[prev] ^ t0;
-		rk[cur + 1] = rk[prev + 1] ^ t1;
-		rk[cur + 2] = rk[prev + 2] ^ t2;
-		rk[cur + 3] = rk[prev + 3] ^ t3;
+		rk[i] = rk[i - nk] ^ t;
 	}
 	return nr;
 }
 
-static void aes_enc_block(const uint8_t *rk, int nr, const uint8_t inp[16], uint8_t out[16])
+static void aes_expand_dec(const uint32_t ek[60], int nr, uint32_t dk[60])
 {
-	int i, r, c;
+	int r, j;
 
-	for (i = 0; i < 16; i++)
-		out[i] = inp[i] ^ rk[i];
-	for (r = 1; r <= nr; r++) {
-		uint8_t t;
-		int ro = r * 16;
+	for (j = 0; j < 4; j++) {
+		dk[j] = ek[nr * 4 + j];
+		dk[nr * 4 + j] = ek[j];
+	}
+	for (r = 1; r < nr; r++) {
+		const uint32_t *src = ek + (nr - r) * 4;
+		uint32_t *dst = dk + r * 4;
 
-		for (i = 0; i < 16; i++)
-			out[i] = aes_sbox[out[i]];
-		t = out[1]; out[1] = out[5]; out[5] = out[9]; out[9] = out[13]; out[13] = t;
-		t = out[2]; out[2] = out[10]; out[10] = t;
-		t = out[6]; out[6] = out[14]; out[14] = t;
-		t = out[15]; out[15] = out[11]; out[11] = out[7]; out[7] = out[3]; out[3] = t;
-		if (r < nr) {
-			for (c = 0; c < 16; c += 4) {
-				uint8_t a0 = out[c], a1 = out[c + 1], a2 = out[c + 2], a3 = out[c + 3];
-				uint8_t x = a0 ^ a1 ^ a2 ^ a3;
-				out[c] = a0 ^ x ^ aes_xtime(a0 ^ a1);
-				out[c + 1] = a1 ^ x ^ aes_xtime(a1 ^ a2);
-				out[c + 2] = a2 ^ x ^ aes_xtime(a2 ^ a3);
-				out[c + 3] = a3 ^ x ^ aes_xtime(a3 ^ a0);
-			}
+		for (j = 0; j < 4; j++) {
+			uint32_t w = src[j];
+			dst[j] = aes_td0[aes_sbox[w >> 24]] ^
+				aes_td1[aes_sbox[(w >> 16) & 255]] ^
+				aes_td2[aes_sbox[(w >> 8) & 255]] ^
+				aes_td3[aes_sbox[w & 255]];
 		}
-		for (i = 0; i < 16; i++)
-			out[i] ^= rk[ro + i];
 	}
 }
 
-static void aes_dec_block(const uint8_t *rk, int nr, const uint8_t inp[16], uint8_t out[16])
+static void aes_enc_block(const uint32_t *rk, int nr, const uint8_t inp[16], uint8_t out[16])
 {
-	int i, r, c, r0 = nr * 16;
+	uint32_t s0 = aes_get32(inp) ^ rk[0];
+	uint32_t s1 = aes_get32(inp + 4) ^ rk[1];
+	uint32_t s2 = aes_get32(inp + 8) ^ rk[2];
+	uint32_t s3 = aes_get32(inp + 12) ^ rk[3];
+	uint32_t t0, t1, t2, t3;
+	int r;
 
-	for (i = 0; i < 16; i++)
-		out[i] = inp[i] ^ rk[r0 + i];
-	for (r = nr - 1; r >= 0; r--) {
-		uint8_t t;
-		int ro = r * 16;
-
-		t = out[13]; out[13] = out[9]; out[9] = out[5]; out[5] = out[1]; out[1] = t;
-		t = out[2]; out[2] = out[10]; out[10] = t;
-		t = out[6]; out[6] = out[14]; out[14] = t;
-		t = out[3]; out[3] = out[7]; out[7] = out[11]; out[11] = out[15]; out[15] = t;
-		for (i = 0; i < 16; i++)
-			out[i] = aes_inv_sbox[out[i]];
-		for (i = 0; i < 16; i++)
-			out[i] ^= rk[ro + i];
-		if (r > 0) {
-			for (c = 0; c < 16; c += 4) {
-				uint8_t a0 = out[c], a1 = out[c + 1], a2 = out[c + 2], a3 = out[c + 3];
-				out[c] = aes_gmul(a0, 14) ^ aes_gmul(a1, 11) ^ aes_gmul(a2, 13) ^ aes_gmul(a3, 9);
-				out[c + 1] = aes_gmul(a0, 9) ^ aes_gmul(a1, 14) ^ aes_gmul(a2, 11) ^ aes_gmul(a3, 13);
-				out[c + 2] = aes_gmul(a0, 13) ^ aes_gmul(a1, 9) ^ aes_gmul(a2, 14) ^ aes_gmul(a3, 11);
-				out[c + 3] = aes_gmul(a0, 11) ^ aes_gmul(a1, 13) ^ aes_gmul(a2, 9) ^ aes_gmul(a3, 14);
-			}
-		}
+	rk += 4;
+	for (r = 1; r < nr; r++, rk += 4) {
+		t0 = aes_te0[s0 >> 24] ^ aes_te1[(s1 >> 16) & 255] ^
+			aes_te2[(s2 >> 8) & 255] ^ aes_te3[s3 & 255] ^ rk[0];
+		t1 = aes_te0[s1 >> 24] ^ aes_te1[(s2 >> 16) & 255] ^
+			aes_te2[(s3 >> 8) & 255] ^ aes_te3[s0 & 255] ^ rk[1];
+		t2 = aes_te0[s2 >> 24] ^ aes_te1[(s3 >> 16) & 255] ^
+			aes_te2[(s0 >> 8) & 255] ^ aes_te3[s1 & 255] ^ rk[2];
+		t3 = aes_te0[s3 >> 24] ^ aes_te1[(s0 >> 16) & 255] ^
+			aes_te2[(s1 >> 8) & 255] ^ aes_te3[s2 & 255] ^ rk[3];
+		s0 = t0; s1 = t1; s2 = t2; s3 = t3;
 	}
+	t0 = (((uint32_t)aes_sbox[s0 >> 24] << 24) |
+		((uint32_t)aes_sbox[(s1 >> 16) & 255] << 16) |
+		((uint32_t)aes_sbox[(s2 >> 8) & 255] << 8) |
+		(uint32_t)aes_sbox[s3 & 255]) ^ rk[0];
+	t1 = (((uint32_t)aes_sbox[s1 >> 24] << 24) |
+		((uint32_t)aes_sbox[(s2 >> 16) & 255] << 16) |
+		((uint32_t)aes_sbox[(s3 >> 8) & 255] << 8) |
+		(uint32_t)aes_sbox[s0 & 255]) ^ rk[1];
+	t2 = (((uint32_t)aes_sbox[s2 >> 24] << 24) |
+		((uint32_t)aes_sbox[(s3 >> 16) & 255] << 16) |
+		((uint32_t)aes_sbox[(s0 >> 8) & 255] << 8) |
+		(uint32_t)aes_sbox[s1 & 255]) ^ rk[2];
+	t3 = (((uint32_t)aes_sbox[s3 >> 24] << 24) |
+		((uint32_t)aes_sbox[(s0 >> 16) & 255] << 16) |
+		((uint32_t)aes_sbox[(s1 >> 8) & 255] << 8) |
+		(uint32_t)aes_sbox[s2 & 255]) ^ rk[3];
+	aes_put32(out, t0);
+	aes_put32(out + 4, t1);
+	aes_put32(out + 8, t2);
+	aes_put32(out + 12, t3);
+}
+
+static void aes_dec_block(const uint32_t *dk, int nr, const uint8_t inp[16], uint8_t out[16])
+{
+	uint32_t s0 = aes_get32(inp) ^ dk[0];
+	uint32_t s1 = aes_get32(inp + 4) ^ dk[1];
+	uint32_t s2 = aes_get32(inp + 8) ^ dk[2];
+	uint32_t s3 = aes_get32(inp + 12) ^ dk[3];
+	uint32_t t0, t1, t2, t3;
+	int r;
+
+	dk += 4;
+	for (r = 1; r < nr; r++, dk += 4) {
+		t0 = aes_td0[s0 >> 24] ^ aes_td1[(s3 >> 16) & 255] ^
+			aes_td2[(s2 >> 8) & 255] ^ aes_td3[s1 & 255] ^ dk[0];
+		t1 = aes_td0[s1 >> 24] ^ aes_td1[(s0 >> 16) & 255] ^
+			aes_td2[(s3 >> 8) & 255] ^ aes_td3[s2 & 255] ^ dk[1];
+		t2 = aes_td0[s2 >> 24] ^ aes_td1[(s1 >> 16) & 255] ^
+			aes_td2[(s0 >> 8) & 255] ^ aes_td3[s3 & 255] ^ dk[2];
+		t3 = aes_td0[s3 >> 24] ^ aes_td1[(s2 >> 16) & 255] ^
+			aes_td2[(s1 >> 8) & 255] ^ aes_td3[s0 & 255] ^ dk[3];
+		s0 = t0; s1 = t1; s2 = t2; s3 = t3;
+	}
+	t0 = (((uint32_t)aes_inv_sbox[s0 >> 24] << 24) |
+		((uint32_t)aes_inv_sbox[(s3 >> 16) & 255] << 16) |
+		((uint32_t)aes_inv_sbox[(s2 >> 8) & 255] << 8) |
+		(uint32_t)aes_inv_sbox[s1 & 255]) ^ dk[0];
+	t1 = (((uint32_t)aes_inv_sbox[s1 >> 24] << 24) |
+		((uint32_t)aes_inv_sbox[(s0 >> 16) & 255] << 16) |
+		((uint32_t)aes_inv_sbox[(s3 >> 8) & 255] << 8) |
+		(uint32_t)aes_inv_sbox[s2 & 255]) ^ dk[1];
+	t2 = (((uint32_t)aes_inv_sbox[s2 >> 24] << 24) |
+		((uint32_t)aes_inv_sbox[(s1 >> 16) & 255] << 16) |
+		((uint32_t)aes_inv_sbox[(s0 >> 8) & 255] << 8) |
+		(uint32_t)aes_inv_sbox[s3 & 255]) ^ dk[2];
+	t3 = (((uint32_t)aes_inv_sbox[s3 >> 24] << 24) |
+		((uint32_t)aes_inv_sbox[(s2 >> 16) & 255] << 16) |
+		((uint32_t)aes_inv_sbox[(s1 >> 8) & 255] << 8) |
+		(uint32_t)aes_inv_sbox[s0 & 255]) ^ dk[3];
+	aes_put32(out, t0);
+	aes_put32(out + 4, t1);
+	aes_put32(out + 8, t2);
+	aes_put32(out + 12, t3);
 }
 
 static void ghash_mul(const uint8_t x[16], const uint8_t y[16], uint8_t z[16])
@@ -4556,7 +4646,7 @@ static JSValue n_aes_cipher(JSContext *js, JSValueConst this, int argc,
 	int is_dec = 0, nr;
 	size_t klen = 0, dlen = 0, ivlen = 0, alen = 0;
 	const uint8_t *kb, *db, *ivb, *ab = NULL;
-	uint8_t rk[240];
+	uint32_t rk[60];
 
 	(void)this;
 	if (argc < 7)
@@ -4632,11 +4722,13 @@ static JSValue n_aes_cipher(JSContext *js, JSValueConst this, int argc,
 			return JS_NULL;
 		{
 			uint8_t *out = malloc(dlen), pad;
+			uint32_t dk[60];
 
 			if (!out)
 				return JS_ThrowOutOfMemory(js);
+			aes_expand_dec(rk, nr, dk);
 			for (off = 0; off < dlen; off += 16) {
-				aes_dec_block(rk, nr, db + off, blk);
+				aes_dec_block(dk, nr, db + off, blk);
 				for (i = 0; i < 16; i++)
 					out[off + i] = blk[i] ^ prev[i];
 				prev = db + off;
@@ -5090,6 +5182,7 @@ static JSValue n_blob_get(JSContext *ctx, JSValueConst this_val,
  */
 static pthread_mutex_t pstore_lock = PTHREAD_MUTEX_INITIALIZER;
 static unsigned pstore_cache_writes;
+static size_t pstore_cache_dirty_bytes;
 
 #define PSTORE_IDB_MAGIC 0x32444953u   /* "SID2" */
 #define PSTORE_CCH_MAGIC 0x48434353u   /* "SCCH" */
@@ -5553,10 +5646,48 @@ static JSValue n_idb_meta_load(JSContext *js, JSValueConst this, int argc,
 	disk = pstore_origin_info(c, okey, sizeof(okey), base, sizeof(base));
 	pthread_mutex_lock(&pstore_lock);
 	if (disk) {
+		static struct {
+			char path[512];
+			time_t mtime;
+			off_t size;
+			char *data;
+			size_t len;
+		} mc[32];
+		static int mc_next;
+		struct stat st;
+		int i, hit = -1;
+
 		pstore_enc(okey, oenc, sizeof(oenc));
 		pstore_enc(db, denc, sizeof(denc));
 		snprintf(path, sizeof(path), "%s/idb/%s/%s/_meta.json", base, oenc, denc);
-		buf = pstore_read_file(path, 8u << 20, &len);
+		if (stat(path, &st) == 0 && S_ISREG(st.st_mode)) {
+			for (i = 0; i < 32; i++) {
+				if (mc[i].data && !strcmp(mc[i].path, path)) {
+					if (mc[i].mtime == st.st_mtime && mc[i].size == st.st_size) {
+						len = mc[i].len;
+						buf = (uint8_t *)dup_or_null(mc[i].data, len);
+					}
+					hit = i;
+					break;
+				}
+			}
+			if (!buf && (buf = pstore_read_file(path, 8u << 20, &len)) && strlen(path) < sizeof(mc[0].path)) {
+				int slot = hit >= 0 ? hit : (mc_next++ & 31);
+				free(mc[slot].data);
+				snprintf(mc[slot].path, sizeof(mc[slot].path), "%s", path);
+				mc[slot].mtime = st.st_mtime;
+				mc[slot].size = st.st_size;
+				mc[slot].data = dup_or_null((const char *)buf, len);
+				mc[slot].len = len;
+			}
+		} else {
+			for (i = 0; i < 32; i++)
+				if (mc[i].data && !strcmp(mc[i].path, path)) {
+					free(mc[i].data);
+					mc[i].data = NULL;
+					mc[i].path[0] = '\0';
+				}
+		}
 	} else {
 		struct mem_idb_db *d = mem_idb_find_db(okey, db, 0);
 
@@ -6333,8 +6464,13 @@ static JSValue n_cache_put(JSContext *js, JSValueConst this, int argc,
 			if (access(npath, F_OK) != 0)
 				pstore_write_atomic(npath, cname, strlen(cname));
 			ok = pstore_write_atomic(fpath, buf, total);
-			if (ok && (++pstore_cache_writes % 32u) == 0)
-				pstore_cache_prune(odir);
+			if (ok) {
+				pstore_cache_dirty_bytes += total;
+				if (pstore_cache_dirty_bytes >= (16u << 20) || (++pstore_cache_writes % 256u) == 0) {
+					pstore_cache_dirty_bytes = 0;
+					pstore_cache_prune(odir);
+				}
+			}
 			pthread_mutex_unlock(&pstore_lock);
 			free(buf);
 		}

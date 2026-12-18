@@ -8,6 +8,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -27,7 +30,7 @@
 #define WS_CLOSE_WAIT_MS        1500
 #define WS_MAX_HEADER           32768u
 #define WS_MAX_MSG              (32u << 20)
-#define WS_MAX_OUT_QUEUE        (16u << 20)
+#define WS_MAX_OUT_QUEUE        (16u * 1024u * 1024u)
 #define WS_MAX_SOCKETS          64
 
 struct sha1_ctx {
@@ -750,6 +753,14 @@ static void *ws_worker(void *arg)
 		errored = 1; goto done;
 	}
 	{
+		int fd = net_conn_fd(nc), one = 1, bsz = 262144;
+		if (fd >= 0) {
+			setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+			setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bsz, sizeof(bsz));
+			setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bsz, sizeof(bsz));
+		}
+	}
+	{
 		unsigned char *extra = NULL;
 		size_t extra_len = 0;
 		if (ws_handshake(w, &u, nc, proto, sizeof(proto),
@@ -933,14 +944,33 @@ static void *ws_worker(void *arg)
 				continue;
 		}
 		{
-			unsigned char tmp[8192];
+			unsigned char tmp[65536];
 			long k = net_conn_read(nc, tmp, sizeof(tmp), 100);
+			int eof = 0, burst = 0;
 			if (k == -2) continue;
 			if (k == 0) { close_code = 1006; was_clean = 0; break; }
 			if (k < 0)  { errored = 1; close_code = 1006; was_clean = 0; break; }
 			if (rx_append(&rx, &rx_len, &rx_cap, tmp, (size_t)k)) {
 				errored = 1; break;
 			}
+			while (++burst < 8 && rx_len < (512u << 10)) {
+				int more = net_conn_pending(nc);
+				if (!more) {
+					struct pollfd p0;
+					p0.fd = net_conn_fd(nc); p0.events = POLLIN; p0.revents = 0;
+					more = (poll(&p0, 1, 0) > 0 && (p0.revents & POLLIN));
+				}
+				if (!more) break;
+				k = net_conn_read(nc, tmp, sizeof(tmp), 1);
+				if (k == -2) break;
+				if (k == 0) { eof = 1; break; }
+				if (k < 0) { errored = 1; close_code = 1006; was_clean = 0; break; }
+				if (rx_append(&rx, &rx_len, &rx_cap, tmp, (size_t)k)) {
+					errored = 1; break;
+				}
+			}
+			if (errored) break;
+			if (eof && rx_len == 0) { close_code = 1006; was_clean = 0; break; }
 		}
 	}
 
