@@ -8,6 +8,9 @@
  *
  * SPDX-License-Identifier: BSD-2-Clause
  */
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#endif
 #define _POSIX_C_SOURCE 200809L
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,6 +24,9 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <netinet/in.h>
+#ifndef INADDR_LOOPBACK
+#define INADDR_LOOPBACK ((uint32_t)0x7f000001u)
+#endif
 #include <arpa/inet.h>
 #include <dirent.h>
 #include <soie/soie.h>

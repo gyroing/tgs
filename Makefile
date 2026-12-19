@@ -391,7 +391,7 @@ tests/test_liboctant: liboctant/tests/test_liboctant.c liboctant/liboctant.a
 	$(CC) -std=c99 -O2 -Wall -Wextra $(OCTANT_CPPFLAGS) $< liboctant/liboctant.a -o $@ $(OCTANT_LIBS)
 
 tests/test_platform: tests/test_platform.c $(SHELL_OBJS) lib/libsoie.so.$(SOVERSION)
-	$(CC) -std=c99 -O2 -Wall -Wextra -Ilib -Ishell $(shell $(PKG_CONFIG) --cflags $(SHELL_PKGS)) \
+	$(CC) -std=c99 -O2 -Wall -Wextra $(CPPFLAGS) -Ilib -Ishell $(shell $(PKG_CONFIG) --cflags $(SHELL_PKGS)) \
 		$(SHELL_EXTRA_CPPFLAGS) $(LDFLAGS) $(RPATH) $< $(SHELL_OBJS) \
 		lib/libsoie.so.$(SOVERSION) $(LIBS) $(shell $(PKG_CONFIG) --libs $(SHELL_PKGS)) $(BROTLI_LIBS) $(ZSTD_LIBS) -lpthread -o $@
 
