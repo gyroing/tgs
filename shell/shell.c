@@ -61,7 +61,7 @@ static const char home_html[] =
 	".brand{text-align:center;margin:2px 0 10px}"
 	".brand h1{margin:0;font-size:26px;letter-spacing:4px;color:#ffd166}"
 	".brand p{margin:2px 0 0;color:#8e9db2;font-size:12px}"
-	".search{display:flex;gap:8px;margin:0 0 10px}"
+	".search{display:flex;gap:8px;margin:0 0 14px}"
 	".search input{flex:1;padding:6px 10px;background:#1c2331;color:#f0f4fa;"
 	"border:1px solid #354259;border-radius:4px;font-size:13px}"
 	".search button{padding:6px 14px;background:#2b6cb0;color:#ffffff;"
@@ -515,8 +515,10 @@ static int scheme_allowed(const char *from, const char *url)
 	if (!from || !*from)
 		return 1;
 	if (settings_url(url))
-		return settings_url(from) || !strncasecmp(from, "tgs:", 4);
-	if (!strncasecmp(url, "tgs:", 4) && settings_url(from))
+		return settings_url(from) || is_home_url(from) ||
+			!strncasecmp(from, "tgs:", 4);
+	if (!strncasecmp(url, "tgs:", 4) &&
+	    (settings_url(from) || is_home_url(from)))
 		return 1;
 	if (auth_url(url))
 		return auth_url(from);
@@ -4545,8 +4547,8 @@ static soie_node *find_text_control_at(soie_node *root, float px, float py)
 		return NULL;
 	if (is_text_control(root) && !soie_element_get_attr(root, "disabled") &&
 	    !soie_element_rect(root, &rx, &ry, &rw, &rh) && rw > 2.0f && rh > 2.0f &&
-	    px >= rx - 8.0f && px <= rx + rw + 8.0f &&
-	    py >= ry - 14.0f && py <= ry + rh + 14.0f)
+	    px >= rx - 4.0f && px <= rx + rw + 4.0f &&
+	    py >= ry - 4.0f && py <= ry + rh + 4.0f)
 		return root;
 	for (c = soie_node_first_child(root); c; c = soie_node_next_sibling(c))
 		if ((r = find_text_control_at(c, px, py)))
@@ -5641,9 +5643,6 @@ static void complete_click(struct shell *s, soie_node *n, int x, int y,
 	if (n && !md && !ancestor(n, "a") && !ancestor(n, "button") && !is_dropdown(n)) {
 		soie_node *scope = ancestor(n, "form");
 		if (!scope) scope = soie_node_parent(n);
-		if (scope && soie_node_parent(scope) &&
-		    (soie_node_get_type(scope) != SOIE_ELEMENT || strcmp(soie_element_name(scope), "form") != 0))
-			scope = soie_node_parent(scope);
 		soie_node *ctl = scope ? find_text_control_at(scope, (float)x, (float)(y + s->page.scroll)) : NULL;
 		if (ctl) {
 			field_click(s, ctl, x, y, mods);
@@ -7725,7 +7724,8 @@ void shell_go(struct shell *s, const char *typed)
 		return;
 	v = strndup(typed, (size_t)(e - typed));
 	n = strlen(v);
-	if (strstr(v, "://") || !strncmp(v, "about:", 6)) {
+	if (strstr(v, "://") || !strncasecmp(v, "about:", 6) ||
+	    !strncasecmp(v, "data:", 5) || scheme_of(v) >= 0) {
 		url = strdup(v);
 	} else if (v[0] == '/') {
 		/* a path, not a URL: its #, ? and % are the file's name */
