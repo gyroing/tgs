@@ -3,10 +3,13 @@
 # Mirrors tools/build-quickjs.sh: never re-clones or rebuilds if already present.
 set -eu
 
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
 WAMR_DIR="${WAMR_DIR:-vendor/wamr}"
 WAMR_REPO="${WAMR_REPO:-https://github.com/bytecodealliance/wasm-micro-runtime.git}"
 WAMR_TAG="${WAMR_TAG:-}"
 WAMR_LIB="${WAMR_DIR}/build/libvmlib.a"
+PATCH_FILE="$REPO_ROOT/patches/wamr-tgs.patch"
 FETCH_ONLY=0
 REBUILD=0
 
@@ -17,7 +20,10 @@ case "$arg" in
 esac
 done
 
-if [ "$REBUILD" -eq 0 ] && [ "$FETCH_ONLY" -eq 0 ] && [ -f "$WAMR_LIB" ]; then
+if [ "$REBUILD" -eq 0 ] && [ "$FETCH_ONLY" -eq 0 ] && [ -f "$WAMR_LIB" ] && \
+   grep -q "soie_wamr_atomic_notify_addr" "${WAMR_DIR}/core/iwasm/include/wasm_c_api.h" 2>/dev/null && \
+   grep -q "soie_wamr_atomic_notify_addr" "${WAMR_DIR}/core/iwasm/common/wasm_shared_memory.c" 2>/dev/null && \
+   ! [ "$PATCH_FILE" -nt "$WAMR_LIB" ]; then
 echo "[wamr] Using existing $WAMR_LIB"
 exit 0
 fi
@@ -68,21 +74,18 @@ fi
 esac
 
 # Standalone CMake wrapper inside tools/wamr-cmake
-SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
-WAMR_DIR="${WAMR_DIR:-$REPO_ROOT/vendor/wamr}"
 CMAKE_SRC="$REPO_ROOT/tools/wamr-cmake"
 BUILD_DIR="${WAMR_DIR}/build"
-PATCH_FILE="$REPO_ROOT/patches/wamr-tgs.patch"
 mkdir -p "$CMAKE_SRC" "$BUILD_DIR"
 
 # Apply TGS WAMR patch (defer start/ctors, host/shared memory import & grow, atomic notify hook)
 if [ -f "$PATCH_FILE" ]; then
-  if ! grep -q "soie_wamr_atomic_notify_addr" "${WAMR_DIR}/core/iwasm/common/wasm_shared_memory.c" 2>/dev/null; then
+  if ! grep -q "soie_wamr_atomic_notify_addr" "${WAMR_DIR}/core/iwasm/common/wasm_shared_memory.c" 2>/dev/null || \
+     ! grep -q "soie_wamr_atomic_notify_addr" "${WAMR_DIR}/core/iwasm/include/wasm_c_api.h" 2>/dev/null; then
     echo "[wamr] Applying patches/wamr-tgs.patch ..."
     if [ -d "${WAMR_DIR}/.git" ] && command -v git >/dev/null 2>&1; then
       git -C "$WAMR_DIR" checkout -- core/iwasm/common/wasm_c_api.c core/iwasm/common/wasm_memory.c core/iwasm/common/wasm_shared_memory.c core/iwasm/common/wasm_shared_memory.h core/iwasm/interpreter/wasm_runtime.c core/iwasm/interpreter/wasm_loader.c core/iwasm/include/wasm_c_api.h 2>/dev/null || true
-      git -C "$WAMR_DIR" apply "$PATCH_FILE"
+      git -C "$WAMR_DIR" apply "$PATCH_FILE" || patch -p1 -d "$WAMR_DIR" < "$PATCH_FILE"
     else
       patch -p1 -d "$WAMR_DIR" < "$PATCH_FILE"
     fi
@@ -144,9 +147,16 @@ fi
 
 ls -lh "$WAMR_LIB"
 
-# Quick link & wasm_c_api smoke test (verifies zero missing symbols with -lm -lpthread $( [ -n "${PREFIX:-}" ] && [ -e "${PREFIX}/lib/libandroid-shmem.so" ] && printf -- "-landroid-shmem" ))
+# Quick link & wasm_c_api smoke test
 CC_BIN="${CC:-cc}"
 TEST_BIN="${BUILD_DIR}/wamr_smoke"
+EXTRA_LIBS=""
+for lib in log android-posix-semaphore android-shmem; do
+  if printf 'int main(void){return 0;}\n' | "$CC_BIN" -x c - "-l${lib}" -o /dev/null 2>/dev/null; then
+    EXTRA_LIBS="$EXTRA_LIBS -l${lib}"
+  fi
+done
+# shellcheck disable=SC2086
 printf '%s\n' \
 '#include <stdio.h>' \
 '#include <wasm_c_api.h>' \
@@ -159,6 +169,6 @@ printf '%s\n' \
 'puts("[wamr] wasm_c_api smoke test OK");' \
 'return 0;' \
 '}' | "$CC_BIN" -std=c99 -O2 -isystem "${WAMR_DIR}/core/iwasm/include" \
--x c - -x none "$WAMR_LIB" -lm -lpthread $( [ -n "${PREFIX:-}" ] && [ -e "${PREFIX}/lib/libandroid-shmem.so" ] && printf -- "-landroid-shmem" ) -o "$TEST_BIN"
+-x c - -x none "$WAMR_LIB" -lm -lpthread $EXTRA_LIBS -o "$TEST_BIN"
 "$TEST_BIN"
 rm -f "$TEST_BIN"

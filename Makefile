@@ -214,10 +214,18 @@ js-auto: lib/libsoie.so.$(SOVERSION)
 ifeq ($(NO_JS),1)
 	@echo "[build] NO_JS=1 -- skipping ext/script.so"
 else
-	@if [ "$(NO_WASM)" != "1" ] && [ ! -f "$(WAMR_DIR)/build/libvmlib.a" ]; then \
+	@if [ "$(NO_WASM)" != "1" ] && { [ ! -f "$(WAMR_DIR)/build/libvmlib.a" ] || \
+	    ! grep -q "soie_wamr_atomic_notify_addr" "$(WAMR_DIR)/core/iwasm/include/wasm_c_api.h" 2>/dev/null || \
+	    ! grep -q "soie_wamr_atomic_notify_addr" "$(WAMR_DIR)/core/iwasm/common/wasm_shared_memory.c" 2>/dev/null || \
+	    [ patches/wamr-tgs.patch -nt "$(WAMR_DIR)/build/libvmlib.a" ]; }; then \
 		sh tools/build-wamr.sh; \
 	fi
 ifneq ($(QJS_OBJS),)
+	@if [ -f "$(QUICKJS_SRC)/quickjs.h" ] && \
+	    { ! grep -q "JS_AtomicsNotifyPtr" "$(QUICKJS_SRC)/quickjs.h" 2>/dev/null || \
+	      ! grep -q "SOIE_ATOMICS_BRIDGE_PATCH" "$(QUICKJS_SRC)/quickjs.c" 2>/dev/null; }; then \
+		QUICKJS_SRC="$(QUICKJS_SRC)" sh tools/build-quickjs.sh --fetch-only; \
+	fi
 	@$(MAKE) --no-print-directory QUICKJS_SRC="$(QUICKJS_SRC)" QUICKJS="$(QUICKJS)" NO_WASM="$(NO_WASM)" AUDIO="$(AUDIO)" ext/script.so
 else
 	@sh tools/build-quickjs.sh --fetch-only
@@ -334,9 +342,10 @@ ext/script/dom-js.c: ext/script/dom.js $(filter-out -%,$(QJS_OBJS))
 	rm -f ext/script/dom-bc
 
 ext/script/wamr_bridge.o: override CPPFLAGS += -isystem $(QJS_INC) $(WAMR_CPPFLAGS) $(SCRIPT_OS_CFLAGS)
+ext/script/wamr_bridge.o: $(wildcard $(QJS_INC)/quickjs.h) $(wildcard $(WAMR_INC)/wasm_c_api.h)
 ext/script/webaudio.o: override CPPFLAGS += -isystem $(QJS_INC) $(AUDIO_CFLAGS) $(SCRIPT_OS_CFLAGS)
 ext/script/script.o: override CPPFLAGS += -isystem $(QJS_INC) $(WAMR_CPPFLAGS) $(SCRIPT_OS_CFLAGS)
-ext/script/script.o: $(wildcard $(QJS_INC)/quickjs.h)
+ext/script/script.o: $(wildcard $(QJS_INC)/quickjs.h) $(wildcard $(WAMR_INC)/wasm_c_api.h)
 ext/script/script.o ext/script/dom-js.o: $(HEADERS)
 ext/script/script.o ext/script/digest.o ext/script/wamr_bridge.o: ext/script/digest.h ext/script/sab.h
 
