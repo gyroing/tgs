@@ -1091,8 +1091,14 @@ static void test_proxy_support(void)
 
 int main(void)
 {
-	char tmpdir[] = "/tmp/tgs_platform_test_XXXXXX";
-	char *made = mkdtemp(tmpdir);
+	const char *tmpbase = getenv("TMPDIR");
+	char tmpdir[256];
+	char *made;
+
+	if (!tmpbase || !*tmpbase)
+		tmpbase = "/tmp";
+	snprintf(tmpdir, sizeof(tmpdir), "%s/tgs_platform_test_XXXXXX", tmpbase);
+	made = mkdtemp(tmpdir);
 
 	CHECK(made != NULL);
 	if (made)
