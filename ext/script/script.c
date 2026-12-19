@@ -155,8 +155,18 @@ struct sctx {
 	JSValue fmessage;	/* api.frameMessage(portId, srcWin, srcEl, origin, data, ports) */
 	JSValue wsevent;	/* api.wsEvent(id, kind, code, wasClean, data) */
 	JSValue bcevent;	/* api.bcEvent(chan, senderId, data) */
+	JSValue stevent;	/* api.stEvent(key, oldVal, newVal, url) */
 	struct bcmsg *bc_in, *bc_tail;
+	struct stmsg *st_in, *st_tail;
 	struct sctx *ctx_next;
+};
+
+struct stmsg {
+	struct stmsg *next;
+	char *key;
+	char *old_val;
+	char *new_val;
+	char *url;
 };
 
 struct bcmsg {
@@ -210,8 +220,10 @@ struct wk {
 	soie_script_host host;	/* the page's request, ws, and data */
 	char *url, *src;	/* src: NULL until the page fetched it */
 	char origin[300];	/* its page's, "null" for a data: URL */
+	char *sw_scope;		/* non-NULL when this worker is a ServiceWorker */
 	size_t srclen;
 	int module;
+	int is_sw;
 	struct wmsg *in, *out;	/* to the worker, to the page */
 	struct wwsev *ws_in, *ws_tail;	/* WebSocket events routed to this worker */
 	unsigned int *ws_ids;	/* active ws_ids owned by this worker */
@@ -4049,10 +4061,11 @@ static void wk_free(struct wk *w)
 	pthread_cond_destroy(&w->wake);
 	free(w->url);
 	free(w->src);
+	free(w->sw_scope);
 	free(w);
 }
 
-/* workerNew(url, module): the page's new worker, its id (0: refused,
+/* workerNew(url, module[, isSW, swScope]): the page's new worker, its id (0: refused,
  * another origin's); its source comes with workerRun() */
 static JSValue n_worker_new(JSContext *js, JSValueConst this, int argc,
 	JSValueConst *argv)
@@ -4078,6 +4091,14 @@ static JSValue n_worker_new(JSContext *js, JSValueConst this, int argc,
 	snprintf(w->origin, sizeof(w->origin), "%s", data ? "null" :
 		c->origin);
 	w->module = argc > 1 && JS_ToBool(js, argv[1]);
+	w->is_sw = argc > 2 && JS_ToBool(js, argv[2]);
+	if (w->is_sw && argc > 3 && JS_IsString(argv[3])) {
+		const char *sc = JS_ToCString(js, argv[3]);
+		if (sc) {
+			w->sw_scope = strdup(sc);
+			JS_FreeCString(js, sc);
+		}
+	}
 	w->id = ++c->next_worker;
 	w->page = c;
 	w->host.data = c->host->data;
@@ -5589,8 +5610,15 @@ struct mem_cch {
 	struct mem_cch *next;
 };
 
+struct mem_sw_reg {
+	char *origin;
+	char *json;
+	struct mem_sw_reg *next;
+};
+
 static struct mem_idb_db *mem_idb_dbs;
 static struct mem_cch *mem_caches;
+static struct mem_sw_reg *mem_sw_regs;
 static size_t mem_cch_bytes;
 static unsigned long mem_cch_stamp;
 
@@ -7249,6 +7277,86 @@ static JSValue n_storage_estimate(JSContext *js, JSValueConst this, int argc,
 	return o;
 }
 
+/* Persistent ServiceWorker registrations (disk via pstore, or RAM in Private mode) */
+static JSValue n_sw_regs_load(JSContext *js, JSValueConst this, int argc,
+	JSValueConst *argv)
+{
+	struct sctx *c = ctx_of(js);
+	char okey[320], base[512], oenc[128], path[1400];
+	uint8_t *buf = NULL;
+	size_t len = 0;
+	int disk;
+	JSValue r = JS_NULL;
+
+	(void)this;
+	(void)argc;
+	(void)argv;
+	disk = pstore_origin_info(c, okey, sizeof(okey), base, sizeof(base));
+	pthread_mutex_lock(&pstore_lock);
+	if (disk) {
+		pstore_enc(okey, oenc, sizeof(oenc));
+		snprintf(path, sizeof(path), "%s/sw/%s/regs.json", base, oenc);
+		buf = pstore_read_file(path, 2u << 20, &len);
+	} else {
+		struct mem_sw_reg *e;
+		for (e = mem_sw_regs; e; e = e->next) {
+			if (!strcmp(e->origin, okey) && e->json) {
+				len = strlen(e->json);
+				buf = (uint8_t *)strdup(e->json);
+				break;
+			}
+		}
+	}
+	pthread_mutex_unlock(&pstore_lock);
+	if (buf) {
+		r = JS_NewStringLen(js, (const char *)buf, len);
+		free(buf);
+	}
+	return r;
+}
+
+static JSValue n_sw_regs_save(JSContext *js, JSValueConst this, int argc,
+	JSValueConst *argv)
+{
+	struct sctx *c = ctx_of(js);
+	char okey[320], base[512], oenc[128], path[1400];
+	const char *json;
+	size_t jlen = 0;
+	int disk, ok = 0;
+
+	(void)this;
+	if (argc < 1 || !(json = JS_ToCStringLen(js, &jlen, argv[0])))
+		return JS_EXCEPTION;
+	disk = pstore_origin_info(c, okey, sizeof(okey), base, sizeof(base));
+	pthread_mutex_lock(&pstore_lock);
+	if (disk) {
+		pstore_enc(okey, oenc, sizeof(oenc));
+		snprintf(path, sizeof(path), "%s/sw/%s/regs.json", base, oenc);
+		ok = pstore_write_atomic(path, json, jlen);
+	} else {
+		struct mem_sw_reg *e;
+		for (e = mem_sw_regs; e; e = e->next)
+			if (!strcmp(e->origin, okey))
+				break;
+		if (!e) {
+			e = calloc(1, sizeof(*e));
+			if (e) {
+				e->origin = strdup(okey);
+				e->next = mem_sw_regs;
+				mem_sw_regs = e;
+			}
+		}
+		if (e) {
+			free(e->json);
+			e->json = dup_or_null(json, jlen);
+			ok = 1;
+		}
+	}
+	pthread_mutex_unlock(&pstore_lock);
+	JS_FreeCString(js, json);
+	return JS_NewBool(js, ok);
+}
+
 /* Cross-context BroadcastChannel (Main Thread <-> Workers <-> same-origin tabs) */
 static void bcmsg_free_all(struct bcmsg *m)
 {
@@ -7346,6 +7454,121 @@ static JSValue n_bc_post(JSContext *js, JSValueConst this, int argc,
 	pthread_mutex_unlock(&jobs_lock);
 	js_free(js, b);
 	JS_FreeCString(js, chan);
+	return JS_UNDEFINED;
+}
+
+/* Cross-tab localStorage StorageEvent synchronization */
+static void stmsg_free_all(struct stmsg *m)
+{
+	struct stmsg *nx;
+
+	for (; m; m = nx) {
+		nx = m->next;
+		free(m->key);
+		free(m->old_val);
+		free(m->new_val);
+		free(m->url);
+		free(m);
+	}
+}
+
+static void deliver_st(struct sctx *c)
+{
+	struct stmsg *in, *m;
+
+	if (!c || c->self || JS_IsUndefined(c->stevent))
+		return;
+	pthread_mutex_lock(&jobs_lock);
+	in = c->st_in;
+	c->st_in = c->st_tail = NULL;
+	pthread_mutex_unlock(&jobs_lock);
+	for (m = in; m && !c->closing; m = m->next) {
+		JSValue args[4], res;
+
+		args[0] = m->key ? JS_NewString(c->js, m->key) : JS_NULL;
+		args[1] = m->old_val ? JS_NewString(c->js, m->old_val) : JS_NULL;
+		args[2] = m->new_val ? JS_NewString(c->js, m->new_val) : JS_NULL;
+		args[3] = JS_NewString(c->js, m->url ? m->url : "");
+		res = JS_Call(c->js, c->stevent, JS_UNDEFINED, 4, args);
+		JS_FreeValue(c->js, args[0]);
+		JS_FreeValue(c->js, args[1]);
+		JS_FreeValue(c->js, args[2]);
+		JS_FreeValue(c->js, args[3]);
+		settle(c, res);
+	}
+	stmsg_free_all(in);
+}
+
+static void storage_origin_key(const struct sctx *c, char *out, size_t sz)
+{
+	if (c->url && !strncasecmp(c->url, "file://", 7)) {
+		size_t end = strcspn(c->url, "?#");
+
+		while (end > 7 && c->url[end - 1] != '/')
+			end--;
+		if (end >= sz)
+			snprintf(out, sz, "file://");
+		else {
+			memcpy(out, c->url, end);
+			out[end] = '\0';
+		}
+	} else {
+		snprintf(out, sz, "%s", c->origin[0] ? c->origin : "null");
+	}
+}
+
+static JSValue n_storage_notify(JSContext *js, JSValueConst this, int argc,
+	JSValueConst *argv)
+{
+	struct sctx *c = ctx_of(js), *dst;
+	char skey[320], dkey[320];
+	const char *key = NULL, *old_v = NULL, *new_v = NULL, *url = NULL;
+	int priv;
+
+	(void)this;
+	if (c->self)
+		return JS_UNDEFINED;
+	storage_origin_key(c, skey, sizeof(skey));
+	if (!strcmp(skey, "null"))
+		return JS_UNDEFINED;
+	if (argc > 0 && !JS_IsNull(argv[0]) && !JS_IsUndefined(argv[0]))
+		key = JS_ToCString(js, argv[0]);
+	if (argc > 1 && !JS_IsNull(argv[1]) && !JS_IsUndefined(argv[1]))
+		old_v = JS_ToCString(js, argv[1]);
+	if (argc > 2 && !JS_IsNull(argv[2]) && !JS_IsUndefined(argv[2]))
+		new_v = JS_ToCString(js, argv[2]);
+	if (argc > 3 && !JS_IsNull(argv[3]) && !JS_IsUndefined(argv[3]))
+		url = JS_ToCString(js, argv[3]);
+	priv = (c->host->flags & SOIE_REQ_PRIVATE) != 0;
+	pthread_mutex_lock(&jobs_lock);
+	for (dst = all_ctxs; dst; dst = dst->ctx_next) {
+		struct stmsg *m;
+
+		if (dst == c || dst->self)
+			continue;
+		if (((dst->host->flags & SOIE_REQ_PRIVATE) != 0) != priv)
+			continue;
+		storage_origin_key(dst, dkey, sizeof(dkey));
+		if (strcmp(dkey, skey) != 0)
+			continue;
+		m = calloc(1, sizeof(*m));
+		if (!m)
+			continue;
+		m->key = key ? strdup(key) : NULL;
+		m->old_val = old_v ? strdup(old_v) : NULL;
+		m->new_val = new_v ? strdup(new_v) : NULL;
+		m->url = strdup(url ? url : (c->url ? c->url : ""));
+		if (dst->st_tail)
+			dst->st_tail->next = m;
+		else
+			dst->st_in = m;
+		dst->st_tail = m;
+	}
+	pthread_mutex_unlock(&jobs_lock);
+	if (key) JS_FreeCString(js, key);
+	if (old_v) JS_FreeCString(js, old_v);
+	if (new_v) JS_FreeCString(js, new_v);
+	if (url) JS_FreeCString(js, url);
 	return JS_UNDEFINED;
 }
 
@@ -7576,7 +7799,7 @@ static const JSCFunctionListEntry natives[] = {
 	JS_CFUNC_DEF("utf8Decode", 1, n_utf8_decode),
 	JS_CFUNC_DEF("utf8Encode", 1, n_utf8_encode),
 	JS_CFUNC_DEF("mapModule", 3, n_map_module),
-	JS_CFUNC_DEF("workerNew", 2, n_worker_new),
+	JS_CFUNC_DEF("workerNew", 4, n_worker_new),
 	JS_CFUNC_DEF("csp", 4, n_csp),
 	JS_CFUNC_DEF("workerRun", 2, n_worker_run),
 	JS_CFUNC_DEF("workerPost", 3, n_worker_post),
@@ -7636,7 +7859,10 @@ static const JSCFunctionListEntry natives[] = {
 	JS_CFUNC_DEF("cacheNames", 0, n_cache_names),
 	JS_CFUNC_DEF("cacheDrop", 1, n_cache_drop),
 	JS_CFUNC_DEF("storageEstimate", 0, n_storage_estimate),
+	JS_CFUNC_DEF("swRegsLoad", 0, n_sw_regs_load),
+	JS_CFUNC_DEF("swRegsSave", 1, n_sw_regs_save),
 	JS_CFUNC_DEF("bcPost", 3, n_bc_post),
+	JS_CFUNC_DEF("storageNotify", 4, n_storage_notify),
 };
 
 /* Modules: specifiers are URLs, fetched through the host. */
@@ -7853,6 +8079,7 @@ static struct sctx *ctx_new(soie_node *doc, const char *url,
 	c->fmessage = JS_UNDEFINED;
 	c->wsevent = JS_UNDEFINED;
 	c->bcevent = JS_UNDEFINED;
+	c->stevent = JS_UNDEFINED;
 	c->host = host;
 	c->self = self;
 	c->url = strdup(url);
@@ -7933,6 +8160,14 @@ static struct sctx *ctx_new(soie_node *doc, const char *url,
 		soie_webaudio_natives_count);
 	JS_SetPropertyStr(c->js, c->api, "url", JS_NewString(c->js, url));
 	JS_SetPropertyStr(c->js, c->api, "worker", JS_NewBool(c->js, !!self));
+	JS_SetPropertyStr(c->js, c->api, "serviceWorker",
+		JS_NewBool(c->js, !!(self && self->is_sw)));
+	if (self && self->is_sw && self->sw_scope)
+		JS_SetPropertyStr(c->js, c->api, "swScope",
+			JS_NewString(c->js, self->sw_scope));
+	if (self && self->is_sw && self->page && self->page->url)
+		JS_SetPropertyStr(c->js, c->api, "swClientUrl",
+			JS_NewString(c->js, self->page->url));
 	JS_SetPropertyStr(c->js, c->api, "coi",
 		JS_NewBool(c->js, host && (host->flags & SOIE_HOST_COI)));
 	{
@@ -8014,6 +8249,7 @@ static struct sctx *ctx_new(soie_node *doc, const char *url,
 	c->fmessage = JS_GetPropertyStr(c->js, c->api, "frameMessage");
 	c->wsevent = JS_GetPropertyStr(c->js, c->api, "wsEvent");
 	c->bcevent = JS_GetPropertyStr(c->js, c->api, "bcEvent");
+	c->stevent = JS_GetPropertyStr(c->js, c->api, "stEvent");
 	pthread_mutex_lock(&jobs_lock);
 	c->ctx_next = all_ctxs;
 	all_ctxs = c;
@@ -8104,6 +8340,7 @@ static void stop(void *ctx)
 	JS_FreeValue(c->js, c->fmessage);
 	JS_FreeValue(c->js, c->wsevent);
 	JS_FreeValue(c->js, c->bcevent);
+	JS_FreeValue(c->js, c->stevent);
 	JS_FreeValue(c->js, c->api);
 	/* requests still out: abandoned, their threads free them */
 	{
@@ -8119,6 +8356,8 @@ static void stop(void *ctx)
 				}
 			bcmsg_free_all(c->bc_in);
 			c->bc_in = c->bc_tail = NULL;
+			stmsg_free_all(c->st_in);
+			c->st_in = c->st_tail = NULL;
 		}
 		for (j = all_jobs; j; j = j->anext)
 			if (j->c == c)
@@ -8302,6 +8541,7 @@ static int tick(void *ctx)
 	deliver_workers(c);
 	deliver_wports(c);
 	deliver_bc(c);
+	deliver_st(c);
 	if (more) {
 		c->deadline = 0;
 		return 0; /* yield to UI/STDIN, continue immediately next turn */

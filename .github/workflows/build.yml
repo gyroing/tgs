@@ -32,9 +32,9 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential clang pkg-config git python3 \
+          sudo apt-get install -y build-essential clang cmake pkg-config git python3 \
             libfreetype-dev libharfbuzz-dev libfribidi-dev \
-            libpng-dev libjpeg-dev libwebp-dev zlib1g-dev libbrotli-dev libgnutls28-dev \
+            libpng-dev libjpeg-dev libwebp-dev zlib1g-dev libbrotli-dev libzstd-dev libgnutls28-dev \
             libavformat-dev libavcodec-dev libswscale-dev libswresample-dev libavutil-dev \
             libpulse-dev
 
@@ -65,9 +65,9 @@ jobs:
 
       - name: Install Alpine/musl dependencies
         run: |
-          apk add --no-cache build-base pkgconf git python3 \
+          apk add --no-cache build-base cmake pkgconf git python3 \
             freetype-dev harfbuzz-dev fribidi-dev \
-            libpng-dev libjpeg-turbo-dev libwebp-dev zlib-dev brotli-dev gnutls-dev \
+            libpng-dev libjpeg-turbo-dev libwebp-dev zlib-dev brotli-dev zstd-dev gnutls-dev \
             ffmpeg-dev pulseaudio-dev
 
       - name: Build, test, and package
@@ -97,9 +97,9 @@ jobs:
 
       - name: Install Fedora dependencies
         run: |
-          dnf install -y gcc make pkgconf-pkg-config git python3 \
+          dnf install -y gcc make cmake pkgconf-pkg-config git python3 \
             freetype-devel harfbuzz-devel fribidi-devel \
-            libpng-devel libjpeg-turbo-devel libwebp-devel zlib-devel brotli-devel gnutls-devel \
+            libpng-devel libjpeg-turbo-devel libwebp-devel zlib-devel brotli-devel libzstd-devel gnutls-devel \
             pulseaudio-libs-devel
 
       - name: Build and test
@@ -134,8 +134,8 @@ jobs:
 
       - name: Install Homebrew dependencies
         run: |
-          brew install pkg-config freetype harfbuzz fribidi libpng jpeg-turbo webp \
-            brotli gnutls ffmpeg pulseaudio
+          brew install cmake pkg-config freetype harfbuzz fribidi libpng jpeg-turbo webp \
+            brotli zstd gnutls ffmpeg pulseaudio
 
       - name: Build, test, and package
         run: |

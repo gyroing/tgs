@@ -38,6 +38,7 @@
 
 #include <soie/soie.h>
 #include "shell.h"
+#include "net.h"
 #include <soie/ext.h>
 #include "term_render.h"
 #include "file_browser.h"
@@ -3269,6 +3270,8 @@ static void print_usage(const char *prog) {
 		"  --cell <WxH>           CSS pixels per terminal cell (default: 4x8)\n"
 		"  --shape                Manual pure-C99 Arabic/FA shaping (dumb TTYs without BiDi)\n"
 		"  --dark / --light       Force dark or light prefers-color-scheme\n"
+		"  --proxy <url>          Proxy URL (socks5h://, socks5://, http://, or none)\n"
+		"  --no-proxy <list>      Comma-separated hosts/CIDRs to bypass proxy\n"
 		"  --no-scripts           Disable JavaScript & WebAssembly\n"
 		"\n"
 		"Standard Browser Shortcuts (Universal Ctrl / Alt / Function keys):\n"
@@ -3310,6 +3313,8 @@ int main(int argc, char **argv) {
 	const char *img_mode = NULL;
 	const char *text_mode_s = NULL;
 	const char *ua_opt = NULL;
+	const char *proxy_opt = NULL;
+	const char *no_proxy_opt = NULL;
 	int cell_w = 4, cell_h = 8;
 	int explicit_font_size = 0;
 	float font_scale = 1.0f;
@@ -3347,6 +3352,10 @@ int main(int argc, char **argv) {
 			force_dark = 0;
 		} else if (strcmp(argv[i], "--ua") == 0 && i + 1 < argc) {
 			ua_opt = argv[++i];
+		} else if (strcmp(argv[i], "--proxy") == 0 && i + 1 < argc) {
+			proxy_opt = argv[++i];
+		} else if (strcmp(argv[i], "--no-proxy") == 0 && i + 1 < argc) {
+			no_proxy_opt = argv[++i];
 		} else if (strcmp(argv[i], "--no-scripts") == 0) {
 			scripts = 0;
 		} else if (argv[i][0] != '-') {
@@ -3388,6 +3397,17 @@ int main(int argc, char **argv) {
 		if (!env_ua || !env_ua[0])
 			setenv("SOIE_UA_MODE", "mobile", 1);
 	}
+
+	if (proxy_opt) {
+		if (net_proxy_set(proxy_opt) < 0) {
+			fprintf(stderr, "Invalid --proxy URL: %s\n"
+				"Expected socks5h://host:port, socks5://host:port, http://host:port, or none.\n",
+				proxy_opt);
+			return 1;
+		}
+	}
+	if (no_proxy_opt)
+		net_no_proxy_set(no_proxy_opt);
 
 	if (img_mode) {
 		if (oct_str_eq_ci(img_mode, "auto")) {

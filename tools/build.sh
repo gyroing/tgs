@@ -64,44 +64,44 @@ if [ "$INSTALL_DEPS" = "1" ]; then
     case "$PLAT" in
         termux)
             pkg update -y
-            pkg install -y clang make pkg-config git python \
+            pkg install -y clang make cmake pkg-config git python \
                 freetype harfbuzz fribidi libpng libjpeg-turbo libwebp \
-                zlib libbrotli gnutls ffmpeg pulseaudio
+                zlib libbrotli zstd gnutls ffmpeg pulseaudio
             ;;
         debian|wsl-debian)
             $SUDO apt-get update
-            $SUDO apt-get install -y build-essential pkg-config git python3 \
+            $SUDO apt-get install -y build-essential cmake pkg-config git python3 \
                 libfreetype-dev libharfbuzz-dev libfribidi-dev \
-                libpng-dev libjpeg-dev libwebp-dev zlib1g-dev libbrotli-dev libgnutls28-dev \
+                libpng-dev libjpeg-dev libwebp-dev zlib1g-dev libbrotli-dev libzstd-dev libgnutls28-dev \
                 libavformat-dev libavcodec-dev libswscale-dev libswresample-dev libavutil-dev \
                 libpulse-dev
             ;;
         alpine)
-            $SUDO apk add --no-cache build-base pkgconf git python3 \
+            $SUDO apk add --no-cache build-base cmake pkgconf git python3 \
                 freetype-dev harfbuzz-dev fribidi-dev \
-                libpng-dev libjpeg-turbo-dev libwebp-dev zlib-dev brotli-dev gnutls-dev \
+                libpng-dev libjpeg-turbo-dev libwebp-dev zlib-dev brotli-dev zstd-dev gnutls-dev \
                 ffmpeg-dev pulseaudio-dev
             ;;
         fedora)
-            $SUDO dnf install -y gcc make pkgconf-pkg-config git python3 \
+            $SUDO dnf install -y gcc make cmake pkgconf-pkg-config git python3 \
                 freetype-devel harfbuzz-devel fribidi-devel \
-                libpng-devel libjpeg-turbo-devel libwebp-devel zlib-devel brotli-devel gnutls-devel \
+                libpng-devel libjpeg-turbo-devel libwebp-devel zlib-devel brotli-devel libzstd-devel gnutls-devel \
                 pulseaudio-libs-devel
             echo "[tgs] Note: for FFmpeg on Fedora, enable RPM Fusion and install ffmpeg-free-devel or ffmpeg-devel."
             ;;
         arch)
-            $SUDO pacman -Syu --noconfirm --needed base-devel pkgconf git python \
+            $SUDO pacman -Syu --noconfirm --needed base-devel cmake pkgconf git python \
                 freetype2 harfbuzz fribidi libpng libjpeg-turbo libwebp \
-                zlib brotli gnutls ffmpeg libpulse
+                zlib brotli zstd gnutls ffmpeg libpulse
             ;;
         macos)
-            brew install pkg-config freetype harfbuzz fribidi libpng jpeg-turbo webp \
-                brotli gnutls ffmpeg pulseaudio
+            brew install cmake pkg-config freetype harfbuzz fribidi libpng jpeg-turbo webp \
+                brotli zstd gnutls ffmpeg pulseaudio
             ;;
         freebsd)
-            $SUDO pkg install -y gmake pkgconf git python3 \
+            $SUDO pkg install -y gmake cmake pkgconf git python3 \
                 freetype2 harfbuzz fribidi png jpeg-turbo webp \
-                brotli gnutls ffmpeg pulseaudio
+                brotli zstd gnutls ffmpeg pulseaudio
             ;;
         *)
             echo "[tgs] Unknown package manager; please install dependencies listed in BUILD.md." >&2

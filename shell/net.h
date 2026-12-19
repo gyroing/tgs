@@ -105,4 +105,14 @@ void net_conn_close(struct net_conn *c);
 int net_is_blocked(const char *url, const char *first_party, int flags);
 const char *net_user_agent(const char *host);
 
+/* Native proxy configuration (CLI overrides & settings synchronization). */
+int net_proxy_set(const char *url);
+void net_no_proxy_set(const char *list);
+void net_proxy_apply_settings(const char *proxy_url, const char *no_proxy);
+
+/* TLS session resumption helpers (ticket cache & GnuTLS session teardown). */
+void net_tls_session_deinit(void *tls_session);
+void net_tls_tickets_clear(void);
+int net_tls_resume_selftest(void);
+
 #endif

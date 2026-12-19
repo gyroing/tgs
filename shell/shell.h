@@ -134,6 +134,9 @@ struct shell_settings {
 				 * DuckDuckGo Lite */
 	char downloads[1024];	/* a folder, "" for $XDG_DOWNLOAD_DIR or
 				 * ~/Downloads */
+	char proxy[1024];	/* proxy URL (socks5h://, socks5://, http://),
+				 * "" for env (ALL_PROXY / HTTPS_PROXY / HTTP_PROXY) */
+	char no_proxy[1024];	/* comma-separated bypass list, "" for $NO_PROXY */
 	int scripts;		/* JavaScript, 1 */
 	int cookies;		/* SHELL_COOKIES_*, no third party */
 	int colors;		/* SHELL_COLORS_*, the system's */

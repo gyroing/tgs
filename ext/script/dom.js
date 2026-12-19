@@ -398,6 +398,24 @@ class CloseEvent extends Event {
 		this.reason = init.reason === undefined ? '' : String(init.reason);
 	}
 }
+class StorageEvent extends Event {
+	constructor(type, init = {}) {
+		super(type, init);
+		this.key = init.key === undefined ? null : (init.key === null ? null : String(init.key));
+		this.oldValue = init.oldValue === undefined ? null : (init.oldValue === null ? null : String(init.oldValue));
+		this.newValue = init.newValue === undefined ? null : (init.newValue === null ? null : String(init.newValue));
+		this.url = init.url === undefined ? '' : String(init.url);
+		this.storageArea = init.storageArea || null;
+	}
+	initStorageEvent(type, bubbles, cancelable, key, oldValue, newValue, url, storageArea) {
+		this.initEvent(type, bubbles, cancelable);
+		this.key = key === undefined ? null : key;
+		this.oldValue = oldValue === undefined ? null : oldValue;
+		this.newValue = newValue === undefined ? null : newValue;
+		this.url = url === undefined ? '' : String(url);
+		this.storageArea = storageArea || null;
+	}
+}
 /* Not fired yet (no rejection tracking): there for pages that test
  * it, core-js replaces the native Promise when it is missing */
 class PromiseRejectionEvent extends Event {
@@ -8484,9 +8502,25 @@ function fetch(input, init = {}) {
 				return;
 			}
 			const h = req.headers;
-			doRequestAsync(req.method, req.url, h, req._body,
+			const netFetch = () => doRequestAsync(req.method, req.url, h, req._body,
 				req.credentials, req.mode).then(answered, () =>
 				reject(new TypeError('Failed to fetch')));
+			if (!api.worker && typeof _swInterceptFetch === 'function' &&
+			    /^(https?|file):/i.test(req.url)) {
+				_swInterceptFetch(req).then((swRes) => {
+					if (swRes) {
+						if (req.signal && req.signal.aborted) {
+							reject(new DOMException('aborted', 'AbortError'));
+							return;
+						}
+						resolve(swRes);
+					} else {
+						netFetch();
+					}
+				}, () => netFetch());
+				return;
+			}
+			netFetch();
 		}, 0, [], false);
 		function answered(r) {
 			if (req.signal && req.signal.aborted) {
@@ -8800,6 +8834,8 @@ class Storage {
 			return;
 		st.m.set(k, v);
 		storeChanged(st);
+		if (st.disk && api.storageNotify)
+			api.storageNotify(k, old === undefined ? null : old, v, href);
 	}
 	removeItem(k) {
 		const st = store(this), v = st.m.get(k = String(k));
@@ -8808,6 +8844,8 @@ class Storage {
 		st.size -= k.length + v.length;
 		st.m.delete(k);
 		storeChanged(st);
+		if (st.disk && api.storageNotify)
+			api.storageNotify(k, v, null, href);
 	}
 	clear() {
 		const st = store(this);
@@ -8816,8 +8854,37 @@ class Storage {
 		st.m.clear();
 		st.size = 0;
 		storeChanged(st);
+		if (st.disk && api.storageNotify)
+			api.storageNotify(null, null, null, href);
 	}
 }
+api.stEvent = function (key, oldValue, newValue, url) {
+	if (api.worker)
+		return;
+	const area = globals.localStorage;
+	const st = stores.get(area);
+	if (st && st.m) {
+		if (key === null) {
+			st.m.clear();
+			st.size = 0;
+		} else {
+			const cur = st.m.get(key);
+			if (newValue === null) {
+				if (cur !== undefined) {
+					st.size = Math.max(0, st.size - (key.length + cur.length));
+					st.m.delete(key);
+				}
+			} else {
+				const prevLen = cur === undefined ? 0 : key.length + cur.length;
+				st.size = Math.max(0, st.size - prevLen) + key.length + newValue.length;
+				st.m.set(key, newValue);
+			}
+		}
+	}
+	dispatch(g, new StorageEvent('storage', {
+		key, oldValue, newValue, url: url || '', storageArea: area,
+	}));
+};
 function newStorage(disk) {
 	const t = new Storage(), p = new Proxy(t, storageHandler);
 	const st = stores.get(t);
@@ -9704,6 +9771,7 @@ const navigator = Object.create(Navigator.prototype, {
 		configurable: true },
 	clipboard: { value: _clipboard, enumerable: true },
 	mediaSession: { value: _mediaSession, enumerable: true },
+	serviceWorker: { get: () => _swContainer, enumerable: true },
 	storage: { value: {
 		estimate: () => Promise.resolve(api.storageEstimate ? api.storageEstimate() : { usage: 0, quota: 536870912 }),
 		persisted: () => Promise.resolve(true),
@@ -10498,22 +10566,45 @@ handlerProps(WebSocket.prototype, ['open', 'message', 'error', 'close']);
 handlerProps(Worker.prototype, ['message', 'error', 'messageerror']);
 /* script.c: worker id's message or error for the page; id 0, the
  * page's message in a worker */
+let _swWorkerDispatch = null;
+const _swWorkers = new Map();
+
 api.workerEvent = function (id, type, data, portIds) {
+	const ports = [];
+	const byId = new Map();
+	if (type === 'message' && portIds && portIds.length) {
+		for (const pid of portIds) {
+			const p = new MessagePort();
+			p._xid = pid;
+			localPorts.set(pid, p);
+			ports.push(p);
+			byId.set(pid, p);
+		}
+	}
+	if (id === 0 && api.serviceWorker && _swWorkerDispatch) {
+		if (type === 'message') {
+			data = decodeTransferData(data, byId);
+			_swWorkerDispatch(data, ports);
+		} else {
+			dispatch(g, new ErrorEvent('error', { message: String(data),
+				cancelable: true }));
+		}
+		return;
+	}
+	if (id && _swWorkers.has(id)) {
+		const sw = _swWorkers.get(id);
+		if (type === 'message') {
+			data = decodeTransferData(data, byId);
+			sw._onWorkerMessage(data, ports);
+		} else {
+			sw._onWorkerError(String(data));
+		}
+		return;
+	}
 	const t = id ? workerObjs.get(id) : g;
 	if (!t)
 		return;
 	if (type === 'message') {
-		const ports = [];
-		const byId = new Map();
-		if (portIds && portIds.length) {
-			for (const pid of portIds) {
-				const p = new MessagePort();
-				p._xid = pid;
-				localPorts.set(pid, p);
-				ports.push(p);
-				byId.set(pid, p);
-			}
-		}
 		data = decodeTransferData(data, byId);
 		dispatch(t, new MessageEvent('message', { data, ports }));
 	} else {
@@ -10521,6 +10612,463 @@ api.workerEvent = function (id, type, data, portIds) {
 			cancelable: true }));
 	}
 };
+
+/*
+ * Single-process, cross-platform ServiceWorker engine (main page + SW thread).
+ * Registrations persist per origin via C pstore (api.swRegsLoad / swRegsSave).
+ */
+class ExtendableEvent extends Event {
+	constructor(type, init = {}) {
+		super(type, init);
+		this._promises = [];
+	}
+	waitUntil(p) {
+		this._promises.push(Promise.resolve(p));
+	}
+}
+class FetchEvent extends ExtendableEvent {
+	constructor(type, init = {}) {
+		super(type, init);
+		this.request = init.request || null;
+		this.clientId = init.clientId || '';
+		this.resultingClientId = init.resultingClientId || '';
+		this.preloadResponse = Promise.resolve(undefined);
+		this.handled = Promise.resolve(undefined);
+		this._responded = false;
+		this._responsePromise = null;
+	}
+	respondWith(r) {
+		if (this._responded)
+			throw new DOMException('FetchEvent already responded', 'InvalidStateError');
+		this._responded = true;
+		this._responsePromise = Promise.resolve(r);
+		this._promises.push(this._responsePromise.catch(() => {}));
+	}
+}
+class ExtendableMessageEvent extends ExtendableEvent {
+	constructor(type, init = {}) {
+		super(type, init);
+		this.data = init.data === undefined ? null : init.data;
+		this.origin = init.origin || '';
+		this.lastEventId = init.lastEventId || '';
+		this.source = init.source || null;
+		this.ports = init.ports ? Array.from(init.ports) : [];
+	}
+}
+
+class ServiceWorker extends EventTarget {
+	constructor(scriptURL, state = 'parsed') {
+		super();
+		this.scriptURL = String(scriptURL);
+		this._state = state;
+		this._wid = 0;
+		this._reg = null;
+		this._pending = new Map();
+		this._seq = 0;
+		this._clientId = 'client-1';
+	}
+	get state() { return this._state; }
+	_setState(s) {
+		if (this._state === s) return;
+		this._state = s;
+		dispatch(this, new Event('statechange'));
+	}
+	_sendCtrl(msg, portIds) {
+		if (!this._wid) return;
+		const payload = encodeTransferData(msg, null);
+		api.workerPost(this._wid, payload, portIds || []);
+	}
+	_rpc(msg, timeoutMs = 5000) {
+		if (!this._wid) return Promise.resolve(null);
+		const id = ++this._seq;
+		msg.id = id;
+		return new Promise((resolve) => {
+			let done = false;
+			const finish = (val) => {
+				if (done) return;
+				done = true;
+				this._pending.delete(id);
+				if (tm) timers.delete(tm);
+				resolve(val);
+			};
+			const tm = timeoutMs > 0 ? addTimer(() => finish(null), timeoutMs, [], false) : 0;
+			this._pending.set(id, finish);
+			this._sendCtrl(msg, []);
+		});
+	}
+	postMessage(data, transfer) {
+		if (!this._wid) return;
+		const xfer = unwrapTransfer(transfer);
+		const portMap = new Map();
+		const pids = extractTransferPorts(xfer, true, portMap);
+		const payload = encodeTransferData({
+			__tgs_sw: 'client_msg',
+			origin: location.origin,
+			clientUrl: href,
+			clientId: this._clientId,
+			data,
+		}, portMap);
+		api.workerPost(this._wid, payload, pids);
+	}
+	_onWorkerMessage(msg, ports) {
+		if (msg && typeof msg === 'object' && msg.__tgs_sw) {
+			if (msg.__tgs_sw === 'lifecycle_done' || msg.__tgs_sw === 'fetch_res') {
+				const fn = this._pending.get(msg.id);
+				if (fn) fn(msg);
+				return;
+			}
+			if (msg.__tgs_sw === 'claim') {
+				if (this._reg && _swContainer)
+					_swContainer._setController(this._reg, this);
+				return;
+			}
+			if (msg.__tgs_sw === 'sw_msg') {
+				if (_swContainer) {
+					const ev = new MessageEvent('message', {
+						data: msg.data,
+						origin: location.origin,
+						source: this,
+						ports,
+					});
+					dispatch(_swContainer, ev);
+				}
+				return;
+			}
+			if (msg.__tgs_sw === 'unregister' && this._reg) {
+				this._reg.unregister();
+				return;
+			}
+			return;
+		}
+		if (_swContainer) {
+			dispatch(_swContainer, new MessageEvent('message', {
+				data: msg, origin: location.origin, source: this, ports,
+			}));
+		}
+	}
+	_onWorkerError(text) {
+		for (const fn of [...this._pending.values()])
+			fn(null);
+		this._pending.clear();
+		dispatch(this, new ErrorEvent('error', { message: text, cancelable: true }));
+	}
+	_stop() {
+		for (const fn of [...this._pending.values()])
+			fn(null);
+		this._pending.clear();
+		if (this._wid) {
+			_swWorkers.delete(this._wid);
+			api.workerStop(this._wid);
+			this._wid = 0;
+		}
+		this._setState('redundant');
+	}
+}
+handlerProps(ServiceWorker.prototype, ['statechange', 'error']);
+
+class ServiceWorkerRegistration extends EventTarget {
+	constructor(scope, scriptURL, updateViaCache = 'imports', isModule = false) {
+		super();
+		this.scope = scope;
+		this._scriptURL = scriptURL;
+		this._isModule = !!isModule;
+		this.updateViaCache = updateViaCache || 'imports';
+		this.installing = null;
+		this.waiting = null;
+		this.active = null;
+		this._bootPromise = null;
+		this._bootUrl = null;
+		this.navigationPreload = {
+			enable: () => Promise.resolve(),
+			disable: () => Promise.resolve(),
+			setHeaderValue: () => Promise.resolve(),
+			getState: () => Promise.resolve({ enabled: false, headerValue: 'true' }),
+		};
+	}
+	update() {
+		return _swContainer ? _swContainer._bootReg(this, true) : Promise.resolve(this);
+	}
+	unregister() {
+		if (this.installing) this.installing._stop();
+		if (this.waiting) this.waiting._stop();
+		if (this.active) this.active._stop();
+		this.installing = this.waiting = this.active = null;
+		if (_swContainer)
+			return Promise.resolve(_swContainer._removeReg(this.scope));
+		return Promise.resolve(false);
+	}
+	showNotification() { return Promise.resolve(); }
+	getNotifications() { return Promise.resolve([]); }
+}
+handlerProps(ServiceWorkerRegistration.prototype, ['updatefound']);
+
+function _swDefaultScope(scriptURL) {
+	try {
+		const u = new URL(scriptURL);
+		const p = u.pathname;
+		const i = p.lastIndexOf('/');
+		u.pathname = i >= 0 ? p.slice(0, i + 1) : '/';
+		u.search = '';
+		u.hash = '';
+		return u.href;
+	} catch (_) {
+		return scriptURL;
+	}
+}
+
+class ServiceWorkerContainer extends EventTarget {
+	constructor() {
+		super();
+		this._regs = new Map();
+		this._controller = null;
+		this._readyResolve = null;
+		this._readyDone = false;
+		this._readyPromise = new Promise((r) => { this._readyResolve = r; });
+		this._hydrated = false;
+	}
+	get controller() { return this._controller; }
+	get ready() {
+		this._hydrate();
+		return this._readyPromise;
+	}
+	startMessages() {}
+	_resolveReady(reg) {
+		if (!this._readyDone && reg && reg.active) {
+			this._readyDone = true;
+			this._readyResolve(reg);
+		}
+	}
+	_setController(reg, sw) {
+		const changed = this._controller !== sw;
+		this._controller = sw;
+		if (reg && sw && sw.state === 'activated')
+			this._resolveReady(reg);
+		if (changed)
+			dispatch(this, new Event('controllerchange'));
+	}
+	_saveRegs() {
+		if (!api.swRegsSave) return;
+		const arr = [];
+		for (const reg of this._regs.values()) {
+			arr.push({
+				scope: reg.scope,
+				scriptURL: reg._scriptURL,
+				updateViaCache: reg.updateViaCache,
+				isModule: reg._isModule,
+			});
+		}
+		try { api.swRegsSave(JSON.stringify(arr)); } catch (_) {}
+	}
+	_matchScope(url) {
+		const target = String(url || href);
+		let best = null;
+		for (const reg of this._regs.values()) {
+			if (target.startsWith(reg.scope) && (!best || reg.scope.length > best.scope.length))
+				best = reg;
+		}
+		return best;
+	}
+	_hydrate() {
+		if (this._hydrated || api.worker) return;
+		this._hydrated = true;
+		if (!api.swRegsLoad) return;
+		const raw = api.swRegsLoad();
+		if (!raw) return;
+		let arr;
+		try { arr = JSON.parse(raw); } catch (_) { return; }
+		if (!Array.isArray(arr) || !arr.length) return;
+		for (const item of arr) {
+			if (!item || !item.scope || !item.scriptURL) continue;
+			if (!this._regs.has(item.scope)) {
+				const reg = new ServiceWorkerRegistration(
+					item.scope, item.scriptURL, item.updateViaCache, item.isModule);
+				this._regs.set(item.scope, reg);
+			}
+		}
+		const match = this._matchScope(href);
+		if (match && !match.active)
+			this._bootReg(match, false).catch(() => {});
+	}
+	_fetchScript(url) {
+		const local = localURL(url);
+		if (local)
+			return Promise.resolve(new TextDecoder().decode(local.body));
+		return doRequestAsync('GET', url, new Headers(), null, 'same-origin', 'same-origin').then((r) => {
+			if (!r || r.opaque || r.status < 200 || r.status >= 300)
+				throw new TypeError('Failed to fetch ServiceWorker script: ' + url);
+			return bodyText(r.body || '');
+		});
+	}
+	_bootReg(reg, isUpdate) {
+		const url = reg._scriptURL;
+		if (!isUpdate && reg._bootPromise && reg._bootUrl === url)
+			return reg._bootPromise;
+		reg._bootUrl = url;
+		const p = this._fetchScript(url).then((src) => {
+			const wid = api.workerNew(url, reg._isModule, true, reg.scope);
+			if (!wid)
+				throw new DOMException('ServiceWorker origin refused: ' + url, 'SecurityError');
+			const sw = new ServiceWorker(url, 'installing');
+			sw._wid = wid;
+			sw._reg = reg;
+			_swWorkers.set(wid, sw);
+			if (reg.installing) reg.installing._stop();
+			if (reg.waiting) reg.waiting._stop();
+			if (isUpdate && reg.active)
+				reg.active._stop();
+			reg.installing = sw;
+			dispatch(reg, new Event('updatefound'));
+			api.workerRun(wid, src);
+			return sw._rpc({ __tgs_sw: 'lifecycle', phase: 'install', clientUrl: href }, 8000).then((ir) => {
+				if (!ir || !ir.ok) {
+					sw._stop();
+					if (reg.installing === sw) reg.installing = null;
+					throw new TypeError('ServiceWorker install failed');
+				}
+				sw._setState('installed');
+				reg.installing = null;
+				reg.waiting = sw;
+				sw._setState('activating');
+				reg.waiting = null;
+				reg.active = sw;
+				return sw._rpc({ __tgs_sw: 'lifecycle', phase: 'activate', clientUrl: href }, 8000).then((ar) => {
+					if (!ar || !ar.ok) {
+						sw._stop();
+						if (reg.active === sw) reg.active = null;
+						throw new TypeError('ServiceWorker activate failed');
+					}
+					sw._setState('activated');
+					if (href.startsWith(reg.scope))
+						this._setController(reg, sw);
+					return reg;
+				});
+			});
+		});
+		reg._bootPromise = p;
+		p.then(() => {
+			if (reg._bootPromise === p) reg._bootPromise = null;
+		}, () => {
+			if (reg._bootPromise === p) reg._bootPromise = null;
+		});
+		return p;
+	}
+	register(scriptURL, options = {}) {
+		if (api.worker)
+			return Promise.reject(new DOMException('Not available in worker', 'NotSupportedError'));
+		this._hydrate();
+		let u, scope;
+		try {
+			u = new URL(String(scriptURL), href);
+			scope = options && options.scope
+				? new URL(String(options.scope), href).href
+				: _swDefaultScope(u.href);
+		} catch (e) {
+			return Promise.reject(new TypeError('Invalid ServiceWorker URL or scope'));
+		}
+		const sameOrig = u.origin === location.origin ||
+			/^file:/i.test(u.protocol) || /^blob:/i.test(u.protocol);
+		if (!sameOrig)
+			return Promise.reject(new DOMException('Cross-origin ServiceWorker not allowed', 'SecurityError'));
+		const isMod = !!(options && options.type === 'module');
+		const uvc = (options && options.updateViaCache) || 'imports';
+		let reg = this._regs.get(scope);
+		const existed = !!reg;
+		if (reg && reg._scriptURL === u.href && reg._isModule === isMod) {
+			reg.updateViaCache = uvc;
+			if (reg._bootPromise) {
+				return reg._bootPromise.then((r) => {
+					this._saveRegs();
+					return r;
+				});
+			}
+			if (reg.active && reg.active._wid) {
+				if (href.startsWith(reg.scope))
+					this._setController(reg, reg.active);
+				this._saveRegs();
+				return Promise.resolve(reg);
+			}
+		}
+		if (!reg) {
+			reg = new ServiceWorkerRegistration(scope, u.href, uvc, isMod);
+			this._regs.set(scope, reg);
+		} else {
+			reg._scriptURL = u.href;
+			reg._isModule = isMod;
+			reg.updateViaCache = uvc;
+		}
+		return this._bootReg(reg, existed).then((r) => {
+			this._saveRegs();
+			return r;
+		}, (err) => {
+			if (!existed)
+				this._regs.delete(scope);
+			throw err;
+		});
+	}
+	getRegistration(clientURL) {
+		this._hydrate();
+		const target = clientURL !== undefined
+			? (api.resolve(href, String(clientURL)) || String(clientURL))
+			: href;
+		return Promise.resolve(this._matchScope(target) || undefined);
+	}
+	getRegistrations() {
+		this._hydrate();
+		return Promise.resolve(Array.from(this._regs.values()));
+	}
+	_removeReg(scope) {
+		const had = this._regs.delete(scope);
+		if (had) {
+			if (this._controller && this._controller._reg && this._controller._reg.scope === scope) {
+				this._controller = null;
+				dispatch(this, new Event('controllerchange'));
+			}
+			this._saveRegs();
+		}
+		return had;
+	}
+}
+handlerProps(ServiceWorkerContainer.prototype, ['controllerchange', 'message', 'messageerror']);
+const _swContainer = api.worker ? null : new ServiceWorkerContainer();
+
+function _swInterceptFetch(req) {
+	if (!_swContainer || !_swContainer._controller || !_swContainer._controller._wid)
+		return Promise.resolve(null);
+	const sw = _swContainer._controller;
+	const hdrs = [];
+	req.headers.forEach((v, k) => hdrs.push([k, v]));
+	let bodyBuf = null;
+	if (req._body !== null && req._body !== undefined) {
+		const u = bodyBytes(req._body);
+		bodyBuf = bufferOf(u);
+	}
+	return sw._rpc({
+		__tgs_sw: 'fetch',
+		url: req.url,
+		method: req.method,
+		headers: hdrs,
+		body: bodyBuf,
+		credentials: req.credentials,
+		mode: req.mode,
+		clientId: sw._clientId,
+	}, 6000).then((res) => {
+		if (!res || !res.handled)
+			return null;
+		const h = new Headers();
+		if (Array.isArray(res.headers)) {
+			for (const [k, v] of res.headers) {
+				try { h.append(k, v); } catch (_) {}
+			}
+		}
+		const r = new Response(res.body && res.body.byteLength ? res.body : null, {
+			status: typeof res.status === 'number' ? res.status : 200,
+			statusText: res.statusText || '',
+			headers: h,
+		});
+		r.url = res.url || req.url;
+		return r;
+	});
+}
 
 const CSS = {
 	supports(a, b) {
@@ -11075,83 +11623,267 @@ const selection = {
 };
 
 /*
- * Intl, the smallest that keeps scripts going: English conventions
- * whatever the locale asked, the machine's time zone. Pages test for
- * it less than they call it, and a ReferenceError stops their bundle.
+ * Intl: lightweight multilingual internationalization with full locale
+ * parsing (-u-ca-*, -u-nu-*), Persian (Solar Hijri / Jalali) calendar,
+ * Arabic/Persian digits, localized formatting, Persian collation, and
+ * common timezone offsets.
  */
-const INTL_MONTHS = ['January', 'February', 'March', 'April', 'May', 'June',
-	'July', 'August', 'September', 'October', 'November', 'December'];
-const INTL_DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday',
-	'Friday', 'Saturday'];
-const intlLocale = (l) => {
-	const v = Array.isArray(l) ? l[0] : l;
-	return typeof v === 'string' && v ? v : 'en-US';
+const INTL_MONTHS_GREG = {
+	en: ['January', 'February', 'March', 'April', 'May', 'June',
+		'July', 'August', 'September', 'October', 'November', 'December'],
+	fa: ['ژانویه', 'فوریه', 'مارس', 'آوریل', 'مه', 'ژوئن',
+		'ژوئیه', 'اوت', 'سپتامبر', 'اکتبر', 'نوامبر', 'دسامبر'],
+	ar: ['يناير', 'فبراير', 'مارس', 'أبريل', 'مايو', 'يونيو',
+		'يوليو', 'أغسطس', 'سبتمبر', 'أكتوبر', 'نوفمبر', 'ديسمبر'],
+	de: ['Januar', 'Februar', 'März', 'April', 'Mai', 'Juni',
+		'Juli', 'August', 'September', 'Oktober', 'November', 'Dezember'],
+	fr: ['janvier', 'février', 'mars', 'avril', 'mai', 'juin',
+		'juillet', 'août', 'septembre', 'octobre', 'novembre', 'décembre'],
+	es: ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio',
+		'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre'],
+	ru: ['январь', 'февраль', 'март', 'апрель', 'май', 'июнь',
+		'июль', 'август', 'сентябрь', 'октябрь', 'ноябрь', 'декабрь'],
+	tr: ['Ocak', 'Şubat', 'Mart', 'Nisan', 'Mayıs', 'Haziran',
+		'Temmuz', 'Ağustos', 'Eylül', 'Ekim', 'Kasım', 'Aralık'],
 };
-const intlGroup = (s) => s.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+const INTL_MONTHS_PERSIAN = {
+	fa: ['فروردین', 'اردیبهشت', 'خرداد', 'تیر', 'مرداد', 'شهریور',
+		'مهر', 'آبان', 'آذر', 'دی', 'بهمن', 'اسفند'],
+	en: ['Farvardin', 'Ordibehesht', 'Khordad', 'Tir', 'Mordad', 'Shahrivar',
+		'Mehr', 'Aban', 'Azar', 'Dey', 'Bahman', 'Esfand'],
+	ar: ['فروردين', 'أرديبهشت', 'خرداد', 'تير', 'مرداد', 'شهريور',
+		'مهر', 'آبان', 'آذر', 'دي', 'بهمن', 'إسفند'],
+};
+const INTL_DAYS_LOC = {
+	en: ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'],
+	fa: ['یکشنبه', 'دوشنبه', 'سه‌شنبه', 'چهارشنبه', 'پنجشنبه', 'جمعه', 'شنبه'],
+	ar: ['الأحد', 'الاثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة', 'السبت'],
+	de: ['Sonntag', 'Montag', 'Dienstag', 'Mittwoch', 'Donnerstag', 'Freitag', 'Samstag'],
+	fr: ['dimanche', 'lundi', 'mardi', 'mercredi', 'jeudi', 'vendredi', 'samedi'],
+	es: ['domingo', 'lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado'],
+	ru: ['воскресенье', 'понедельник', 'вторник', 'среда', 'четверг', 'пятница', 'суббота'],
+	tr: ['Pazar', 'Pazartesi', 'Salı', 'Çarşamba', 'Perşembe', 'Cuma', 'Cumartesi'],
+};
+const INTL_DIGITS = {
+	latn: '0123456789',
+	arabext: '۰۱۲۳۴۵۶۷۸۹',
+	arab: '٠١٢٣٤٥٦٧٨٩',
+};
+const INTL_TZ_OFFSETS = {
+	'UTC': 0, 'GMT': 0, 'Etc/UTC': 0, 'Etc/GMT': 0,
+	'Asia/Tehran': 210, 'Iran': 210,
+	'Asia/Dubai': 240, 'Asia/Riyadh': 180, 'Asia/Baghdad': 180,
+	'Europe/Istanbul': 180, 'Europe/Moscow': 180,
+	'Europe/London': 0, 'Europe/Berlin': 60, 'Europe/Paris': 60,
+	'Europe/Madrid': 60, 'Asia/Tokyo': 540, 'Asia/Shanghai': 480,
+	'Asia/Kolkata': 330, 'America/New_York': -300, 'America/Los_Angeles': -480,
+};
+
+function intlLocale(l) {
+	const v = Array.isArray(l) ? l[0] : l;
+	return typeof v === 'string' && v ? v.replace(/_/g, '-') : 'en-US';
+}
+function intlParseLocale(tag) {
+	const raw = intlLocale(tag);
+	const parts = raw.split('-');
+	const lang = (parts[0] || 'en').toLowerCase();
+	let region, script, calendar, numberingSystem;
+	const uIdx = parts.findIndex((p) => p.toLowerCase() === 'u');
+	const baseParts = uIdx >= 0 ? parts.slice(0, uIdx) : parts;
+	for (let i = 1; i < baseParts.length; i++) {
+		if (!script && /^[A-Za-z]{4}$/.test(baseParts[i]))
+			script = baseParts[i][0].toUpperCase() + baseParts[i].slice(1).toLowerCase();
+		else if (!region && /^([A-Za-z]{2}|\d{3})$/.test(baseParts[i]))
+			region = baseParts[i].toUpperCase();
+	}
+	if (uIdx >= 0) {
+		for (let i = uIdx + 1; i + 1 < parts.length; i += 2) {
+			const k = parts[i].toLowerCase(), v = parts[i + 1].toLowerCase();
+			if (k === 'ca') calendar = v;
+			else if (k === 'nu') numberingSystem = v;
+		}
+	}
+	return { raw, lang, region, script, calendar, numberingSystem };
+}
+function intlDefaultNu(parsed) {
+	if (parsed.numberingSystem && INTL_DIGITS[parsed.numberingSystem])
+		return parsed.numberingSystem;
+	if (parsed.lang === 'fa') return 'arabext';
+	if (parsed.lang === 'ar' && (!parsed.region || !/^(MA|DZ|TN|LY)$/.test(parsed.region)))
+		return 'arab';
+	return 'latn';
+}
+function intlTranslit(s, nu) {
+	const d = INTL_DIGITS[nu];
+	if (!d || nu === 'latn') return s;
+	let out = '';
+	for (let i = 0; i < s.length; i++) {
+		const c = s.charCodeAt(i);
+		out += (c >= 48 && c <= 57) ? d[c - 48] : s[i];
+	}
+	return out;
+}
+function intlGroup(s, sep = ',') {
+	return s.replace(/\B(?=(\d{3})+(?!\d))/g, sep);
+}
+function intlNumSeps(lang, nu) {
+	if (lang === 'fa') return nu === 'arabext' ? ['٬', '٫'] : [',', '.'];
+	if (lang === 'ar') return nu === 'arab' ? ['٬', '٫'] : [',', '.'];
+	if (lang === 'de' || lang === 'es' || lang === 'tr') return ['.', ','];
+	if (lang === 'fr' || lang === 'ru') return ['\u00a0', ','];
+	return [',', '.'];
+}
+
+/* Exact Gregorian <-> Persian (Solar Hijri / Jalali) via Julian Day Number */
+function _gregToJdn(gy, gm, gd) {
+	const a = Math.floor((14 - gm) / 12);
+	const y = gy + 4800 - a;
+	const m = gm + 12 * a - 3;
+	return gd + Math.floor((153 * m + 2) / 5) + 365 * y +
+		Math.floor(y / 4) - Math.floor(y / 100) + Math.floor(y / 400) - 32045;
+}
+function _jalaliBreaks(jy) {
+	const breaks = [-61, 9, 38, 199, 426, 686, 756, 818, 1111, 1181,
+		1210, 1635, 2060, 2097, 2192, 2262, 2324, 2394, 2456, 3178];
+	const gy = jy + 621;
+	let leapJ = -14, jp = breaks[0], jump = 0;
+	for (let i = 1; i < breaks.length; i++) {
+		const jm = breaks[i];
+		jump = jm - jp;
+		if (jy < jm) break;
+		leapJ += Math.floor(jump / 33) * 8 + Math.floor((jump % 33) / 4);
+		jp = jm;
+	}
+	let n = jy - jp;
+	leapJ += Math.floor(n / 33) * 8 + Math.floor(((n % 33) + 3) / 4);
+	if ((jump % 33) === 4 && jump - n === 4) leapJ++;
+	const leapG = Math.floor(gy / 4) - Math.floor((Math.floor(gy / 100) + 1) * 3 / 4) - 150;
+	const march = 20 + leapJ - leapG;
+	return { gy, march };
+}
+function _jalaliToJdn(jy, jm, jd) {
+	const { gy, march } = _jalaliBreaks(jy);
+	return _gregToJdn(gy, 3, march) + (jm - 1) * 31 - Math.floor(jm / 7) * (jm - 7) + jd - 1;
+}
+function _gregToJalali(gy, gm, gd) {
+	const jdn = _gregToJdn(gy, gm, gd);
+	let jy = gy - 621;
+	let { march } = _jalaliBreaks(jy);
+	let jdn1f = _gregToJdn(gy, 3, march);
+	let k = jdn - jdn1f;
+	if (k < 0) {
+		jy--;
+		march = _jalaliBreaks(jy).march;
+		jdn1f = _gregToJdn(gy - 1, 3, march);
+		k = jdn - jdn1f;
+	}
+	let jm, jd;
+	if (k <= 185) {
+		jm = 1 + Math.floor(k / 31);
+		jd = 1 + (k % 31);
+	} else {
+		k -= 186;
+		jm = 7 + Math.floor(k / 30);
+		jd = 1 + (k % 30);
+	}
+	return [jy, jm, jd];
+}
+function _tzOffsetMinutes(tz) {
+	if (!tz) return null;
+	if (tz in INTL_TZ_OFFSETS) return INTL_TZ_OFFSETS[tz];
+	let m = /^Etc\/GMT([+-])(\d+)$/i.exec(tz);
+	if (m) return (m[1] === '+' ? -1 : 1) * parseInt(m[2], 10) * 60;
+	m = /^([+-])(\d{2}):?(\d{2})$/.exec(tz);
+	if (m) return (m[1] === '+' ? 1 : -1) * (parseInt(m[2], 10) * 60 + parseInt(m[3], 10));
+	return null;
+}
 
 class IntlNumberFormat {
 	constructor(locales, o) {
-		this._l = intlLocale(locales);
+		this._p = intlParseLocale(locales);
+		this._l = this._p.raw;
 		this._o = Object.assign({}, o);
+		const reqNu = (this._o.numberingSystem || '').toLowerCase();
+		this._nu = INTL_DIGITS[reqNu] ? reqNu : intlDefaultNu(this._p);
 	}
-	format(v) {
-		const o = this._o;
+	_parts(v) {
+		const o = this._o, lang = this._p.lang, nu = this._nu;
+		const [gSep, dSep] = intlNumSeps(lang, nu);
 		let n = Number(v);
 		if (!isFinite(n))
-			return isNaN(n) ? 'NaN' : n < 0 ? '-∞' : '∞';
+			return [{ type: isNaN(n) ? 'nan' : 'infinity',
+				value: isNaN(n) ? 'NaN' : (n < 0 ? '-∞' : '∞') }];
+		const neg = n < 0 || Object.is(n, -0);
+		n = Math.abs(n);
 		if (o.style === 'percent')
 			n *= 100;
 		let suffix = '';
 		if (o.notation === 'compact') {
-			const a = Math.abs(n);
-			const u = a >= 1e12 ? [1e12, 'T'] : a >= 1e9 ? [1e9, 'B'] :
-				a >= 1e6 ? [1e6, 'M'] : a >= 1e3 ? [1e3, 'K'] : null;
-			if (u) {
-				n /= u[0];
-				suffix = u[1];
+			const units = lang === 'fa'
+				? [[1e12, ' تریلیون'], [1e9, ' میلیارد'], [1e6, ' میلیون'], [1e3, ' هزار']]
+				: [[1e12, 'T'], [1e9, 'B'], [1e6, 'M'], [1e3, 'K']];
+			for (const [lim, sym] of units) {
+				if (n >= lim) { n /= lim; suffix = sym; break; }
 			}
 		}
 		const cur = o.style === 'currency';
 		let min = o.minimumFractionDigits, max = o.maximumFractionDigits;
 		if (min === undefined)
-			min = cur ? 2 : 0;
+			min = cur ? (/^(IRR|IRT|JPY|KRW)$/.test(o.currency) ? 0 : 2) : 0;
 		if (max === undefined)
-			max = cur ? 2 : suffix ? (Math.abs(n) < 10 ? 1 : 0) :
-				o.style === 'percent' ? 0 : 3;
-		if (max < min)
-			max = min;
-		let s = Math.abs(n).toFixed(Math.min(20, Math.max(0, max)));
+			max = cur ? Math.max(min, /^(IRR|IRT|JPY|KRW)$/.test(o.currency) ? 0 : 2)
+				: suffix ? (n < 10 ? 1 : 0) : o.style === 'percent' ? 0 : 3;
+		if (max < min) max = min;
+		let s = n.toFixed(Math.min(20, Math.max(0, max)));
 		if (max > min && s.includes('.')) {
 			s = s.replace(/0+$/, '');
 			const d = s.split('.')[1] || '';
 			s = s.replace(/\.$/, '');
 			if (d.length < min)
-				s = (s.includes('.') ? s : s + '.') +
-					'0'.repeat(min - d.length);
+				s = (s.includes('.') ? s : s + '.') + '0'.repeat(min - d.length);
 		}
-		let [i, f] = s.split('.');
+		let [ip, fp] = s.split('.');
 		if (o.minimumIntegerDigits)
-			i = i.padStart(o.minimumIntegerDigits, '0');
-		if (o.useGrouping !== false)
-			i = intlGroup(i);
-		s = f ? i + '.' + f : i;
-		if (cur) {
-			const sym = { USD: '$', EUR: '€', GBP: '£', JPY: '¥',
-				CHF: 'CHF ' }[o.currency] ||
-				(o.currency ? o.currency + ' ' : '');
-			s = sym + s;
-		} else if (o.style === 'percent') {
-			s += '%';
-		} else if (o.style === 'unit' && o.unit) {
-			s += ' ' + o.unit;
+			ip = ip.padStart(o.minimumIntegerDigits, '0');
+		const parts = [];
+		if (neg) parts.push({ type: 'minusSign', value: '-' });
+		const curSyms = {
+			USD: '$', EUR: '€', GBP: '£', JPY: '¥', CNY: '¥', CHF: 'CHF\u00a0',
+			RUB: '₽', TRY: '₺', IRR: lang === 'fa' ? 'ریال' : 'IRR\u00a0',
+			IRT: lang === 'fa' ? 'تومان' : 'IRT\u00a0',
+			AED: lang === 'fa' || lang === 'ar' ? 'درهم' : 'AED\u00a0',
+			SAR: lang === 'fa' || lang === 'ar' ? 'ریال' : 'SAR\u00a0',
+		};
+		const curSym = cur ? (curSyms[o.currency] || (o.currency ? o.currency + '\u00a0' : '')) : '';
+		const curAfter = cur && (lang === 'fa' || lang === 'ar' || lang === 'de' || lang === 'fr' || lang === 'ru');
+		if (cur && !curAfter)
+			parts.push({ type: 'currency', value: curSym });
+		const grouped = o.useGrouping !== false ? intlGroup(ip, gSep) : ip;
+		const segs = grouped.split(gSep);
+		for (let i = 0; i < segs.length; i++) {
+			if (i) parts.push({ type: 'group', value: gSep });
+			parts.push({ type: 'integer', value: intlTranslit(segs[i], nu) });
 		}
-		return (n < 0 ? '-' : '') + s + suffix;
+		if (fp) {
+			parts.push({ type: 'decimal', value: dSep });
+			parts.push({ type: 'fraction', value: intlTranslit(fp, nu) });
+		}
+		if (suffix) parts.push({ type: 'compact', value: suffix });
+		if (cur && curAfter) {
+			parts.push({ type: 'literal', value: '\u00a0' });
+			parts.push({ type: 'currency', value: curSym.trim() });
+		} else if (o.style === 'percent') {
+			parts.push({ type: 'percentSign', value: lang === 'fa' || lang === 'ar' ? '٪' : '%' });
+		} else if (o.style === 'unit' && o.unit) {
+			parts.push({ type: 'literal', value: ' ' });
+			parts.push({ type: 'unit', value: o.unit });
+		}
+		return parts;
 	}
-	formatToParts(v) {
-		return [{ type: 'literal', value: this.format(v) }];
-	}
+	format(v) { return this._parts(v).map((p) => p.value).join(''); }
+	formatToParts(v) { return this._parts(v); }
 	resolvedOptions() {
-		return Object.assign({ locale: this._l, numberingSystem: 'latn',
+		return Object.assign({ locale: this._l, numberingSystem: this._nu,
 			style: 'decimal', minimumFractionDigits: 0,
 			maximumFractionDigits: 3, useGrouping: true }, this._o);
 	}
@@ -11160,26 +11892,43 @@ class IntlNumberFormat {
 
 const intlTZ = () => {
 	const m = -new Date().getTimezoneOffset();
-	if (!m)
-		return 'UTC';
+	if (!m) return 'UTC';
+	if (m === 210) return 'Asia/Tehran';
 	const a = Math.abs(m);
-	/* Etc/GMT signs are the other way round */
 	return a % 60 ? 'UTC' : 'Etc/GMT' + (m < 0 ? '+' : '-') + a / 60;
 };
 
 class IntlDateTimeFormat {
 	constructor(locales, o) {
-		this._l = intlLocale(locales);
+		this._p = intlParseLocale(locales);
+		this._l = this._p.raw;
 		this._o = Object.assign({}, o);
+		const reqCal = (this._o.calendar || this._p.calendar || '').toLowerCase();
+		this._cal = (reqCal === 'persian' || reqCal === 'gregory' || reqCal === 'iso8601')
+			? reqCal : (this._p.lang === 'fa' ? 'persian' : 'gregory');
+		const reqNu = (this._o.numberingSystem || '').toLowerCase();
+		this._nu = INTL_DIGITS[reqNu] ? reqNu : intlDefaultNu(this._p);
 	}
 	_parts(d) {
-		const o = this._o;
-		const t = d === undefined ? new Date() : new Date(d);
-		if (isNaN(t))
+		const o = this._o, lang = this._p.lang, cal = this._cal, nu = this._nu;
+		const orig = d === undefined ? new Date() : new Date(d);
+		if (isNaN(orig))
 			throw new RangeError('Invalid time value');
-		const utc = o.timeZone === 'UTC' || o.timeZone === 'GMT';
-		const G = (k) => t[(utc ? 'getUTC' : 'get') + k]();
-		const p2 = (n) => String(n).padStart(2, '0');
+		const tzOff = _tzOffsetMinutes(o.timeZone);
+		let gy, gm, gd, wdIdx, hr24, miVal, seVal;
+		if (tzOff !== null) {
+			const adj = new Date(orig.getTime() + tzOff * 60000);
+			gy = adj.getUTCFullYear(); gm = adj.getUTCMonth() + 1; gd = adj.getUTCDate();
+			wdIdx = adj.getUTCDay(); hr24 = adj.getUTCHours(); miVal = adj.getUTCMinutes(); seVal = adj.getUTCSeconds();
+		} else {
+			gy = orig.getFullYear(); gm = orig.getMonth() + 1; gd = orig.getDate();
+			wdIdx = orig.getDay(); hr24 = orig.getHours(); miVal = orig.getMinutes(); seVal = orig.getSeconds();
+		}
+		let yrVal = gy, moVal = gm, dyVal = gd;
+		if (cal === 'persian')
+			[yrVal, moVal, dyVal] = _gregToJalali(gy, gm, gd);
+		const tr = (s) => intlTranslit(String(s), nu);
+		const p2 = (n) => tr(String(n).padStart(2, '0'));
 		const some = ['weekday', 'year', 'month', 'day', 'hour', 'minute',
 			'second', 'dateStyle', 'timeStyle'].some((k) => k in o);
 		const ds = o.dateStyle, ts = o.timeStyle;
@@ -11192,75 +11941,91 @@ class IntlDateTimeFormat {
 			o.year || (!some ? 'numeric' : null);
 		const day = ds ? 'numeric' : o.day || (!some ? 'numeric' : null);
 		const word = mon === 'long' || mon === 'short' || mon === 'narrow';
-		const M = () => mon === 'long' ? INTL_MONTHS[G('Month')] :
-			mon === 'short' ? INTL_MONTHS[G('Month')].slice(0, 3) :
-			mon === 'narrow' ? INTL_MONTHS[G('Month')][0] :
-			mon === '2-digit' ? p2(G('Month') + 1) :
-			String(G('Month') + 1);
-		const Y = () => yr === '2-digit' ? p2(G('FullYear') % 100) :
-			String(G('FullYear'));
-		const D = () => day === '2-digit' ? p2(G('Date')) : String(G('Date'));
-		if (wd)
-			out.push({ type: 'weekday', value: wd === 'long' ?
-				INTL_DAYS[G('Day')] : INTL_DAYS[G('Day')].slice(0,
-				wd === 'narrow' ? 1 : 3) });
+		const months = cal === 'persian'
+			? (INTL_MONTHS_PERSIAN[lang] || INTL_MONTHS_PERSIAN.en)
+			: (INTL_MONTHS_GREG[lang] || INTL_MONTHS_GREG.en);
+		const days = INTL_DAYS_LOC[lang] || INTL_DAYS_LOC.en;
+		const mName = months[moVal - 1] || '';
+		const M = () => mon === 'long' ? mName :
+			mon === 'short' ? (lang === 'fa' || lang === 'ar' ? mName : mName.slice(0, 3)) :
+			mon === 'narrow' ? mName[0] :
+			mon === '2-digit' ? p2(moVal) : tr(moVal);
+		const Y = () => yr === '2-digit' ? p2(yrVal % 100) : tr(yrVal);
+		const D = () => day === '2-digit' ? p2(dyVal) : tr(dyVal);
+		if (wd) {
+			const dn = days[wdIdx] || '';
+			out.push({ type: 'weekday', value: wd === 'long' ? dn :
+				(lang === 'fa' || lang === 'ar' ? dn : dn.slice(0, wd === 'narrow' ? 1 : 3)) });
+		}
 		const date = [];
 		if (word) {
-			if (mon)
-				date.push({ type: 'month', value: M() });
-			if (day)
-				date.push({ type: 'literal', value: ' ' },
-					{ type: 'day', value: D() });
-			if (yr)
-				date.push({ type: 'literal', value: day ? ', ' : ' ' },
-					{ type: 'year', value: Y() });
+			if (lang === 'fa' || lang === 'ar' || lang === 'de' || lang === 'fr' || lang === 'es' || lang === 'ru' || lang === 'tr') {
+				if (day) date.push({ type: 'day', value: D() });
+				if (mon) {
+					if (date.length) date.push({ type: 'literal', value: ' ' });
+					date.push({ type: 'month', value: M() });
+				}
+				if (yr) {
+					if (date.length) date.push({ type: 'literal', value: ' ' });
+					date.push({ type: 'year', value: Y() });
+				}
+			} else {
+				if (mon) date.push({ type: 'month', value: M() });
+				if (day) date.push({ type: 'literal', value: ' ' }, { type: 'day', value: D() });
+				if (yr) date.push({ type: 'literal', value: day ? ', ' : ' ' }, { type: 'year', value: Y() });
+			}
 		} else {
-			for (const [k, v] of [['month', mon && M()], ['day', day && D()],
-			    ['year', yr && Y()]])
+			const order = cal === 'persian' || lang === 'fa'
+				? [['year', yr && Y()], ['month', mon && M()], ['day', day && D()]]
+				: (lang === 'de' || lang === 'fr' || lang === 'es' || lang === 'ru' || lang === 'tr' || lang === 'ar')
+				? [['day', day && D()], ['month', mon && M()], ['year', yr && Y()]]
+				: [['month', mon && M()], ['day', day && D()], ['year', yr && Y()]];
+			const sep = (lang === 'de' || lang === 'ru' || lang === 'tr') ? '.' : '/';
+			for (const [k, v] of order) {
 				if (v) {
-					if (date.length)
-						date.push({ type: 'literal', value: '/' });
+					if (date.length) date.push({ type: 'literal', value: sep });
 					date.push({ type: k, value: v });
 				}
+			}
 		}
 		if (date.length) {
-			if (out.length)
-				out.push({ type: 'literal', value: ', ' });
+			if (out.length) out.push({ type: 'literal', value: lang === 'fa' || lang === 'ar' ? '، ' : ', ' });
 			out.push(...date);
 		}
 		const hr = ts ? 'numeric' : o.hour, mi = ts ? '2-digit' : o.minute;
 		const se = ts ? (ts === 'short' ? null : '2-digit') : o.second;
 		if (hr || mi || se) {
 			const h12 = o.hour12 !== undefined ? o.hour12 :
-				o.hourCycle ? /^h1/.test(o.hourCycle) : true;
-			let h = G('Hours');
+				o.hourCycle ? /^h1/.test(o.hourCycle) : (lang === 'en');
+			let h = hr24;
 			const pm = h >= 12;
-			if (out.length)
-				out.push({ type: 'literal', value: ', ' });
-			if (h12)
-				h = h % 12 || 12;
+			if (out.length) out.push({ type: 'literal', value: lang === 'fa' || lang === 'ar' ? '، ' : ', ' });
+			if (h12) h = h % 12 || 12;
 			const time = [];
-			if (hr)
-				time.push({ type: 'hour', value: hr === '2-digit' || !h12 ?
-					p2(h) : String(h) });
-			if (mi)
-				time.push({ type: 'minute', value: p2(G('Minutes')) });
-			if (se)
-				time.push({ type: 'second', value: p2(G('Seconds')) });
+			if (hr) time.push({ type: 'hour', value: hr === '2-digit' || !h12 ? p2(h) : tr(h) });
+			if (mi) time.push({ type: 'minute', value: p2(miVal) });
+			if (se) time.push({ type: 'second', value: p2(seVal) });
 			time.forEach((x, i) => {
-				if (i)
-					out.push({ type: 'literal', value: ':' });
+				if (i) out.push({ type: 'literal', value: ':' });
 				out.push(x);
 			});
-			if (h12 && hr)
-				out.push({ type: 'literal', value: ' ' },
-					{ type: 'dayPeriod', value: pm ? 'PM' : 'AM' });
-			if (o.timeZoneName)
-				out.push({ type: 'literal', value: ' ' },
-					{ type: 'timeZoneName', value: utc ? 'UTC' :
-					'GMT' + (t.getTimezoneOffset() ? (t.getTimezoneOffset() <
-					0 ? '+' : '-') + Math.abs(t.getTimezoneOffset()) /
-					60 : '') });
+			if (h12 && hr) {
+				const dp = lang === 'fa' ? (pm ? 'بعدازظهر' : 'قبل‌ازظهر')
+					: lang === 'ar' ? (pm ? 'م' : 'ص') : (pm ? 'PM' : 'AM');
+				out.push({ type: 'literal', value: ' ' }, { type: 'dayPeriod', value: dp });
+			}
+			if (o.timeZoneName) {
+				const effOff = tzOff !== null ? tzOff : -orig.getTimezoneOffset();
+				let tzLabel = 'UTC';
+				if (effOff !== 0) {
+					const sign = effOff > 0 ? '+' : '-';
+					const a = Math.abs(effOff);
+					const hh = String(Math.floor(a / 60)).padStart(2, '0');
+					const mm = String(a % 60).padStart(2, '0');
+					tzLabel = 'GMT' + sign + hh + (a % 60 ? ':' + mm : '');
+				}
+				out.push({ type: 'literal', value: ' ' }, { type: 'timeZoneName', value: tzLabel });
+			}
 		}
 		return out;
 	}
@@ -11268,22 +12033,43 @@ class IntlDateTimeFormat {
 	formatToParts(d) { return this._parts(d); }
 	formatRange(a, b) { return this.format(a) + ' – ' + this.format(b); }
 	resolvedOptions() {
-		return Object.assign({ locale: this._l, calendar: 'gregory',
-			numberingSystem: 'latn', timeZone: this._o.timeZone ||
+		return Object.assign({ locale: this._l, calendar: this._cal,
+			numberingSystem: this._nu, timeZone: this._o.timeZone ||
 			intlTZ() }, this._o);
 	}
 	static supportedLocalesOf(l) { return [].concat(l || []); }
 }
 
+const _FA_ORDER = 'آابپتثجچحخدذرزژسشصضطظعغفقکگلمنوهی';
+const _FA_MAP = new Map();
+for (let i = 0; i < _FA_ORDER.length; i++) _FA_MAP.set(_FA_ORDER[i], i + 1);
+_FA_MAP.set('أ', 2); _FA_MAP.set('إ', 2); _FA_MAP.set('ا', 2);
+_FA_MAP.set('ك', _FA_MAP.get('ک')); _FA_MAP.set('ي', _FA_MAP.get('ی'));
+_FA_MAP.set('ئ', _FA_MAP.get('ی')); _FA_MAP.set('ة', _FA_MAP.get('ه'));
+_FA_MAP.set('ؤ', _FA_MAP.get('و'));
+
 class IntlCollator {
 	constructor(locales, o) {
-		this._l = intlLocale(locales);
+		this._p = intlParseLocale(locales);
+		this._l = this._p.raw;
 		this._o = Object.assign({}, o);
-		/* letters first, without their accents and their case, then
-		 * the accents, then lower case before upper case */
+		const isFa = this._p.lang === 'fa';
 		const base = (x) => x.normalize('NFD').replace(/\p{M}/gu, '')
 			.toLowerCase();
-		const cmp = (x, y) => x < y ? -1 : x > y ? 1 : 0;
+		const cmp = (x, y) => {
+			if (isFa) {
+				const n = Math.min(x.length, y.length);
+				for (let i = 0; i < n; i++) {
+					if (x[i] === y[i]) continue;
+					const a = _FA_MAP.get(x[i]), b = _FA_MAP.get(y[i]);
+					if (a && b && a !== b) return a < b ? -1 : 1;
+					if (a && b) continue;
+					return x[i] < y[i] ? -1 : 1;
+				}
+				return x.length < y.length ? -1 : x.length > y.length ? 1 : 0;
+			}
+			return x < y ? -1 : x > y ? 1 : 0;
+		};
 		const text = (x, y) => {
 			const s = this._o.sensitivity;
 			return cmp(base(x), base(y)) || (s === 'base' ? 0 :
@@ -11300,8 +12086,7 @@ class IntlCollator {
 				const c = /^\d/.test(ra[i]) && /^\d/.test(rb[i]) ?
 					Math.sign(Number(ra[i]) - Number(rb[i])) :
 					text(ra[i], rb[i]);
-				if (c)
-					return c;
+				if (c) return c;
 			}
 			return Math.sign(ra.length - rb.length);
 		};
@@ -11315,14 +12100,35 @@ class IntlCollator {
 
 class IntlPluralRules {
 	constructor(locales, o) {
-		this._l = intlLocale(locales);
+		this._p = intlParseLocale(locales);
+		this._l = this._p.raw;
 		this._o = Object.assign({}, o);
 	}
 	select(n) {
+		n = Math.abs(Number(n));
+		const lang = this._p.lang;
 		if (this._o.type === 'ordinal') {
+			if (lang === 'fa' || lang === 'ar' || lang === 'de' || lang === 'fr' || lang === 'tr')
+				return 'other';
 			const a = n % 10, b = n % 100;
 			return a === 1 && b !== 11 ? 'one' : a === 2 && b !== 12 ?
 				'two' : a === 3 && b !== 13 ? 'few' : 'other';
+		}
+		if (lang === 'fa' || lang === 'fr') return (n === 0 || n === 1) ? 'one' : 'other';
+		if (lang === 'ar') {
+			if (n === 0) return 'zero';
+			if (n === 1) return 'one';
+			if (n === 2) return 'two';
+			const m = n % 100;
+			if (m >= 3 && m <= 10) return 'few';
+			if (m >= 11 && m <= 99) return 'many';
+			return 'other';
+		}
+		if (lang === 'ru') {
+			const m10 = n % 10, m100 = n % 100;
+			if (m10 === 1 && m100 !== 11) return 'one';
+			if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return 'few';
+			return 'many';
 		}
 		return n === 1 ? 'one' : 'other';
 	}
@@ -11332,41 +12138,85 @@ class IntlPluralRules {
 	static supportedLocalesOf(l) { return [].concat(l || []); }
 }
 
+const INTL_RTF_LOC = {
+	fa: { second: 'ثانیه', minute: 'دقیقه', hour: 'ساعت', day: 'روز',
+		week: 'هفته', month: 'ماه', quarter: 'فصل', year: 'سال',
+		today: 'امروز', yesterday: 'دیروز', tomorrow: 'فردا',
+		past: (n, u) => n + ' ' + u + ' پیش', future: (n, u) => n + ' ' + u + ' بعد' },
+	ar: { second: 'ثانية', minute: 'دقيقة', hour: 'ساعة', day: 'يوم',
+		week: 'أسبوع', month: 'شهر', quarter: 'ربع سنة', year: 'سنة',
+		today: 'اليوم', yesterday: 'أمس', tomorrow: 'غدًا',
+		past: (n, u) => 'قبل ' + n + ' ' + u, future: (n, u) => 'خلال ' + n + ' ' + u },
+	de: { second: 'Sekunde', minute: 'Minute', hour: 'Stunde', day: 'Tag',
+		week: 'Woche', month: 'Monat', quarter: 'Quartal', year: 'Jahr',
+		today: 'heute', yesterday: 'gestern', tomorrow: 'morgen',
+		past: (n, u) => 'vor ' + n + ' ' + u, future: (n, u) => 'in ' + n + ' ' + u },
+	fr: { second: 'seconde', minute: 'minute', hour: 'heure', day: 'jour',
+		week: 'semaine', month: 'mois', quarter: 'trimestre', year: 'an',
+		today: "aujourd'hui", yesterday: 'hier', tomorrow: 'demain',
+		past: (n, u) => 'il y a ' + n + ' ' + u, future: (n, u) => 'dans ' + n + ' ' + u },
+};
+
 class IntlRelativeTimeFormat {
 	constructor(locales, o) {
-		this._l = intlLocale(locales);
+		this._p = intlParseLocale(locales);
+		this._l = this._p.raw;
 		this._o = Object.assign({}, o);
+		this._nu = intlDefaultNu(this._p);
 	}
 	format(v, unit) {
 		const u = String(unit).replace(/s$/, ''), a = Math.abs(v);
+		const loc = INTL_RTF_LOC[this._p.lang];
+		const past = v < 0 || Object.is(v, -0);
+		if (loc) {
+			if (this._o.numeric === 'auto' && u === 'day' && a <= 1)
+				return v === 0 ? loc.today : past ? loc.yesterday : loc.tomorrow;
+			const num = intlTranslit(intlGroup(String(a), intlNumSeps(this._p.lang, this._nu)[0]), this._nu);
+			const uname = loc[u] || u;
+			return past ? loc.past(num, uname) : loc.future(num, uname);
+		}
 		if (this._o.numeric === 'auto' && u === 'day' && a <= 1)
-			return v === 0 ? 'today' : v < 0 ? 'yesterday' : 'tomorrow';
+			return v === 0 ? 'today' : past ? 'yesterday' : 'tomorrow';
 		const s = intlGroup(String(a)) + ' ' + u + (a === 1 ? '' : 's');
-		return v < 0 || Object.is(v, -0) ? s + ' ago' : 'in ' + s;
+		return past ? s + ' ago' : 'in ' + s;
 	}
 	formatToParts(v, unit) {
 		return [{ type: 'literal', value: this.format(v, unit) }];
 	}
 	resolvedOptions() {
 		return Object.assign({ locale: this._l, style: 'long',
-			numeric: 'always', numberingSystem: 'latn' }, this._o);
+			numeric: 'always', numberingSystem: this._nu }, this._o);
 	}
 	static supportedLocalesOf(l) { return [].concat(l || []); }
 }
 
+const INTL_LIST_WORDS = {
+	en: ['and', 'or', ', '],
+	fa: ['و', 'یا', '، '],
+	ar: ['و', 'أو', '، '],
+	de: ['und', 'oder', ', '],
+	fr: ['et', 'ou', ', '],
+	es: ['y', 'o', ', '],
+	ru: ['и', 'или', ', '],
+	tr: ['ve', 'veya', ', '],
+};
+
 class IntlListFormat {
 	constructor(locales, o) {
-		this._l = intlLocale(locales);
+		this._p = intlParseLocale(locales);
+		this._l = this._p.raw;
 		this._o = Object.assign({}, o);
 	}
 	format(list) {
 		const a = [...list].map(String);
-		const w = this._o.type === 'disjunction' ? 'or' : 'and';
+		const [andW, orW, sep] = INTL_LIST_WORDS[this._p.lang] || INTL_LIST_WORDS.en;
+		const w = this._o.type === 'disjunction' ? orW : andW;
 		if (this._o.type === 'unit')
-			return a.join(', ');
+			return a.join(sep);
 		if (a.length < 3)
 			return a.join(' ' + w + ' ');
-		return a.slice(0, -1).join(', ') + ', ' + w + ' ' + a[a.length - 1];
+		const tail = (this._p.lang === 'en' ? ', ' : ' ') + w + ' ';
+		return a.slice(0, -1).join(sep) + tail + a[a.length - 1];
 	}
 	formatToParts(list) {
 		return [{ type: 'literal', value: this.format(list) }];
@@ -11386,7 +12236,7 @@ class IntlSegmenter {
 	segment(str) {
 		const s = String(str), gr = this._o.granularity, out = [];
 		const re = gr === 'word' ? /[\p{L}\p{N}_'’]+|\s+|[^\p{L}\p{N}_\s]/gu :
-			gr === 'sentence' ? /[^.!?]+[.!?]*\s*/g :
+			gr === 'sentence' ? /[^.!?؟]+[.!?؟]*\s*/g :
 			/\P{M}\p{M}*/gu;
 		let m;
 		while ((m = re.exec(s)))
@@ -11403,12 +12253,25 @@ class IntlSegmenter {
 	static supportedLocalesOf(l) { return [].concat(l || []); }
 }
 
+const INTL_LANG_NAMES = {
+	en: { en: 'English', fa: 'Persian', ar: 'Arabic', de: 'German', fr: 'French', es: 'Spanish', ru: 'Russian', tr: 'Turkish' },
+	fa: { en: 'انگلیسی', fa: 'فارسی', ar: 'عربی', de: 'آلمانی', fr: 'فرانسوی', es: 'اسپانیایی', ru: 'روسی', tr: 'ترکی' },
+};
 class IntlDisplayNames {
 	constructor(locales, o) {
-		this._l = intlLocale(locales);
+		this._p = intlParseLocale(locales);
+		this._l = this._p.raw;
 		this._o = Object.assign({}, o);
 	}
-	of(code) { return String(code); }
+	of(code) {
+		const c = String(code);
+		if (this._o.type === 'language') {
+			const tbl = INTL_LANG_NAMES[this._p.lang] || INTL_LANG_NAMES.en;
+			const base = c.split(/[-_]/)[0].toLowerCase();
+			if (tbl[base]) return tbl[base];
+		}
+		return c;
+	}
 	resolvedOptions() {
 		return Object.assign({ locale: this._l }, this._o);
 	}
@@ -11417,11 +12280,12 @@ class IntlDisplayNames {
 
 class IntlLocale {
 	constructor(tag, o) {
-		const t = String(tag).split('-');
-		this.language = (o && o.language) || t[0].toLowerCase();
-		this.region = (o && o.region) || (t.find((x, i) => i &&
-			/^([A-Za-z]{2}|\d{3})$/.test(x)) || undefined);
-		this.script = t.find((x, i) => i && /^[A-Za-z]{4}$/.test(x));
+		const p = intlParseLocale(tag);
+		this.language = (o && o.language) || p.language || p.lang;
+		this.region = (o && o.region) || p.region;
+		this.script = (o && o.script) || p.script;
+		this.calendar = (o && o.calendar) || p.calendar;
+		this.numberingSystem = (o && o.numberingSystem) || p.numberingSystem;
 		this.baseName = [this.language, this.script, this.region]
 			.filter(Boolean).join('-');
 	}
@@ -11441,8 +12305,14 @@ if (typeof g.Intl === 'undefined') {
 		RelativeTimeFormat: IntlRelativeTimeFormat,
 		ListFormat: IntlListFormat, Segmenter: IntlSegmenter,
 		DisplayNames: IntlDisplayNames, Locale: IntlLocale,
-		getCanonicalLocales: (l) => [].concat(l || []),
-		supportedValuesOf: () => [],
+		getCanonicalLocales: (l) => [].concat(l || []).map(intlLocale),
+		supportedValuesOf: (k) => {
+			if (k === 'calendar') return ['gregory', 'iso8601', 'persian'];
+			if (k === 'numberingSystem') return ['arab', 'arabext', 'latn'];
+			if (k === 'timeZone') return Object.keys(INTL_TZ_OFFSETS);
+			if (k === 'currency') return ['AED', 'CHF', 'CNY', 'EUR', 'GBP', 'IRR', 'IRT', 'JPY', 'RUB', 'SAR', 'TRY', 'USD'];
+			return [];
+		},
 		[Symbol.toStringTag]: 'Intl',
 	}, writable: true, configurable: true });
 	/* the toLocale methods through it: the locale argument and the
@@ -14288,7 +15158,7 @@ const globals = {
 	sessionStorage: newStorage(false),
 	EventTarget, Event, CustomEvent, UIEvent, MouseEvent, PointerEvent,
 	WheelEvent, KeyboardEvent, FocusEvent, InputEvent, SubmitEvent, ToggleEvent,
-	ProgressEvent, AnimationEvent, TransitionEvent, ErrorEvent, CloseEvent,
+	ProgressEvent, AnimationEvent, TransitionEvent, ErrorEvent, CloseEvent, StorageEvent,
 	PopStateEvent, HashChangeEvent,
 	PromiseRejectionEvent, MessageEvent, Node, CharacterData, Text, CDATASection, Comment,
 	ProcessingInstruction,
@@ -14311,7 +15181,8 @@ const globals = {
 	ReadableStream, ByteLengthQueuingStrategy, CountQueuingStrategy, WebSocket, Worker,
 	Response, fetch, XMLHttpRequest, XMLHttpRequestEventTarget,
 	XMLHttpRequestUpload, AbortController, AbortSignal,
-	Storage, MutationObserver, MutationRecord, IntersectionObserver,
+	Storage, ServiceWorker, ServiceWorkerRegistration, ServiceWorkerContainer,
+	MutationObserver, MutationRecord, IntersectionObserver,
 	IntersectionObserverEntry, ResizeObserver, ResizeObserverEntry,
 	PerformanceObserver, Window, Navigator, Screen, Location, History,
 	btoa, atob, getComputedStyle, matchMedia,
@@ -14453,6 +15324,7 @@ function nativeLook() {
 if (api.worker) {
 	class WorkerGlobalScope extends EventTarget {}
 	class DedicatedWorkerGlobalScope extends WorkerGlobalScope {}
+	class ServiceWorkerGlobalScope extends WorkerGlobalScope {}
 	class WorkerLocation {}
 	const u = new URL(href);
 	const wloc = Object.create(WorkerLocation.prototype);
@@ -14462,16 +15334,8 @@ if (api.worker) {
 	Object.defineProperty(wloc, 'toString', { value: () => u.href });
 	const w = {
 		self: g, location: wloc, name: '', WorkerGlobalScope,
-		DedicatedWorkerGlobalScope, WorkerLocation,
+		WorkerLocation,
 		WorkerNavigator: Navigator,
-		postMessage: (data, transfer) => {
-			const xfer = unwrapTransfer(transfer);
-			const portMap = new Map();
-			const pids = extractTransferPorts(xfer, true, portMap);
-			const payload = encodeTransferData(data, portMap);
-			api.workerPost(0, payload, pids);
-		},
-		close: () => api.workerStop(0),
 		importScripts: (...urls) => {
 			/* script.c runs them: their text stays there */
 			for (const s of urls) {
@@ -14482,6 +15346,177 @@ if (api.worker) {
 			}
 		},
 	};
+	if (!api.serviceWorker) {
+		w.DedicatedWorkerGlobalScope = DedicatedWorkerGlobalScope;
+		w.postMessage = (data, transfer) => {
+			const xfer = unwrapTransfer(transfer);
+			const portMap = new Map();
+			const pids = extractTransferPorts(xfer, true, portMap);
+			const payload = encodeTransferData(data, portMap);
+			api.workerPost(0, payload, pids);
+		};
+		w.close = () => api.workerStop(0);
+	}
+	if (api.serviceWorker) {
+		w.ServiceWorkerGlobalScope = ServiceWorkerGlobalScope;
+		w.ExtendableEvent = ExtendableEvent;
+		w.FetchEvent = FetchEvent;
+		w.ExtendableMessageEvent = ExtendableMessageEvent;
+		let _swClientUrl = api.swClientUrl || api.swScope || (u.origin + '/');
+		let _swClientId = 'client-1';
+		let _swSkipped = false;
+		class Client {
+			constructor(id, url) {
+				this.id = id;
+				this.url = url;
+				this.type = 'window';
+				this.frameType = 'top-level';
+			}
+			postMessage(data, transfer) {
+				const xfer = unwrapTransfer(transfer);
+				const portMap = new Map();
+				const pids = extractTransferPorts(xfer, true, portMap);
+				const payload = encodeTransferData({ __tgs_sw: 'sw_msg', data }, portMap);
+				api.workerPost(0, payload, pids);
+			}
+		}
+		class WindowClient extends Client {
+			constructor(id, url) {
+				super(id, url);
+				this.visibilityState = 'visible';
+				this.focused = true;
+			}
+			focus() { return Promise.resolve(this); }
+			navigate(url) { return Promise.resolve(this); }
+		}
+		class Clients {
+			get(id) {
+				return Promise.resolve(String(id) === _swClientId
+					? new WindowClient(_swClientId, _swClientUrl) : undefined);
+			}
+			matchAll() {
+				return Promise.resolve([new WindowClient(_swClientId, _swClientUrl)]);
+			}
+			claim() {
+				api.workerPost(0, encodeTransferData({ __tgs_sw: 'claim' }, null), []);
+				return Promise.resolve();
+			}
+			openWindow() { return Promise.resolve(null); }
+		}
+		const swClients = new Clients();
+		const swReg = {
+			scope: api.swScope || _swDefaultScope(href),
+			active: { scriptURL: href, state: 'activated' },
+			installing: null,
+			waiting: null,
+			updateViaCache: 'imports',
+			update: () => Promise.resolve(),
+			unregister: () => {
+				api.workerPost(0, encodeTransferData({ __tgs_sw: 'unregister' }, null), []);
+				return Promise.resolve(true);
+			},
+		};
+		w.Client = Client;
+		w.WindowClient = WindowClient;
+		w.Clients = Clients;
+		w.clients = swClients;
+		w.registration = swReg;
+		w.skipWaiting = () => { _swSkipped = true; return Promise.resolve(); };
+		_swWorkerDispatch = (msg, ports) => {
+			if (!msg || typeof msg !== 'object' || !msg.__tgs_sw) {
+				dispatch(g, new ExtendableMessageEvent('message', {
+					data: msg, origin: u.origin, ports,
+				}));
+				return;
+			}
+			if (msg.__tgs_sw === 'lifecycle') {
+				if (msg.clientUrl) _swClientUrl = msg.clientUrl;
+				const ev = new ExtendableEvent(msg.phase);
+				try {
+					dispatch(g, ev);
+				} catch (e) {
+					report(e);
+				}
+				Promise.all(ev._promises).then(() => {
+					api.workerPost(0, encodeTransferData({
+						__tgs_sw: 'lifecycle_done', id: msg.id, ok: true, skipped: _swSkipped,
+					}, null), []);
+				}, (err) => {
+					report(err);
+					api.workerPost(0, encodeTransferData({
+						__tgs_sw: 'lifecycle_done', id: msg.id, ok: false,
+					}, null), []);
+				});
+				return;
+			}
+			if (msg.__tgs_sw === 'fetch') {
+				const init = {
+					method: msg.method || 'GET',
+					headers: msg.headers || [],
+					credentials: msg.credentials || 'same-origin',
+					mode: msg.mode || 'cors',
+				};
+				if (msg.body && msg.method !== 'GET' && msg.method !== 'HEAD')
+					init.body = msg.body;
+				const req = new Request(msg.url, init);
+				const ev = new FetchEvent('fetch', { request: req, clientId: msg.clientId || _swClientId });
+				try {
+					dispatch(g, ev);
+				} catch (e) {
+					report(e);
+				}
+				if (!ev._responded || !ev._responsePromise) {
+					api.workerPost(0, encodeTransferData({
+						__tgs_sw: 'fetch_res', id: msg.id, handled: false,
+					}, null), []);
+					return;
+				}
+				ev._responsePromise.then((resp) => {
+					if (!resp || typeof resp !== 'object') {
+						api.workerPost(0, encodeTransferData({
+							__tgs_sw: 'fetch_res', id: msg.id, handled: false,
+						}, null), []);
+						return;
+					}
+					const hdrs = [];
+					if (resp.headers && typeof resp.headers.forEach === 'function')
+						resp.headers.forEach((v, k) => hdrs.push([String(k), String(v)]));
+					const pBuf = typeof resp.arrayBuffer === 'function'
+						? resp.arrayBuffer() : Promise.resolve(new ArrayBuffer(0));
+					return Promise.resolve(pBuf).then((buf) => {
+						const ab = buf instanceof ArrayBuffer ? buf :
+							(ArrayBuffer.isView(buf)
+								? buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength)
+								: new ArrayBuffer(0));
+						api.workerPost(0, encodeTransferData({
+							__tgs_sw: 'fetch_res',
+							id: msg.id,
+							handled: true,
+							status: typeof resp.status === 'number' ? resp.status : 200,
+							statusText: resp.statusText || '',
+							headers: hdrs,
+							body: ab,
+							url: resp.url || msg.url,
+						}, null), []);
+					});
+				}).catch((err) => {
+					report(err);
+					api.workerPost(0, encodeTransferData({
+						__tgs_sw: 'fetch_res', id: msg.id, handled: false,
+					}, null), []);
+				});
+				return;
+			}
+			if (msg.__tgs_sw === 'client_msg') {
+				if (msg.clientUrl) _swClientUrl = msg.clientUrl;
+				if (msg.clientId) _swClientId = msg.clientId;
+				const src = new WindowClient(_swClientId, _swClientUrl);
+				dispatch(g, new ExtendableMessageEvent('message', {
+					data: msg.data, origin: msg.origin || u.origin, source: src, ports,
+				}));
+			}
+		};
+	}
 	for (const k of ['navigator', 'performance', 'console', 'crypto',
 		'CryptoKey',
 		'isSecureContext', 'crossOriginIsolated', 'origin',
@@ -14502,9 +15537,14 @@ if (api.worker) {
 	for (const k of Object.keys(w))
 		Object.defineProperty(g, k, { value: w[k], writable: true,
 			configurable: true, enumerable: false });
-	handlerProps(g, ['message', 'error', 'messageerror',
-		'unhandledrejection', 'rejectionhandled']);
-	Object.setPrototypeOf(g, DedicatedWorkerGlobalScope.prototype);
+	handlerProps(g, api.serviceWorker
+		? ['install', 'activate', 'fetch', 'message', 'messageerror',
+			'error', 'unhandledrejection', 'rejectionhandled', 'push', 'sync']
+		: ['message', 'error', 'messageerror',
+			'unhandledrejection', 'rejectionhandled']);
+	Object.setPrototypeOf(g, api.serviceWorker
+		? ServiceWorkerGlobalScope.prototype
+		: DedicatedWorkerGlobalScope.prototype);
 	nativeLook();
 	g.EventSource = EventSource;
 	return;
@@ -14711,6 +15751,8 @@ function lockEval() {
 /* The document object: the wrapper C made for the document node */
 api.setDocument = function (d) {
 	document = d;
+	if (_swContainer)
+		_swContainer._hydrate();
 	if (!api.csp(3, null, null, true))
 		lockEval();
 	Object.defineProperty(g, 'document', { value: d, writable: false,

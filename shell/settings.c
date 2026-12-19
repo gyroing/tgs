@@ -23,6 +23,7 @@
 #endif
 #include <soie/soie.h>
 #include "net.h"
+#include "proxy.h"
 #include "settings.h"
 #include "cache.h"
 #include "pass.h"
@@ -36,7 +37,7 @@
 #endif
 #define N_(s) s
 
-static struct shell_settings set = { "", "", "", 1,
+static struct shell_settings set = { "", "", "", "", "", 1,
 	SHELL_COOKIES_NO_THIRD_PARTY, SHELL_COLORS_SYSTEM, 100, 1 };
 static int loaded;
 
@@ -97,6 +98,14 @@ static int put(struct shell_settings *t, const char *k, const char *v)
 	else if (!strcmp(k, "downloads") && (!*v || *v == '/') &&
 	    strlen(v) < sizeof(t->downloads))
 		strcpy(t->downloads, v);
+	else if (!strcmp(k, "proxy") && strlen(v) < sizeof(t->proxy)) {
+		struct proxy_cfg px;
+		if (*v && proxy_parse_url(v, &px) < 0)
+			return 0;
+		strcpy(t->proxy, v);
+	} else if (!strcmp(k, "no_proxy") && !strchr(v, '\n') &&
+	    !strchr(v, '\r') && strlen(v) < sizeof(t->no_proxy))
+		strcpy(t->no_proxy, v);
 	else if (!strcmp(k, "scripts") && (!strcmp(v, "0") ||
 	    !strcmp(v, "1")))
 		t->scripts = *v == '1';
@@ -121,6 +130,7 @@ static void apply(void)
 		SOIE_COOKIES_ALL : set.cookies == SHELL_COOKIES_NONE ?
 		SOIE_COOKIES_NONE : SOIE_COOKIES_NO_THIRD_PARTY);
 	net_blocking(set.block);
+	net_proxy_apply_settings(set.proxy, set.no_proxy);
 }
 
 static void load_file(void)
@@ -170,9 +180,10 @@ static int save_file(void)
 		return -1;
 	fprintf(f, "# Soie's settings, written by about:settings\n"
 		"home=%s\nsearch=%s\nscripts=%d\ncookies=%s\ncolors=%s\n"
-		"zoom=%d\nblock=%d\ndownloads=%s\n", set.home, set.search,
-		set.scripts, cookie_names[set.cookies],
-		color_names[set.colors], set.zoom, set.block, set.downloads);
+		"zoom=%d\nblock=%d\ndownloads=%s\nproxy=%s\nno_proxy=%s\n",
+		set.home, set.search, set.scripts, cookie_names[set.cookies],
+		color_names[set.colors], set.zoom, set.block, set.downloads,
+		set.proxy, set.no_proxy);
 	if (fclose(f) || rename(tmp, path)) {
 		remove(tmp);
 		return -1;
@@ -489,6 +500,7 @@ static const char *post_apply(const char *post, int *changed, int *ok)
 	if (clear_ck) {
 		soie_cookies_clear(0);
 		net_auth_clear(0);
+		net_tls_tickets_clear();
 		debug(1, "settings: cookies cleared");
 		*ok = 1;
 		return _("Cookies and session logins are cleared.");
@@ -539,6 +551,7 @@ static const char *post_apply(const char *post, int *changed, int *ok)
 	if (clear_all_data) {
 		soie_cookies_clear(0);
 		net_auth_clear(0);
+		net_tls_tickets_clear();
 		pass_clear();
 		cache_clear();
 		clear_sub_dir("caches");
@@ -552,6 +565,7 @@ static const char *post_apply(const char *post, int *changed, int *ok)
 	if (clear) {
 		soie_cookies_clear(0);
 		net_auth_clear(0);
+		net_tls_tickets_clear();
 		pass_clear();
 		debug(1, "settings: cookies and logins cleared");
 		*ok = 1;
@@ -560,7 +574,10 @@ static const char *post_apply(const char *post, int *changed, int *ok)
 	if (!save)
 		return NULL;
 	*changed = strcmp(t.home, set.home) || strcmp(t.search, set.search) ||
-		strcmp(t.downloads, set.downloads) || t.scripts != set.scripts ||
+		strcmp(t.downloads, set.downloads) ||
+		strcmp(t.proxy, set.proxy) ||
+		strcmp(t.no_proxy, set.no_proxy) ||
+		t.scripts != set.scripts ||
 		t.cookies != set.cookies || t.colors != set.colors ||
 		t.zoom != set.zoom || t.block != set.block;
 	set = t;
@@ -713,6 +730,30 @@ adds(&b, "<code>");
 addesc(&b, block);
 adds(&b, "</code></p>");
 field(&b, "downloads", _("Download folder"), set.downloads, "~/Downloads");
+adds(&b, "</section>");
+
+adds(&b, "<section><h2>");
+adds(&b, _("Network &amp; Proxy"));
+adds(&b, "</h2>");
+field(&b, "proxy", _("Proxy URL (socks5h://, socks5://, http://, or none)"),
+set.proxy, "socks5h://127.0.0.1:1080 or http://127.0.0.1:8080");
+field(&b, "no_proxy", _("Bypass proxy for (comma-separated hosts / CIDRs)"),
+set.no_proxy, "localhost,127.0.0.1,.local,192.168.0.0/16");
+{
+const char *epx = proxy_env_summary();
+adds(&b, "<p class=hint>");
+if (set.proxy[0]) {
+adds(&b, _("Using saved proxy setting (overrides environment)."));
+} else if (epx) {
+adds(&b, _("Leave blank to use environment proxy: "));
+adds(&b, "<code>");
+addesc(&b, epx);
+adds(&b, "</code>");
+} else {
+adds(&b, _("Leave blank to auto-detect ALL_PROXY / HTTPS_PROXY / HTTP_PROXY / NO_PROXY."));
+}
+adds(&b, "</p>");
+}
 adds(&b, "</section>");
 
 adds(&b, "<div class=save-bar><span class=hint>");

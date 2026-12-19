@@ -109,6 +109,16 @@ BROTLI_LIBS =
 BROTLI      =
 endif
 
+HAS_ZSTD := $(shell $(PKG_CONFIG) --exists libzstd && echo 1 || echo 0)
+ifeq ($(HAS_ZSTD),1)
+ZSTD_CFLAGS = $(shell $(PKG_CONFIG) --cflags libzstd)
+ZSTD_LIBS   = $(shell $(PKG_CONFIG) --libs libzstd)
+ZSTD        = -DSOIE_ZSTD $(ZSTD_CFLAGS)
+else
+ZSTD_LIBS =
+ZSTD      =
+endif
+
 LIB_OBJS = lib/dom.o lib/dump.o lib/encoding.o lib/tokenizer.o \
 	lib/treebuilder.o lib/csssyntax.o lib/selector.o lib/values.o \
 	lib/props.o lib/media.o lib/cascade.o lib/url.o lib/ua-css.o \
@@ -131,9 +141,9 @@ OCTANT_OBJS = liboctant/src/octant_common.o liboctant/src/octant_img.o \
 OCTANT_HEADERS = liboctant/include/octant_common.h liboctant/include/octant_img.h \
 	liboctant/include/octant_text.h liboctant/include/octant_edit.h
 
-SHELL_OBJS = shell/shell.o shell/net.o shell/ws.o shell/fetch.o shell/debug.o \
+SHELL_OBJS = shell/shell.o shell/net.o shell/proxy.o shell/h2.o shell/ws.o shell/fetch.o shell/debug.o \
 	shell/settings.o shell/auth.o shell/pass.o shell/cache.o
-SHELL_HEADERS = shell/shell.h shell/net.h shell/ws.h shell/fetch.h shell/debug.h \
+SHELL_HEADERS = shell/shell.h shell/net.h shell/proxy.h shell/h2.h shell/ws.h shell/fetch.h shell/debug.h \
 	shell/settings.h shell/auth.h shell/pass.h shell/cache.h
 
 # Extensions
@@ -261,7 +271,7 @@ lib/ua-css.c: lib/ua.css
 
 $(SHELL_OBJS): $(SHELL_HEADERS) $(HEADERS)
 $(SHELL_OBJS): override CPPFLAGS += $(shell $(PKG_CONFIG) --cflags $(SHELL_PKGS)) \
-	$(SHELL_EXTRA_CPPFLAGS) -DSOIE_EXT_DIR='"$(EXTDIR)"' $(BROTLI)
+	$(SHELL_EXTRA_CPPFLAGS) -DSOIE_EXT_DIR='"$(EXTDIR)"' $(BROTLI) $(ZSTD)
 
 browser/term_render.o: browser/term_render.c browser/term_render.h $(OCTANT_HEADERS) $(HEADERS)
 	$(CC) -std=c99 -O2 -Wall -Wextra -fPIC -Ilib $(OCTANT_CPPFLAGS) -c -o $@ $<
@@ -276,7 +286,7 @@ browser/tgs: browser/tgs.o browser/term_render.o browser/file_browser.o $(SHELL_
 	lib/libsoie.so.$(SOVERSION) liboctant/liboctant.a
 	$(CC) $(LDFLAGS) $(RPATH) -o $@ browser/tgs.o browser/term_render.o browser/file_browser.o $(SHELL_OBJS) \
 		lib/libsoie.so.$(SOVERSION) liboctant/liboctant.a \
-		$(LIBS) $(OCTANT_LIBS) $(shell $(PKG_CONFIG) --libs $(SHELL_PKGS)) $(BROTLI_LIBS) -lpthread
+		$(LIBS) $(OCTANT_LIBS) $(shell $(PKG_CONFIG) --libs $(SHELL_PKGS)) $(BROTLI_LIBS) $(ZSTD_LIBS) -lpthread
 
 tools/tgs-render.o: tools/tgs-render.c browser/term_render.h $(OCTANT_HEADERS) $(HEADERS)
 	$(CC) -std=c99 -O2 -Wall -Wextra -fPIC -Ilib -Ibrowser $(OCTANT_CPPFLAGS) -c -o $@ $<
@@ -380,10 +390,18 @@ tests/unit.o: $(HEADERS) $(INTERNAL)
 tests/test_liboctant: liboctant/tests/test_liboctant.c liboctant/liboctant.a
 	$(CC) -std=c99 -O2 -Wall -Wextra $(OCTANT_CPPFLAGS) $< liboctant/liboctant.a -o $@ $(OCTANT_LIBS)
 
+tests/test_platform: tests/test_platform.c $(SHELL_OBJS) lib/libsoie.so.$(SOVERSION)
+	$(CC) -std=c99 -O2 -Wall -Wextra -Ilib -Ishell $(shell $(PKG_CONFIG) --cflags $(SHELL_PKGS)) \
+		$(SHELL_EXTRA_CPPFLAGS) $(LDFLAGS) $(RPATH) $< $(SHELL_OBJS) \
+		lib/libsoie.so.$(SOVERSION) $(LIBS) $(shell $(PKG_CONFIG) --libs $(SHELL_PKGS)) $(BROTLI_LIBS) $(ZSTD_LIBS) -lpthread -o $@
+
 check: tests/unit tests/test_liboctant tools/tgs-render
 	./tests/unit
 	./tests/test_liboctant
 	./tools/tgs-render --cols 80 --rows 24 tests/paint/images.html > /dev/null
+	@if [ "$(NO_JS)" != "1" ] && [ -f ext/script.so ]; then \
+		$(MAKE) --no-print-directory tests/test_platform && ./tests/test_platform; \
+	fi
 
 install: all
 	mkdir -p $(DESTDIR)$(PREFIX)/lib $(DESTDIR)$(PREFIX)/include/soie $(DESTDIR)$(PREFIX)/bin
@@ -413,14 +431,14 @@ clean:
 		liboctant/src/*.o liboctant/liboctant.a \
 		shell/*.o browser/*.o browser/tgs \
 		tools/*.o tools/soie-render tools/tgs-render \
-		tests/*.o tests/unit tests/test_liboctant \
+		tests/*.o tests/unit tests/test_liboctant tests/test_platform \
 		ext/*.so ext/script/*.o ext/script/dom-js.c ext/script/dom-bc *.pc
 
 info:
 	@printf 'Platform : %s (%s) [termux=%s wsl=%s]\n' "$(UNAME_S)" "$(UNAME_M)" "$(IS_TERMUX)" "$(IS_WSL)"
 	@printf 'Compiler : %s (PREFIX=%s)\n' "$(CC)" "$(PREFIX)"
-	@printf 'Features : NO_JS=%s NO_TTF=%s HARFBUZZ=%s TLS=%s BROTLI=%s WEBP=%s FFMPEG=%s AUDIO=%s\n' \
-		"$(NO_JS)" "$(NO_TTF)" "$(HARFBUZZ)" "$(HAS_GNUTLS)" "$(HAS_BROTLI)" "$(HAS_WEBP)" "$(HAS_FFMPEG)" "$(AUDIO)"
+	@printf 'Features : NO_JS=%s NO_TTF=%s HARFBUZZ=%s TLS=%s BROTLI=%s ZSTD=%s WEBP=%s FFMPEG=%s AUDIO=%s\n' \
+		"$(NO_JS)" "$(NO_TTF)" "$(HARFBUZZ)" "$(HAS_GNUTLS)" "$(HAS_BROTLI)" "$(HAS_ZSTD)" "$(HAS_WEBP)" "$(HAS_FFMPEG)" "$(AUDIO)"
 	@printf 'QuickJS  : QUICKJS_SRC=%s QUICKJS=%s\n' "$(QUICKJS_SRC)" "$(QUICKJS)"
 	@printf 'WAMR     : NO_WASM=%s WAMR_LIB=%s\n' "$(NO_WASM)" "$(WAMR_LIB)"
 

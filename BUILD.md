@@ -18,9 +18,9 @@ or follow the platform-specific instructions below.
 ### Install Dependencies
 ```sh
 pkg update
-pkg install clang make pkg-config git python \
+pkg install clang make cmake pkg-config git python \
     freetype harfbuzz fribidi libpng libjpeg-turbo libwebp \
-    zlib libbrotli gnutls ffmpeg pulseaudio
+    zlib libbrotli zstd gnutls ffmpeg pulseaudio
 ```
 
 ### Build & Run
@@ -47,9 +47,9 @@ pulseaudio --start 2>/dev/null || true
 ### Install Dependencies
 ```sh
 sudo apt-get update
-sudo apt-get install -y build-essential pkg-config git python3 \
+sudo apt-get install -y build-essential cmake pkg-config git python3 \
     libfreetype-dev libharfbuzz-dev libfribidi-dev \
-    libpng-dev libjpeg-dev libwebp-dev zlib1g-dev libbrotli-dev libgnutls28-dev \
+    libpng-dev libjpeg-dev libwebp-dev zlib1g-dev libbrotli-dev libzstd-dev libgnutls28-dev \
     libavformat-dev libavcodec-dev libswscale-dev libswresample-dev libavutil-dev \
     libpulse-dev
 ```
@@ -71,9 +71,9 @@ TGS (Text Graphic Soie) runs natively inside **WSL2** (Ubuntu, Debian, or Alpine
 ### Option A: Ubuntu / Debian on WSL2
 ```sh
 sudo apt-get update
-sudo apt-get install -y build-essential pkg-config git python3 \
+sudo apt-get install -y build-essential cmake pkg-config git python3 \
     libfreetype-dev libharfbuzz-dev libfribidi-dev \
-    libpng-dev libjpeg-dev libwebp-dev zlib1g-dev libbrotli-dev libgnutls28-dev \
+    libpng-dev libjpeg-dev libwebp-dev zlib1g-dev libbrotli-dev libzstd-dev libgnutls28-dev \
     libavformat-dev libavcodec-dev libswscale-dev libswresample-dev libavutil-dev \
     libpulse-dev
 
@@ -94,9 +94,9 @@ Follow the [Alpine Linux (musl)](#4-linux--alpine-linux-musl-libc) section below
 ## 4. Linux — Alpine Linux (musl libc)
 
 ```sh
-apk add --no-cache build-base pkgconf git python3 \
+apk add --no-cache build-base cmake pkgconf git python3 \
     freetype-dev harfbuzz-dev fribidi-dev \
-    libpng-dev libjpeg-turbo-dev libwebp-dev zlib-dev brotli-dev gnutls-dev \
+    libpng-dev libjpeg-turbo-dev libwebp-dev zlib-dev brotli-dev zstd-dev gnutls-dev \
     ffmpeg-dev pulseaudio-dev
 
 make -j$(nproc)
@@ -108,9 +108,9 @@ make check
 ## 5. Linux — Fedora / RHEL / CentOS Stream
 
 ```sh
-sudo dnf install -y gcc make pkgconf-pkg-config git python3 \
+sudo dnf install -y gcc make cmake pkgconf-pkg-config git python3 \
     freetype-devel harfbuzz-devel fribidi-devel \
-    libpng-devel libjpeg-turbo-devel libwebp-devel zlib-devel brotli-devel gnutls-devel \
+    libpng-devel libjpeg-turbo-devel libwebp-devel zlib-devel brotli-devel libzstd-devel gnutls-devel \
     pulseaudio-libs-devel
 
 # Optional for video/audio (ext/media.so): enable RPM Fusion or install ffmpeg-free-devel
@@ -125,9 +125,9 @@ make check
 ## 6. Linux — Arch / Manjaro
 
 ```sh
-sudo pacman -Syu --needed base-devel pkgconf git python \
+sudo pacman -Syu --needed base-devel cmake pkgconf git python \
     freetype2 harfbuzz fribidi libpng libjpeg-turbo libwebp \
-    zlib brotli gnutls ffmpeg libpulse
+    zlib brotli zstd gnutls ffmpeg libpulse
 
 make -j$(nproc)
 make check
@@ -138,8 +138,8 @@ make check
 ## 7. macOS (Apple Silicon & Intel via Homebrew)
 
 ```sh
-brew install pkg-config freetype harfbuzz fribidi libpng jpeg-turbo webp \
-    brotli gnutls ffmpeg pulseaudio
+brew install cmake pkg-config freetype harfbuzz fribidi libpng jpeg-turbo webp \
+    brotli zstd gnutls ffmpeg pulseaudio
 
 export PKG_CONFIG_PATH="$(brew --prefix)/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
 make info
@@ -148,7 +148,7 @@ make check
 ```
 
 ### macOS Notes
-* The `Makefile` automatically detects `Darwin`, sets `PREFIX` to `/opt/homebrew` (Apple Silicon) or `/usr/local` (Intel), uses `-Wl,-install_name,@rpath/libsoie.so.0` and `-Wl,-rpath,@loader_path/../lib`, and resolves `libjpeg` and `libbrotlidec` via `pkg-config`.
+* The `Makefile` automatically detects `Darwin`, sets `PREFIX` to `/opt/homebrew` (Apple Silicon) or `/usr/local` (Intel), uses `-Wl,-install_name,@rpath/libsoie.so.0` and `-Wl,-rpath,@loader_path/../lib`, and resolves `libjpeg`, `libbrotlidec`, and `libzstd` via `pkg-config`.
 * `lib/font.c` automatically scans `/System/Library/Fonts`, `/Library/Fonts`, and `~/Library/Fonts`.
 * For audio playback on macOS via PulseAudio, run `brew services start pulseaudio` (or pass `SOIE_AUDIO=none` for silent video).
 
@@ -157,9 +157,9 @@ make check
 ## 8. FreeBSD (and BSD Variants)
 
 ```sh
-sudo pkg install -y gmake pkgconf git python3 \
+sudo pkg install -y gmake cmake pkgconf git python3 \
     freetype2 harfbuzz fribidi png jpeg-turbo webp \
-    brotli gnutls ffmpeg pulseaudio
+    brotli zstd gnutls ffmpeg pulseaudio
 
 gmake info
 gmake -j$(sysctl -n hw.ncpu)
@@ -191,7 +191,7 @@ To build offline **with** JavaScript, place an unpacked QuickJS source tree in `
 | Target | Description |
 |---|---|
 | `make` / `make all` | Build `liboctant.a`, `libsoie.a`, `libsoie.so.0`, `browser/tgs`, `tools/tgs-render`, `tools/soie-render`, all available extensions (`cookies`, `block`, `webp`, `media`), and `ext/script.so` (QuickJS with cross-frame iframe/`postMessage`/`MessagePort` support). |
-| `make check` | Build and run `tests/unit`, `tests/test_liboctant`, and an offline `tools/tgs-render` smoke test. |
+| `make check` | Build and run `tests/unit`, `tests/test_liboctant`, an offline `tools/tgs-render` smoke test, and `tests/test_platform` (HTTP/2, TLS resumption, SOCKS5/HTTP CONNECT proxy, StorageEvent, Intl/Persian, ServiceWorker). |
 | `make package` | Build everything and create a portable tarball `dist/tgs-<version>-<os>-<arch>.tar.gz`. |
 | `make install` | Install binaries, libraries, headers, and `.so` extensions into `$(DESTDIR)$(PREFIX)`. |
 | `make info` | Print detected platform (`OS`, `arch`, `termux`, `wsl`), compiler, `PREFIX`, and all detected optional features. |

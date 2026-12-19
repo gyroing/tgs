@@ -24,15 +24,22 @@
 #include <unistd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <arpa/inet.h>
 #include <netinet/in.h>
 #ifndef SOIE_NO_TLS
 #include <gnutls/gnutls.h>
+#include <gnutls/x509.h>
 #endif
 #include <zlib.h>
 #ifdef SOIE_BROTLI
 #include <brotli/decode.h>
 #endif
+#ifdef SOIE_ZSTD
+#include <zstd.h>
+#endif
 #include "net.h"
+#include "proxy.h"
+#include "h2.h"
 #include "cache.h"
 #include "debug.h"
 
@@ -89,6 +96,170 @@ static int tls_init(void)
 	pthread_once(&once, tls_setup);
 	return tls_ok;
 }
+
+/*
+ * Per-host TLS session resumption cache (TLS 1.3 post-handshake tickets
+ * and TLS 1.2 session IDs/tickets). Private tabs bypass this cache
+ * completely so session tickets cannot correlate private browsing.
+ */
+#define TLS_TICKET_MAX     64
+#define TLS_TICKET_TTL     21600	/* 6 hours */
+#define TLS_TICKET_MAX_LEN 16384u
+
+struct tls_ticket {
+	char key[280];		/* lowercased "host:port" */
+	unsigned char *data;
+	size_t len;
+	time_t saved;
+	int is_tls13;		/* 1: single-use (RFC 8446); 0: reusable */
+};
+
+static struct tls_ticket tls_tickets[TLS_TICKET_MAX];
+static int n_tls_tickets;
+static pthread_mutex_t tls_ticket_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static int tls_resume_disabled(void)
+{
+	const char *v = getenv("SOIE_NO_TLS_RESUME");
+	return v && *v && strcmp(v, "0") != 0;
+}
+
+static void tls_ticket_key(const char *host, const char *port,
+	char *out, size_t sz)
+{
+	size_t i;
+
+	snprintf(out, sz, "%s:%s", host ? host : "", port ? port : "443");
+	for (i = 0; out[i]; i++)
+		out[i] = (char)tolower((unsigned char)out[i]);
+}
+
+static void tls_ticket_drop_at(int idx)
+{
+	free(tls_tickets[idx].data);
+	tls_tickets[idx] = tls_tickets[--n_tls_tickets];
+}
+
+static void tls_ticket_prune_locked(time_t now)
+{
+	int i;
+
+	for (i = n_tls_tickets - 1; i >= 0; i--)
+		if (now - tls_tickets[i].saved > TLS_TICKET_TTL)
+			tls_ticket_drop_at(i);
+}
+
+static void tls_ticket_put(const char *key, const unsigned char *data,
+	size_t len, int is_tls13)
+{
+	unsigned char *cp;
+	time_t now;
+	int i, same_cnt = 0, oldest_same = -1, oldest_all = 0;
+
+	if (!key || !*key || !data || !len || len > TLS_TICKET_MAX_LEN)
+		return;
+	cp = malloc(len);
+	if (!cp)
+		return;
+	memcpy(cp, data, len);
+	now = time(NULL);
+
+	pthread_mutex_lock(&tls_ticket_lock);
+	tls_ticket_prune_locked(now);
+	for (i = 0; i < n_tls_tickets; i++) {
+		if (!strcmp(tls_tickets[i].key, key)) {
+			same_cnt++;
+			if (oldest_same < 0 ||
+			    tls_tickets[i].saved < tls_tickets[oldest_same].saved)
+				oldest_same = i;
+		}
+		if (tls_tickets[i].saved < tls_tickets[oldest_all].saved)
+			oldest_all = i;
+	}
+	/* Keep up to 2 single-use tickets per host for TLS 1.3 (servers
+	 * commonly issue 2 post-handshake tickets), or 1 reusable ticket
+	 * for TLS 1.2. */
+	if ((!is_tls13 && same_cnt >= 1) || (is_tls13 && same_cnt >= 2)) {
+		tls_ticket_drop_at(oldest_same);
+	} else if (n_tls_tickets >= TLS_TICKET_MAX) {
+		tls_ticket_drop_at(oldest_all);
+	}
+	snprintf(tls_tickets[n_tls_tickets].key,
+		sizeof(tls_tickets[n_tls_tickets].key), "%s", key);
+	tls_tickets[n_tls_tickets].data = cp;
+	tls_tickets[n_tls_tickets].len = len;
+	tls_tickets[n_tls_tickets].saved = now;
+	tls_tickets[n_tls_tickets].is_tls13 = is_tls13 ? 1 : 0;
+	n_tls_tickets++;
+	pthread_mutex_unlock(&tls_ticket_lock);
+}
+
+static int tls_ticket_take(const char *key, unsigned char **out,
+	size_t *out_len)
+{
+	time_t now;
+	int i, best = -1;
+
+	*out = NULL;
+	*out_len = 0;
+	if (!key || !*key)
+		return 0;
+	now = time(NULL);
+
+	pthread_mutex_lock(&tls_ticket_lock);
+	tls_ticket_prune_locked(now);
+	for (i = n_tls_tickets - 1; i >= 0; i--) {
+		if (!strcmp(tls_tickets[i].key, key)) {
+			best = i;
+			break;
+		}
+	}
+	if (best >= 0) {
+		if (tls_tickets[best].is_tls13) {
+			/* Single-use: transfer ownership and pop */
+			*out = tls_tickets[best].data;
+			*out_len = tls_tickets[best].len;
+			tls_tickets[best] = tls_tickets[--n_tls_tickets];
+		} else {
+			/* TLS 1.2 ticket/session ID: reusable copy */
+			unsigned char *cp = malloc(tls_tickets[best].len);
+			if (cp) {
+				memcpy(cp, tls_tickets[best].data,
+					tls_tickets[best].len);
+				*out = cp;
+				*out_len = tls_tickets[best].len;
+			}
+		}
+	}
+	pthread_mutex_unlock(&tls_ticket_lock);
+	return *out != NULL;
+}
+
+static int tls_ticket_hook(gnutls_session_t session, unsigned int htype,
+	unsigned when, unsigned int incoming, const gnutls_datum_t *msg)
+{
+	const char *key;
+	gnutls_datum_t data = { NULL, 0 };
+
+	(void)msg;
+	if (htype != GNUTLS_HANDSHAKE_NEW_SESSION_TICKET ||
+	    when != GNUTLS_HOOK_POST || !incoming)
+		return 0;
+	key = (const char *)gnutls_session_get_ptr(session);
+	if (!key || !*key)
+		return 0;
+	if (gnutls_session_get_data2(session, &data) == GNUTLS_E_SUCCESS &&
+	    data.data && data.size > 0) {
+		int is13 = gnutls_protocol_get_version(session) >=
+			GNUTLS_TLS1_3;
+		tls_ticket_put(key, data.data, data.size, is13);
+		debug(2, "tls: cached %s session ticket for %s (%u bytes)",
+			is13 ? "TLS1.3" : "TLS1.2", key, data.size);
+	}
+	if (data.data)
+		gnutls_free(data.data);
+	return 0;
+}
 #endif
 
 struct conn {
@@ -99,7 +270,14 @@ struct conn {
 	void *tls;
 #endif
 	int level;
+	int h2;
 };
+
+static int h2_disabled(void)
+{
+	const char *v = getenv("SOIE_NO_H2");
+	return v && *v && strcmp(v, "0") != 0;
+}
 
 static void set_error(struct response *r, const char *msg)
 {
@@ -220,6 +398,147 @@ static int dial(const char *host, const char *port, int max, int *level,
 	return fd;
 }
 
+/* Privacy level of a destination hostname or IP literal before proxying,
+ * so a public page cannot reach localhost/LAN through a local proxy. */
+static int target_address_level(const char *host)
+{
+	char clean[260];
+	size_t n;
+	struct sockaddr_in sin;
+	struct sockaddr_in6 sin6;
+
+	if (!host || !*host)
+		return NET_LOOPBACK;
+	if (host[0] == '[') {
+		n = strlen(host);
+		if (n >= 2 && host[n - 1] == ']' && n - 2 < sizeof(clean)) {
+			memcpy(clean, host + 1, n - 2);
+			clean[n - 2] = '\0';
+		} else {
+			snprintf(clean, sizeof(clean), "%s", host);
+		}
+	} else {
+		snprintf(clean, sizeof(clean), "%s", host);
+	}
+	n = strlen(clean);
+	while (n > 0 && clean[n - 1] == '.')
+		clean[--n] = '\0';
+	if (!strcasecmp(clean, "localhost") ||
+	    (n > 10 && !strcasecmp(clean + n - 10, ".localhost")))
+		return NET_LOOPBACK;
+	memset(&sin, 0, sizeof(sin));
+	sin.sin_family = AF_INET;
+	if (inet_pton(AF_INET, clean, &sin.sin_addr) == 1)
+		return address_level((const struct sockaddr *)&sin);
+	memset(&sin6, 0, sizeof(sin6));
+	sin6.sin6_family = AF_INET6;
+	if (inet_pton(AF_INET6, clean, &sin6.sin6_addr) == 1)
+		return address_level((const struct sockaddr *)&sin6);
+	return NET_PUBLIC;
+}
+
+/* Open a TCP connection to host:port, directly or through proxy px.
+ * need_tunnel: 1 for HTTPS/WSS/WS (uses HTTP CONNECT on PROXY_HTTP),
+ * 0 for plain HTTP forward requests on PROXY_HTTP. */
+static int dial_tunnel(const char *host, const char *port, int max, int *level,
+	const struct proxy_cfg *px, int need_tunnel, struct response *r)
+{
+	int fd, plevel = NET_LOOPBACK, tlevel, rc;
+	char perr[200];
+
+	if (!px || px->type == PROXY_NONE)
+		return dial(host, port, max, level, r);
+
+	tlevel = target_address_level(host);
+	if (tlevel > max) {
+		debug(1, "private network guard (proxy): %s refused", host);
+		set_error(r, max == NET_PUBLIC ?
+			N_("a public page may not reach the local network") :
+			N_("a local network page may not reach this machine"));
+		return -1;
+	}
+
+	fd = dial(px->host, px->port, NET_LOOPBACK, &plevel, r);
+	if (fd < 0) {
+		char prev[256];
+		snprintf(prev, sizeof(prev), "%s",
+			*r->error ? r->error : "could not connect");
+		snprintf(r->error, sizeof(r->error), "proxy %.64s:%.7s: %.160s",
+			px->host, px->port, prev);
+		return -1;
+	}
+
+	if (px->type == PROXY_SOCKS5 || px->type == PROXY_SOCKS5H) {
+		perr[0] = '\0';
+		rc = proxy_socks5_handshake(fd, px, host, port, TIMEOUT_MS,
+			perr, sizeof(perr));
+		if (rc == -2 && px->type == PROXY_SOCKS5) {
+			/* Fallback for legacy SOCKS5 servers that reject
+			 * ATYP=DOMAINNAME (never used for socks5h://). */
+			struct addrinfo hints, *res = NULL, *a;
+			char ipbuf[INET6_ADDRSTRLEN];
+
+			close(fd);
+			fd = -1;
+			memset(&hints, 0, sizeof(hints));
+			hints.ai_family = AF_UNSPEC;
+			hints.ai_socktype = SOCK_STREAM;
+			if (getaddrinfo(host, port, &hints, &res) == 0) {
+				for (a = res; a; a = a->ai_next) {
+					int l = address_level(a->ai_addr);
+					const void *src = NULL;
+
+					if (l > max)
+						continue;
+					if (a->ai_family == AF_INET)
+						src = &((const struct sockaddr_in *)a->ai_addr)->sin_addr;
+					else if (a->ai_family == AF_INET6)
+						src = &((const struct sockaddr_in6 *)a->ai_addr)->sin6_addr;
+					if (!src || !inet_ntop(a->ai_family, src,
+					    ipbuf, sizeof(ipbuf)))
+						continue;
+					fd = dial(px->host, px->port, NET_LOOPBACK,
+						&plevel, r);
+					if (fd < 0)
+						break;
+					perr[0] = '\0';
+					if (proxy_socks5_handshake(fd, px, ipbuf,
+					    port, TIMEOUT_MS, perr, sizeof(perr)) == 0) {
+						tlevel = l;
+						rc = 0;
+						break;
+					}
+					close(fd);
+					fd = -1;
+				}
+				freeaddrinfo(res);
+			}
+		}
+		if (rc != 0) {
+			if (fd >= 0)
+				close(fd);
+			set_error(r, *perr ? perr : N_("SOCKS5 proxy failed"));
+			return -1;
+		}
+		*level = tlevel;
+		return fd;
+	}
+
+	if (px->type == PROXY_HTTP && need_tunnel) {
+		perr[0] = '\0';
+		if (proxy_http_connect(fd, px, host, port, TIMEOUT_MS,
+		    perr, sizeof(perr)) < 0) {
+			close(fd);
+			set_error(r, *perr ? perr :
+				N_("HTTP proxy CONNECT failed"));
+			return -1;
+		}
+	}
+
+	*level = tlevel;
+	return fd;
+}
+
 static int conn_write(struct conn *c, const char *s, size_t n)
 {
 	while (n) {
@@ -276,11 +595,14 @@ static ssize_t conn_read(struct conn *c, char *s, size_t n)
 	}
 }
 
-static int tls_start(struct conn *c, const char *host, struct response *r)
+static int tls_start(struct conn *c, const char *host, const char *port,
+	int priv, struct response *r, int allow_h2)
 {
 #ifndef SOIE_NO_TLS
-	int ret;
+	int ret, use_resume = !priv && !tls_resume_disabled();
+	char tkey[280];
 
+	c->h2 = 0;
 	if (!tls_init()) {
 		set_error(r, N_("TLS unavailable"));
 		return -1;
@@ -290,6 +612,32 @@ static int tls_start(struct conn *c, const char *host, struct response *r)
 	gnutls_credentials_set(c->tls, GNUTLS_CRD_CERTIFICATE, creds);
 	gnutls_server_name_set(c->tls, GNUTLS_NAME_DNS, host, strlen(host));
 	gnutls_session_set_verify_cert(c->tls, host, 0);
+	if (use_resume) {
+		unsigned char *tbuf = NULL;
+		size_t tlen = 0;
+		char *kdup;
+
+		tls_ticket_key(host, port, tkey, sizeof(tkey));
+		kdup = strdup(tkey);
+		if (kdup) {
+			gnutls_session_set_ptr(c->tls, kdup);
+			gnutls_handshake_set_hook_function(c->tls,
+				GNUTLS_HANDSHAKE_NEW_SESSION_TICKET,
+				GNUTLS_HOOK_POST, tls_ticket_hook);
+		}
+		if (tls_ticket_take(tkey, &tbuf, &tlen)) {
+			gnutls_session_set_data(c->tls, tbuf, tlen);
+			free(tbuf);
+		}
+	}
+	if (allow_h2 && !h2_disabled()) {
+		gnutls_datum_t protos[2];
+		protos[0].data = (unsigned char *)"h2";
+		protos[0].size = 2;
+		protos[1].data = (unsigned char *)"http/1.1";
+		protos[1].size = 8;
+		gnutls_alpn_set_protocols(c->tls, protos, 2, 0);
+	}
 	gnutls_transport_set_int(c->tls, c->fd);
 	gnutls_handshake_set_timeout(c->tls, TIMEOUT_MS);
 	do
@@ -299,10 +647,34 @@ static int tls_start(struct conn *c, const char *host, struct response *r)
 		set_error(r, gnutls_strerror(ret));
 		return -1;
 	}
+	if (use_resume) {
+		if (gnutls_session_is_resumed(c->tls))
+			debug(2, "tls: resumed session for %s", tkey);
+		if (gnutls_protocol_get_version(c->tls) < GNUTLS_TLS1_3) {
+			gnutls_datum_t data = { NULL, 0 };
+			if (gnutls_session_get_data2(c->tls, &data) ==
+			    GNUTLS_E_SUCCESS && data.data && data.size > 0) {
+				tls_ticket_put(tkey, data.data, data.size, 0);
+				debug(2, "tls: cached TLS1.2 session for %s (%u bytes)",
+					tkey, data.size);
+			}
+			if (data.data)
+				gnutls_free(data.data);
+		}
+	}
+	if (allow_h2 && !h2_disabled()) {
+		gnutls_datum_t sel = { NULL, 0 };
+		if (gnutls_alpn_get_selected_protocol(c->tls, &sel) == 0 &&
+		    sel.size == 2 && memcmp(sel.data, "h2", 2) == 0)
+			c->h2 = 1;
+	}
 	return 0;
 #else
 	(void)c;
 	(void)host;
+	(void)port;
+	(void)priv;
+	(void)allow_h2;
 	set_error(r, N_("HTTPS disabled (built without GnuTLS)"));
 	return -1;
 #endif
@@ -313,7 +685,7 @@ static void conn_close(struct conn *c)
 #ifndef SOIE_NO_TLS
 	if (c->tls) {
 		gnutls_bye(c->tls, GNUTLS_SHUT_WR);
-		gnutls_deinit(c->tls);
+		net_tls_session_deinit(c->tls);
 	}
 #endif
 	if (c->fd >= 0)
@@ -787,6 +1159,10 @@ static int read_response(struct conn *c, struct response *raw,
 				else if (has_token(v, n, "keep-alive"))
 					*reuse = 1;
 			}
+			if ((v = header(hb, "Proxy-Connection"))) {
+				if (has_token(v, header_len(v), "close"))
+					*reuse = 0;
+			}
 			if (!strcmp(method, "HEAD") || status == 204 ||
 			    status == 304) {
 				mode = 1;
@@ -906,12 +1282,33 @@ static int read_response(struct conn *c, struct response *raw,
 #define POOL_IDLE 30		/* seconds */
 
 static struct {
-	char key[300];
+	char key[384];
 	struct conn c;
 	time_t since;
 } pool[POOL];
 static int npool;
 static pthread_mutex_t pool_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void pool_key_format(char *key, size_t sz, const char *scheme,
+	const char *host, const char *port, const struct proxy_cfg *px)
+{
+	if (px && px->type != PROXY_NONE)
+		snprintf(key, sz, "%s://%s:%s#p=%016llx", scheme, host, port,
+			(unsigned long long)proxy_cfg_hash(px));
+	else
+		snprintf(key, sz, "%s://%s:%s", scheme, host, port);
+}
+
+static void pool_clear(void)
+{
+	int i;
+
+	pthread_mutex_lock(&pool_lock);
+	for (i = 0; i < npool; i++)
+		conn_close(&pool[i].c);
+	npool = 0;
+	pthread_mutex_unlock(&pool_lock);
+}
 
 /* A pooled connection to key, no more private than max (the guard: it
  * may have been opened for another page), still open, or -1. */
@@ -1001,26 +1398,68 @@ static void pool_put(const char *key, struct conn *c)
 
 int net_preconnect(const char *url, int n)
 {
-	struct conn c = { -1, NULL, 0 };
+	struct conn c = { -1, NULL, 0, 0 };
 	struct response r;
 	struct url u;
-	char key[300];
+	struct proxy_cfg px;
+	char key[384];
+	int is_https;
 
 	if (parse_url(url, &u))
 		return -1;
-	snprintf(key, sizeof(key), "%s://%s:%s", u.scheme, u.host, u.port);
-	if (pool_count(key) >= n)
-		return 0;
-	memset(&r, 0, sizeof(r));
-	c.fd = dial(u.host, u.port, NET_LOOPBACK, &c.level, &r);
-	if (c.fd < 0)
-		return -1;
-	if (!strcmp(u.scheme, "https") && tls_start(&c, u.host, &r)) {
-		conn_close(&c);
+	if (proxy_resolve(u.scheme, u.host, u.port, &px) < 0) {
+		free(u.path);
 		return -1;
 	}
-	pool_put(key, &c);
-	return 0;
+	pool_key_format(key, sizeof(key), u.scheme, u.host, u.port, &px);
+	is_https = !strcmp(u.scheme, "https");
+	if (is_https && !h2_disabled() && h2_pool_has(key)) {
+		free(u.path);
+		return 0;
+	}
+	if (pool_count(key) >= n) {
+		free(u.path);
+		return 0;
+	}
+	{
+		int dslot = 0;
+		if (is_https && !h2_disabled()) {
+			dslot = h2_dial_enter(key, NET_LOOPBACK);
+			if (dslot == 1) {
+				free(u.path);
+				return 0;
+			}
+		}
+		memset(&r, 0, sizeof(r));
+		c.fd = dial_tunnel(u.host, u.port, NET_LOOPBACK, &c.level, &px,
+			is_https, &r);
+		if (c.fd < 0) {
+			if (dslot == 2)
+				h2_dial_leave(key);
+			free(u.path);
+			return -1;
+		}
+		if (is_https && tls_start(&c, u.host, u.port, 0, &r, 1)) {
+			if (dslot == 2)
+				h2_dial_leave(key);
+			conn_close(&c);
+			free(u.path);
+			return -1;
+		}
+		free(u.path);
+#ifndef SOIE_NO_TLS
+		if (c.h2) {
+			int rc = h2_adopt_preconnect(key, c.fd, c.tls, c.level);
+			if (dslot == 2)
+				h2_dial_leave(key);
+			return rc;
+		}
+#endif
+		if (dslot == 2)
+			h2_dial_leave(key);
+		pool_put(key, &c);
+		return 0;
+	}
 }
 
 static int dechunk(struct response *r, const char *s, size_t n)
@@ -1138,6 +1577,74 @@ static int brotli_body(struct response *r)
 		return 0;
 	}
 	/* a cut stream keeps what came, as a cut gzip does */
+	free(r->body);
+	r->body = out.body;
+	r->len = out.len;
+	r->cap = out.cap;
+	return 0;
+}
+#endif
+
+#ifdef SOIE_ZSTD
+/* Content-Encoding: zstd, with gzip/brotli's limit and leniency */
+static int zstd_body(struct response *r)
+{
+	ZSTD_DStream *ds = ZSTD_createDStream();
+	ZSTD_inBuffer in;
+	ZSTD_outBuffer outb;
+	struct response out;
+	char buf[16384];
+	size_t ret = 0;
+
+	if (!ds)
+		return -1;
+	ZSTD_initDStream(ds);
+	memset(&out, 0, sizeof(out));
+	in.src = r->body;
+	in.size = r->len;
+	in.pos = 0;
+	while (in.pos < in.size) {
+		outb.dst = buf;
+		outb.size = sizeof(buf);
+		outb.pos = 0;
+		ret = ZSTD_decompressStream(ds, &outb, &in);
+		if (ZSTD_isError(ret))
+			break;
+		if (outb.pos > 0) {
+			add(&out, buf, outb.pos);
+			if (out.len > MAX_INFLATED) {
+				/* a compression bomb */
+				ZSTD_freeDStream(ds);
+				free(out.body);
+				return -1;
+			}
+		}
+	}
+	while (!ZSTD_isError(ret) && ret > 0) {
+		size_t prev_pos = in.pos;
+		outb.dst = buf;
+		outb.size = sizeof(buf);
+		outb.pos = 0;
+		ret = ZSTD_decompressStream(ds, &outb, &in);
+		if (ZSTD_isError(ret))
+			break;
+		if (outb.pos > 0) {
+			add(&out, buf, outb.pos);
+			if (out.len > MAX_INFLATED) {
+				ZSTD_freeDStream(ds);
+				free(out.body);
+				return -1;
+			}
+		} else if (in.pos == prev_pos) {
+			break;
+		}
+	}
+	ZSTD_freeDStream(ds);
+	if (ZSTD_isError(ret) && !out.len && r->len) {
+		/* not zstd, whatever the header says: as it came */
+		free(out.body);
+		return 0;
+	}
 	free(r->body);
 	r->body = out.body;
 	r->len = out.len;
@@ -1948,11 +2455,13 @@ static int request(const char *url, const soie_request *rq,
 	size_t body_len, struct response *r, char **location)
 {
 	struct url u;
-	struct conn c = { -1, NULL, 0 };
+	struct proxy_cfg px;
+	struct conn c = { -1, NULL, 0, 0 };
 	struct response raw, req;
 	const char *body, *v, *fp = rq->first_party ? rq->first_party : url;
-	char *cookie, *hend, *hb = NULL, key[300];
+	char *cookie, *hend, *hb = NULL, *h2_hdrs = NULL, key[384], auth_host[280];
 	int ret = -1, reused, reuse = 0, tries, max = level_max(rq->flags);
+	int is_https = 0, http_forward = 0;
 
 	*location = NULL;
 	if (!is_token(method, strlen(method))) {
@@ -1963,33 +2472,65 @@ static int request(const char *url, const soie_request *rq,
 		set_error(r, N_("bad URL"));
 		return -1;
 	}
+	if (proxy_resolve(u.scheme, u.host, u.port, &px) < 0) {
+		free(u.path);
+		set_error(r, N_("bad proxy URL"));
+		return -1;
+	}
+	is_https = !strcmp(u.scheme, "https");
+	http_forward = !is_https && px.type == PROXY_HTTP;
 	memset(&raw, 0, sizeof(raw));
 	memset(&req, 0, sizeof(req));
-	snprintf(key, sizeof(key), "%s://%s:%s", u.scheme, u.host, u.port);
+	pool_key_format(key, sizeof(key), u.scheme, u.host, u.port, &px);
 	{
 		char line[1024];
-		const char *br = "";
+		const char *enc = "";
 		int dflt;
 
-#ifdef SOIE_BROTLI
-		/* over TLS only, as browsers do: a proxy on the way of
-		 * plain HTTP may not know it */
-		if (!strcmp(u.scheme, "https"))
-			br = ", br";
+		/* br and zstd over TLS only, as browsers do: a proxy on the way
+		 * of plain HTTP may not know them */
+		if (is_https) {
+#if defined(SOIE_BROTLI) && defined(SOIE_ZSTD)
+			enc = ", br, zstd";
+#elif defined(SOIE_BROTLI)
+			enc = ", br";
+#elif defined(SOIE_ZSTD)
+			enc = ", zstd";
 #endif
-		snprintf(line, sizeof(line), "%s ", method);
-		adds(&req, line);
-		adds(&req, u.path);
+		}
 		/* the port with the host when it is not the scheme's (RFC
 		 * 9110 7.2): servers build their redirects and check Origin
 		 * against it */
-		dflt = !strcmp(u.port, !strcmp(u.scheme, "https") ? "443" :
-			"80");
+		dflt = !strcmp(u.port, is_https ? "443" : "80");
+		if (http_forward) {
+			/* Plain HTTP via an HTTP proxy uses absolute-form
+			 * request-target (RFC 9112 3.2.2) */
+			snprintf(line, sizeof(line), "%s http://%s%s%s",
+				method, u.host, dflt ? "" : ":",
+				dflt ? "" : u.port);
+			adds(&req, line);
+			adds(&req, u.path);
+		} else {
+			snprintf(line, sizeof(line), "%s ", method);
+			adds(&req, line);
+			adds(&req, u.path);
+		}
 		snprintf(line, sizeof(line), " HTTP/1.1\r\nHost: %s%s%s\r\n"
 			"User-Agent: %s\r\n"
 			"Accept-Encoding: gzip, deflate%s\r\n", u.host,
-			dflt ? "" : ":", dflt ? "" : u.port, active_user_agent_for(u.host), br);
+			dflt ? "" : ":", dflt ? "" : u.port, active_user_agent_for(u.host), enc);
 		adds(&req, line);
+		if (http_forward) {
+			char pauth[800];
+
+			adds(&req, "Proxy-Connection: keep-alive\r\n");
+			if (px.has_auth &&
+			    proxy_format_auth_header(&px, pauth, sizeof(pauth)) == 0 &&
+			    pauth[0]) {
+				adds(&req, pauth);
+				memset(pauth, 0, sizeof(pauth));
+			}
+		}
 	}
 	if (!has_header(headers, "Accept"))
 		adds(&req, "Accept: text/html,application/xhtml+xml,*/*;"
@@ -2035,24 +2576,142 @@ static int request(const char *url, const soie_request *rq,
 		adds(&req, "Content-Length: 0\r\n");
 	}
 	adds(&req, "\r\n");
+	is_https = !strcmp(u.scheme, "https");
+	if (is_https) {
+		int dflt = !strcmp(u.port, "443");
+		const char *hl = strchr(req.body, '\n');
+
+		snprintf(auth_host, sizeof(auth_host), "%s%s%s",
+			u.host, dflt ? "" : ":", dflt ? "" : u.port);
+		if (hl && req.len > (size_t)(hl + 1 - req.body))
+			h2_hdrs = strndup(hl + 1, req.len - (size_t)(hl + 1 - req.body));
+	}
 	if (body_in)
 		add(&req, body_in, body_len);
+
+	/* Fast path: reuse an active multiplexed HTTP/2 session for https:// */
+	if (is_https && !h2_disabled() && h2_hdrs) {
+		struct h2_req h2q;
+		int h2rc;
+
+		h2q.method = method;
+		h2q.scheme = u.scheme;
+		h2q.authority = auth_host;
+		h2q.path = u.path;
+		h2q.headers = h2_hdrs;
+		h2q.body = body_in;
+		h2q.body_len = body_len;
+		h2q.dl = r->dl;
+		h2rc = h2_pool_request(key, max, &h2q, &raw, &r->level);
+		if (h2rc == 0 && raw.len) {
+			tries = 0;
+			goto have_raw;
+		}
+		if (h2rc < 0) {
+			free(raw.body);
+			raw.body = NULL;
+			raw.len = raw.cap = 0;
+			if (r->dl && r->dl->fd >= 0) {
+				set_error(r, r->dl->cancel ? N_("cancelled") :
+					N_("download cut"));
+				goto out;
+			}
+		}
+	}
+
 	/* a pooled connection the server dropped gets one more try, on
 	 * a new connection */
 	for (tries = 0; tries < 2; tries++) {
+		int dslot = 0;
+
 		reused = pool_take(key, max, &c) == 0;
 		if (!reused) {
-			c.fd = dial(u.host, u.port, max, &c.level, r);
-			if (c.fd < 0)
+			if (is_https && !h2_disabled() && h2_hdrs) {
+				dslot = h2_dial_enter(key, max);
+				if (dslot == 1) {
+					struct h2_req h2q;
+					int h2rc;
+
+					h2q.method = method;
+					h2q.scheme = u.scheme;
+					h2q.authority = auth_host;
+					h2q.path = u.path;
+					h2q.headers = h2_hdrs;
+					h2q.body = body_in;
+					h2q.body_len = body_len;
+					h2q.dl = r->dl;
+					raw.len = 0;
+					raw.cut = 0;
+					raw.dl = r->dl;
+					h2rc = h2_pool_request(key, max, &h2q, &raw, &r->level);
+					if (h2rc == 0 && raw.len) {
+						tries = 0;
+						goto have_raw;
+					}
+					if (h2rc < 0) {
+						free(raw.body);
+						raw.body = NULL;
+						raw.len = raw.cap = 0;
+						if (r->dl && r->dl->fd >= 0) {
+							set_error(r, r->dl->cancel ? N_("cancelled") :
+								N_("download cut"));
+							goto out;
+						}
+					}
+					dslot = 0;
+				}
+			}
+			c.fd = dial_tunnel(u.host, u.port, max, &c.level,
+				&px, is_https, r);
+			if (c.fd < 0) {
+				if (dslot == 2)
+					h2_dial_leave(key);
 				goto out;
-			if (!strcmp(u.scheme, "https") &&
-			    tls_start(&c, u.host, r))
+			}
+			if (is_https && tls_start(&c, u.host, u.port,
+			    !!(rq->flags & SOIE_REQ_PRIVATE), r, 1)) {
+				if (dslot == 2)
+					h2_dial_leave(key);
 				goto out;
+			}
 		}
 		r->level = c.level;
 		raw.len = 0;
 		raw.cut = 0;
 		raw.dl = r->dl;
+#ifndef SOIE_NO_TLS
+		if (c.h2 && h2_hdrs) {
+			struct h2_req h2q;
+			int h2rc;
+
+			h2q.method = method;
+			h2q.scheme = u.scheme;
+			h2q.authority = auth_host;
+			h2q.path = u.path;
+			h2q.headers = h2_hdrs;
+			h2q.body = body_in;
+			h2q.body_len = body_len;
+			h2q.dl = r->dl;
+			h2rc = h2_adopt_and_request(key, c.fd, c.tls, c.level, &h2q, &raw);
+			if (dslot == 2)
+				h2_dial_leave(key);
+			c.fd = -1;
+			c.tls = NULL;
+			c.h2 = 0;
+			reuse = 0;
+			if (h2rc == 0 && raw.len)
+				break;
+			if (r->dl && r->dl->fd >= 0) {
+				set_error(r, r->dl->cancel ? N_("cancelled") :
+					N_("download cut"));
+				goto out;
+			}
+			set_error(r, N_("no response"));
+			goto out;
+		}
+#endif
+		if (dslot == 2)
+			h2_dial_leave(key);
 		if (!conn_write(&c, req.body, req.len) &&
 		    !read_response(&c, &raw, method, &reuse) && raw.len)
 			break;
@@ -2072,6 +2731,7 @@ static int request(const char *url, const soie_request *rq,
 		set_error(r, N_("no response"));
 		goto out;
 	}
+have_raw:
 	r->cut = raw.cut;
 	if (sscanf(raw.body, "HTTP/%*s %d", &r->status) != 1) {
 		set_error(r, N_("not HTTP"));
@@ -2131,6 +2791,13 @@ static int request(const char *url, const soie_request *rq,
 		goto out;
 	}
 #endif
+#ifdef SOIE_ZSTD
+	if (v && !strncasecmp(v, "zstd", 4) && header_len(v) == 4 &&
+	    zstd_body(r)) {
+		set_error(r, N_("body too large"));
+		goto out;
+	}
+#endif
 	ret = 0;
 out:
 	if (ret == 0 && reuse && c.fd >= 0) {
@@ -2152,6 +2819,7 @@ out:
 	free(req.body);
 	free(u.path);
 	free(hb);
+	free(h2_hdrs);
 	return ret;
 }
 
@@ -2607,6 +3275,7 @@ struct net_conn *net_conn_open(const char *host, const char *port, int tls,
 {
 	struct net_conn *nc;
 	struct response r;
+	struct proxy_cfg px;
 	int max = level_max(flags);
 
 	if (err && err_sz)
@@ -2616,12 +3285,17 @@ struct net_conn *net_conn_open(const char *host, const char *port, int tls,
 			snprintf(err, err_sz, "bad host or port");
 		return NULL;
 	}
+	if (proxy_resolve(tls ? "wss" : "ws", host, port, &px) < 0) {
+		if (err && err_sz)
+			snprintf(err, err_sz, "bad proxy URL");
+		return NULL;
+	}
 	nc = calloc(1, sizeof(*nc));
 	if (!nc)
 		return NULL;
 	nc->c.fd = -1;
 	memset(&r, 0, sizeof(r));
-	nc->c.fd = dial(host, port, max, &nc->c.level, &r);
+	nc->c.fd = dial_tunnel(host, port, max, &nc->c.level, &px, 1, &r);
 	if (nc->c.fd < 0) {
 		if (err && err_sz)
 			snprintf(err, err_sz, "%s", *r.error ? r.error : "could not connect");
@@ -2634,7 +3308,8 @@ struct net_conn *net_conn_open(const char *host, const char *port, int tls,
 		setsockopt(nc->c.fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 	}
 #endif
-	if (tls && tls_start(&nc->c, host, &r)) {
+	if (tls && tls_start(&nc->c, host, port,
+	    !!(flags & SOIE_REQ_PRIVATE), &r, 0)) {
 		if (err && err_sz)
 			snprintf(err, err_sz, "%s", *r.error ? r.error : "TLS handshake failed");
 		conn_close(&nc->c);
@@ -2764,4 +3439,230 @@ int net_is_blocked(const char *url, const char *first_party, int flags)
 const char *net_user_agent(const char *host)
 {
 	return active_user_agent_for(host);
+}
+
+int net_proxy_set(const char *url)
+{
+	if (proxy_set_override(url) < 0)
+		return -1;
+	pool_clear();
+	h2_pool_clear();
+	return 0;
+}
+
+void net_no_proxy_set(const char *list)
+{
+	proxy_set_no_proxy_override(list);
+	pool_clear();
+	h2_pool_clear();
+}
+
+void net_proxy_apply_settings(const char *proxy_url, const char *no_proxy)
+{
+	proxy_set_settings(proxy_url, no_proxy);
+	pool_clear();
+	h2_pool_clear();
+}
+
+void net_tls_session_deinit(void *tls_session)
+{
+#ifndef SOIE_NO_TLS
+	gnutls_session_t s = (gnutls_session_t)tls_session;
+
+	if (!s)
+		return;
+	free(gnutls_session_get_ptr(s));
+	gnutls_session_set_ptr(s, NULL);
+	gnutls_deinit(s);
+#else
+	(void)tls_session;
+#endif
+}
+
+void net_tls_tickets_clear(void)
+{
+#ifndef SOIE_NO_TLS
+	int i;
+
+	pthread_mutex_lock(&tls_ticket_lock);
+	for (i = 0; i < n_tls_tickets; i++)
+		free(tls_tickets[i].data);
+	n_tls_tickets = 0;
+	pthread_mutex_unlock(&tls_ticket_lock);
+#endif
+}
+
+#ifndef SOIE_NO_TLS
+struct tls_st_srv {
+	int fd;
+	gnutls_certificate_credentials_t screds;
+	gnutls_datum_t tkey;
+	int resumed;
+};
+
+static void *tls_st_server(void *arg)
+{
+	struct tls_st_srv *st = (struct tls_st_srv *)arg;
+	gnutls_session_t s;
+	char buf[32];
+	int ret;
+
+	gnutls_init(&s, GNUTLS_SERVER);
+	gnutls_set_default_priority(s);
+	gnutls_credentials_set(s, GNUTLS_CRD_CERTIFICATE, st->screds);
+	gnutls_session_ticket_enable_server(s, &st->tkey);
+	gnutls_transport_set_int(s, st->fd);
+	gnutls_handshake_set_timeout(s, 5000);
+	do
+		ret = gnutls_handshake(s);
+	while (ret < 0 && !gnutls_error_is_fatal(ret));
+	if (ret == 0) {
+		st->resumed = gnutls_session_is_resumed(s);
+		(void)gnutls_record_send(s, "OK", 2);
+		(void)gnutls_record_recv(s, buf, sizeof(buf));
+		gnutls_bye(s, GNUTLS_SHUT_RDWR);
+	}
+	gnutls_deinit(s);
+	close(st->fd);
+	return NULL;
+}
+#endif
+
+int net_tls_resume_selftest(void)
+{
+#ifndef SOIE_NO_TLS
+	unsigned char *buf = NULL;
+	size_t len = 0;
+	gnutls_x509_privkey_t key;
+	gnutls_x509_crt_t crt;
+	gnutls_certificate_credentials_t screds, ccreds;
+	gnutls_datum_t stkey = { NULL, 0 };
+	int sv[2], round, resumed_second = 0;
+	const char *test_key = "resume.test:443";
+
+	if (!tls_init())
+		return -1;
+
+	/* 1. Ticket cache unit checks (TLS 1.3 single-use vs TLS 1.2 reusable) */
+	net_tls_tickets_clear();
+	tls_ticket_put("a.test:443", (const unsigned char *)"t1", 2, 1);
+	tls_ticket_put("a.test:443", (const unsigned char *)"t2", 2, 1);
+	if (!tls_ticket_take("a.test:443", &buf, &len) || len != 2 ||
+	    memcmp(buf, "t2", 2) != 0) {
+		free(buf);
+		return -2;
+	}
+	free(buf);
+	if (!tls_ticket_take("a.test:443", &buf, &len) || len != 2 ||
+	    memcmp(buf, "t1", 2) != 0) {
+		free(buf);
+		return -3;
+	}
+	free(buf);
+	if (tls_ticket_take("a.test:443", &buf, &len)) {
+		free(buf);
+		return -4;
+	}
+	tls_ticket_put("b.test:443", (const unsigned char *)"v12", 3, 0);
+	if (!tls_ticket_take("b.test:443", &buf, &len) || len != 3) {
+		free(buf);
+		return -5;
+	}
+	free(buf);
+	if (!tls_ticket_take("b.test:443", &buf, &len) || len != 3) {
+		free(buf);
+		return -6;
+	}
+	free(buf);
+	net_tls_tickets_clear();
+
+	/* 2. Live GnuTLS TLS 1.3 NewSessionTicket hook + resumption round-trip */
+	if (gnutls_x509_privkey_init(&key) < 0 ||
+	    gnutls_x509_privkey_generate(key, GNUTLS_PK_ECDSA,
+		GNUTLS_CURVE_TO_BITS(GNUTLS_ECC_CURVE_SECP256R1), 0) < 0)
+		return -7;
+	if (gnutls_x509_crt_init(&crt) < 0) {
+		gnutls_x509_privkey_deinit(key);
+		return -8;
+	}
+	gnutls_x509_crt_set_version(crt, 3);
+	gnutls_x509_crt_set_serial(crt, "\x01", 1);
+	gnutls_x509_crt_set_activation_time(crt, time(NULL) - 3600);
+	gnutls_x509_crt_set_expiration_time(crt, time(NULL) + 86400);
+	gnutls_x509_crt_set_dn_by_oid(crt, GNUTLS_OID_X520_COMMON_NAME, 0,
+		"resume.test", 11);
+	gnutls_x509_crt_set_key(crt, key);
+	if (gnutls_x509_crt_sign2(crt, crt, key, GNUTLS_DIG_SHA256, 0) < 0) {
+		gnutls_x509_crt_deinit(crt);
+		gnutls_x509_privkey_deinit(key);
+		return -9;
+	}
+	gnutls_certificate_allocate_credentials(&screds);
+	gnutls_certificate_allocate_credentials(&ccreds);
+	if (gnutls_certificate_set_x509_key(screds, &crt, 1, key) < 0 ||
+	    gnutls_session_ticket_key_generate(&stkey) < 0) {
+		gnutls_certificate_free_credentials(screds);
+		gnutls_certificate_free_credentials(ccreds);
+		gnutls_x509_crt_deinit(crt);
+		gnutls_x509_privkey_deinit(key);
+		return -10;
+	}
+
+	for (round = 0; round < 2; round++) {
+		struct tls_st_srv srv;
+		pthread_t tid;
+		gnutls_session_t cli;
+		char rbuf[16];
+		int ret;
+		ssize_t rk;
+
+		if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) < 0)
+			break;
+		srv.fd = sv[1];
+		srv.screds = screds;
+		srv.tkey = stkey;
+		srv.resumed = 0;
+		pthread_create(&tid, NULL, tls_st_server, &srv);
+
+		gnutls_init(&cli, GNUTLS_CLIENT);
+		gnutls_set_default_priority(cli);
+		gnutls_credentials_set(cli, GNUTLS_CRD_CERTIFICATE, ccreds);
+		gnutls_session_set_ptr(cli, strdup(test_key));
+		gnutls_handshake_set_hook_function(cli,
+			GNUTLS_HANDSHAKE_NEW_SESSION_TICKET,
+			GNUTLS_HOOK_POST, tls_ticket_hook);
+		if (round == 1 && tls_ticket_take(test_key, &buf, &len)) {
+			gnutls_session_set_data(cli, buf, len);
+			free(buf);
+		}
+		gnutls_transport_set_int(cli, sv[0]);
+		gnutls_handshake_set_timeout(cli, 5000);
+		do
+			ret = gnutls_handshake(cli);
+		while (ret < 0 && !gnutls_error_is_fatal(ret));
+		if (ret == 0) {
+			if (round == 1 && gnutls_session_is_resumed(cli))
+				resumed_second = 1;
+			/* Reading server data pumps post-handshake NewSessionTicket */
+			do
+				rk = gnutls_record_recv(cli, rbuf, sizeof(rbuf));
+			while (rk == GNUTLS_E_AGAIN || rk == GNUTLS_E_INTERRUPTED);
+			(void)gnutls_record_send(cli, "BYE", 3);
+			gnutls_bye(cli, GNUTLS_SHUT_RDWR);
+		}
+		net_tls_session_deinit(cli);
+		close(sv[0]);
+		pthread_join(tid, NULL);
+	}
+
+	net_tls_tickets_clear();
+	gnutls_free(stkey.data);
+	gnutls_certificate_free_credentials(screds);
+	gnutls_certificate_free_credentials(ccreds);
+	gnutls_x509_crt_deinit(crt);
+	gnutls_x509_privkey_deinit(key);
+	return resumed_second ? 0 : -11;
+#else
+	return 0;
+#endif
 }
