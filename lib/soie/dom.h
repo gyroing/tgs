@@ -111,6 +111,9 @@ void soie_element_set_defined(soie_node *el);
 /* The custom states of el (ElementInternals.states), space separated,
  * NULL or "" for none: :state(x) matches el while x is among them */
 void soie_element_set_states(soie_node *el, const char *names);
+/* Popover open state: :popover-open matches el while open != 0. */
+void soie_element_set_popover_open(soie_node *el, int open);
+int soie_element_popover_open(const soie_node *el);
 /* The document's target (HTML 7.4.6.4, the indicated part): the element
  * the URL's fragment names, NULL for none. :target matches it. The host
  * sets it when it goes to a fragment; it is cleared when el leaves the

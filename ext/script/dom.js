@@ -309,6 +309,13 @@ class SubmitEvent extends Event {
 		this.submitter = init.submitter || null;
 	}
 }
+class ToggleEvent extends Event {
+	constructor(type, init = {}) {
+		super(type, init);
+		this.oldState = init.oldState !== undefined ? String(init.oldState) : '';
+		this.newState = init.newState !== undefined ? String(init.newState) : '';
+	}
+}
 class DataTransfer {
 	constructor() {
 		this._files = [];
@@ -1503,7 +1510,11 @@ api.dispatch = function (target, type, init) {
 		activeElement = t;
 	if (type === 'blur' && t === activeElement)
 		activeElement = null;
+	if (type === 'mousedown' && t instanceof Element && _openPopovers.length)
+		_popoverLightDismiss(t);
 	const ok = dispatch(t, ev);
+	if (ok && type === 'keydown' && ev.key === 'Escape' && _openPopovers.length)
+		_popoverEscapeDismiss();
 	if (type === 'resize' && !target && typeof visualViewport !== 'undefined')
 		dispatch(visualViewport, new Event('resize'));
 	if (ok && t instanceof Element && t.isContentEditable) {
@@ -1581,6 +1592,25 @@ function activation(el, host) {
 				api.navigate(n.href, newWindow(n.target) ?
 					2 : false);
 			return;
+		}
+		if ((tag === 'button' || (tag === 'input' &&
+		     /^(button|submit|reset|image)$/i.test(n.type))) && !n.disabled) {
+			const pt = n.popoverTargetElement;
+			if (pt && pt instanceof HTMLElement && pt.popover !== null) {
+				const act = n.popoverTargetAction;
+				try {
+					if (act === 'show') {
+						if (!api.popoverOpen(pt))
+							pt.showPopover();
+					} else if (act === 'hide') {
+						if (api.popoverOpen(pt))
+							pt.hidePopover();
+					} else {
+						pt.togglePopover();
+					}
+				} catch (e) {}
+				return;
+			}
 		}
 		if ((tag === 'button' && (n.type === 'submit')) ||
 		    (tag === 'input' && (n.type === 'submit' ||
@@ -3388,6 +3418,129 @@ class HTMLElement extends Element {
 		if (dispatch(this, ev))
 			activation(this, false);
 	}
+	get popover() {
+		const v = api.getAttr(this, 'popover');
+		if (v === null)
+			return null;
+		const l = v.toLowerCase();
+		if (l === 'manual')
+			return 'manual';
+		if (l === 'hint')
+			return 'hint';
+		return 'auto';
+	}
+	set popover(v) {
+		if (v === null || v === undefined)
+			api.removeAttr(this, 'popover');
+		else
+			api.setAttr(this, 'popover', String(v));
+	}
+	showPopover() {
+		const mode = this.popover;
+		if (mode === null)
+			throw new DOMException('Not a popover element', 'NotSupportedError');
+		if (!this.isConnected)
+			throw new DOMException('Popover element is disconnected', 'InvalidStateError');
+		if (api.popoverOpen(this))
+			return;
+		if (mode === 'auto')
+			_popoverHideAutoExcept(this);
+		const bt = new ToggleEvent('beforetoggle', {
+			cancelable: true, oldState: 'closed', newState: 'open',
+		});
+		if (!dispatch(this, bt))
+			return;
+		if (!this.isConnected || this.popover === null)
+			return;
+		api.setPopoverOpen(this, true);
+		if (mode === 'auto' && !_openPopovers.includes(this))
+			_openPopovers.push(this);
+		addTimer(() => {
+			if (api.popoverOpen(this))
+				dispatch(this, new ToggleEvent('toggle', {
+					oldState: 'closed', newState: 'open',
+				}));
+		}, 0, [], false);
+	}
+	hidePopover() {
+		if (this.popover === null)
+			throw new DOMException('Not a popover element', 'NotSupportedError');
+		if (!api.popoverOpen(this))
+			return;
+		const bt = new ToggleEvent('beforetoggle', {
+			cancelable: false, oldState: 'open', newState: 'closed',
+		});
+		dispatch(this, bt);
+		api.setPopoverOpen(this, false);
+		const idx = _openPopovers.indexOf(this);
+		if (idx >= 0)
+			_openPopovers.splice(idx, 1);
+		addTimer(() => {
+			if (!api.popoverOpen(this))
+				dispatch(this, new ToggleEvent('toggle', {
+					oldState: 'open', newState: 'closed',
+				}));
+		}, 0, [], false);
+	}
+	togglePopover(force) {
+		if (this.popover === null)
+			throw new DOMException('Not a popover element', 'NotSupportedError');
+		const isOpen = api.popoverOpen(this);
+		const wantOpen = force === undefined ? !isOpen : !!force;
+		if (wantOpen) {
+			if (!isOpen)
+				this.showPopover();
+		} else {
+			if (isOpen)
+				this.hidePopover();
+		}
+		return api.popoverOpen(this);
+	}
+}
+const _openPopovers = [];
+function _popoverContainsOrInvokes(pop, node) {
+	for (let n = node; n; n = api.up(n)) {
+		if (n === pop)
+			return true;
+		if (n instanceof Element && n.popoverTargetElement === pop)
+			return true;
+	}
+	return false;
+}
+function _popoverHideAutoExcept(keep) {
+	for (let i = _openPopovers.length - 1; i >= 0; i--) {
+		const p = _openPopovers[i];
+		if (!p.isConnected || !api.popoverOpen(p)) {
+			_openPopovers.splice(i, 1);
+			continue;
+		}
+		if (p === keep || _popoverContainsOrInvokes(p, keep))
+			continue;
+		try { p.hidePopover(); } catch (e) {}
+	}
+}
+function _popoverLightDismiss(target) {
+	for (let i = _openPopovers.length - 1; i >= 0; i--) {
+		const p = _openPopovers[i];
+		if (!p.isConnected || !api.popoverOpen(p)) {
+			_openPopovers.splice(i, 1);
+			continue;
+		}
+		if (_popoverContainsOrInvokes(p, target))
+			break;
+		try { p.hidePopover(); } catch (e) {}
+	}
+}
+function _popoverEscapeDismiss() {
+	for (let i = _openPopovers.length - 1; i >= 0; i--) {
+		const p = _openPopovers[i];
+		if (!p.isConnected || !api.popoverOpen(p)) {
+			_openPopovers.splice(i, 1);
+			continue;
+		}
+		try { p.hidePopover(); } catch (e) {}
+		break;
+	}
 }
 reflect(HTMLElement, ['lang', 'dir', 'accessKey', 'slot', 'nonce',
 	'autocapitalize', 'enterKeyHint', 'inputMode', 'contentEditable',
@@ -3676,7 +3829,7 @@ reflect(HTMLScriptElement, ['src'], 'url');
 reflect(HTMLScriptElement, ['type', 'charset', 'crossOrigin', 'integrity',
 	'referrerPolicy', 'event', 'htmlFor']);
 reflect(HTMLScriptElement, ['async', 'defer', 'noModule'], 'bool');
-HTMLScriptElement.supports = (t) => t === 'classic' || t === 'module';
+HTMLScriptElement.supports = (t) => t === 'classic' || t === 'module' || t === 'importmap';
 
 /*
  * The CSS object model, what scripts read of it: a style element's
@@ -5367,6 +5520,39 @@ reflect(HTMLButtonElement, ['name', 'value']);
 reflect(HTMLButtonElement, ['formAction'], 'url');
 reflect(HTMLButtonElement, ['disabled', 'autofocus', 'formNoValidate'],
 	'bool');
+for (const C of [HTMLButtonElement, HTMLInputElement]) {
+	Object.defineProperties(C.prototype, {
+		popoverTargetElement: {
+			get() {
+				if (this._popoverTarget !== undefined)
+					return this._popoverTarget;
+				const id = api.getAttr(this, 'popovertarget');
+				if (!id)
+					return null;
+				const root = this.getRootNode ? this.getRootNode() : document;
+				return root && root.getElementById ? root.getElementById(id) :
+					(document ? document.getElementById(id) : null);
+			},
+			set(v) {
+				if (v === null) {
+					this._popoverTarget = null;
+					api.removeAttr(this, 'popovertarget');
+				} else if (v instanceof Element) {
+					this._popoverTarget = v;
+				}
+			},
+			configurable: true,
+		},
+		popoverTargetAction: {
+			get() {
+				const v = (api.getAttr(this, 'popovertargetaction') || '').toLowerCase();
+				return v === 'show' || v === 'hide' ? v : 'toggle';
+			},
+			set(v) { api.setAttr(this, 'popovertargetaction', String(v)); },
+			configurable: true,
+		},
+	});
+}
 html('HTMLSelectElement', ['select'], (B) => class extends formControl(B) {
 	get options() {
 		const a = list(query(this, 'option', 0));
@@ -7940,6 +8126,24 @@ class ReadableStream {
 		}
 	}
 }
+class ByteLengthQueuingStrategy {
+	constructor(init) {
+		if (!init || typeof init !== 'object' || !('highWaterMark' in init))
+			throw new TypeError('highWaterMark is required');
+		this._hwm = Number(init.highWaterMark);
+	}
+	get highWaterMark() { return this._hwm; }
+	size(chunk) { return chunk ? chunk.byteLength : undefined; }
+}
+class CountQueuingStrategy {
+	constructor(init) {
+		if (!init || typeof init !== 'object' || !('highWaterMark' in init))
+			throw new TypeError('highWaterMark is required');
+		this._hwm = Number(init.highWaterMark);
+	}
+	get highWaterMark() { return this._hwm; }
+	size() { return 1; }
+}
 
 const STATUS_TEXT = { 200: 'OK', 201: 'Created', 204: 'No Content',
 	301: 'Moved Permanently', 302: 'Found', 304: 'Not Modified',
@@ -10280,8 +10484,17 @@ api.workerEvent = function (id, type, data, portIds) {
 
 const CSS = {
 	supports(a, b) {
-		const t = b === undefined ? String(a) : a + ':' + b;
-		return !/^\s*selector\(/.test(t);
+		if (b !== undefined)
+			return !!api.cssSupports('(' + String(a) + ':' + String(b) + ')');
+		const s = String(a).trim();
+		if (!s)
+			return false;
+		if (api.cssSupports(s))
+			return true;
+		/* 1-arg CSS.supports("display: flex") accepts a bare declaration */
+		if (s[0] !== '(' && !/^not\b/i.test(s) && s.includes(':'))
+			return !!api.cssSupports('(' + s + ')');
+		return false;
 	},
 	escape: escapeIdent,
 };
@@ -13973,7 +14186,7 @@ const globals = {
 	localStorage: newStorage(true),
 	sessionStorage: newStorage(false),
 	EventTarget, Event, CustomEvent, UIEvent, MouseEvent, PointerEvent,
-	WheelEvent, KeyboardEvent, FocusEvent, InputEvent, SubmitEvent,
+	WheelEvent, KeyboardEvent, FocusEvent, InputEvent, SubmitEvent, ToggleEvent,
 	ProgressEvent, AnimationEvent, TransitionEvent, ErrorEvent, CloseEvent,
 	PopStateEvent, HashChangeEvent,
 	PromiseRejectionEvent, MessageEvent, Node, CharacterData, Text, CDATASection, Comment,
@@ -13994,7 +14207,7 @@ const globals = {
 	TreeWalker, NodeIterator: TreeWalker, Range,
 	NodeList: Array, HTMLCollection: Array, URL, URLSearchParams,
 	TextEncoder, TextDecoder, Blob, File, FileReader, FileReaderSync, DataTransfer, DragEvent, ClipboardEvent, FormData, Headers, Request,
-	ReadableStream, WebSocket, Worker,
+	ReadableStream, ByteLengthQueuingStrategy, CountQueuingStrategy, WebSocket, Worker,
 	Response, fetch, XMLHttpRequest, XMLHttpRequestEventTarget,
 	XMLHttpRequestUpload, AbortController, AbortSignal,
 	Storage, MutationObserver, MutationRecord, IntersectionObserver,
@@ -14177,7 +14390,8 @@ if (api.worker) {
 		'indexedDB', 'IDBFactory', 'IDBDatabase', 'IDBObjectStore', 'IDBTransaction',
 		'IDBRequest', 'IDBOpenDBRequest', 'IDBKeyRange', 'caches', 'CacheStorage', 'Cache', 'URL', 'URLSearchParams',
 		'TextEncoder', 'TextDecoder', 'Blob', 'File', 'FileReader', 'FileReaderSync', 'FormData',
-		'Headers', 'Request', 'Response', 'ReadableStream', 'WebSocket', 'Worker', 'fetch',
+		'Headers', 'Request', 'Response', 'ReadableStream',
+		'ByteLengthQueuingStrategy', 'CountQueuingStrategy', 'WebSocket', 'Worker', 'fetch',
 		'XMLHttpRequest', 'XMLHttpRequestEventTarget',
 		'XMLHttpRequestUpload', 'AbortController', 'AbortSignal', 'btoa',
 		'atob', 'setTimeout', 'setInterval', 'clearTimeout',
@@ -14400,12 +14614,43 @@ api.setDocument = function (d) {
 		lockEval();
 	Object.defineProperty(g, 'document', { value: d, writable: false,
 		configurable: true, enumerable: true });
-	/* import maps: "imports" only, no scopes */
-	for (const s of query(d, 'script[type=importmap]', 0)) {
+	/* import maps: "imports" and "scopes", normalizing URL-like keys */
+	const normKey = (k, base) => {
+		if (k.startsWith('/') || k.startsWith('./') || k.startsWith('../')) {
+			try { return new URL(k, base).href; } catch (e) { return k; }
+		}
+		try { return new URL(k).href; } catch (e) { return k; }
+	};
+	const addEntries = (obj, base, scope) => {
+		if (!obj || typeof obj !== 'object')
+			return;
+		for (const k of Object.keys(obj)) {
+			const v = obj[k];
+			if (typeof v !== 'string')
+				continue;
+			const nk = normKey(k, base);
+			let nv;
+			try { nv = new URL(v, base).href; } catch (e) { continue; }
+			if (nk.endsWith('/') && !nv.endsWith('/'))
+				continue;
+			api.mapModule(nk, nv, scope);
+		}
+	};
+	for (const s of query(d, 'script[type=importmap i]', 0)) {
 		try {
-			const m = JSON.parse(textOf(s)).imports || {};
-			for (const k of Object.keys(m))
-				api.mapModule(k, new URL(m[k], d.baseURI).href);
+			const j = JSON.parse(textOf(s));
+			if (!j || typeof j !== 'object')
+				continue;
+			const base = d.baseURI;
+			if (j.imports)
+				addEntries(j.imports, base, '');
+			if (j.scopes && typeof j.scopes === 'object') {
+				for (const sk of Object.keys(j.scopes)) {
+					let nsk;
+					try { nsk = new URL(sk, base).href; } catch (e) { continue; }
+					addEntries(j.scopes[sk], base, nsk);
+				}
+			}
 		} catch (e) {
 			report(e);
 		}

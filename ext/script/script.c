@@ -116,7 +116,11 @@ struct sctx {
 	double stopped;		/* the deadline already reported */
 	unsigned int intr_tick;	/* throttle clock_gettime in interrupt() */
 	soie_node *written;	/* document.write: the last inserted node */
-	char **map_from, **map_to;	/* the import map */
+	struct modmap {
+		char *scope;	/* NULL for top-level imports, else scope prefix */
+		char *from;
+		char *to;
+	} *maps;
 	int nmap;
 	/* documents scripts made (createHTMLDocument, DOMParser): inert,
 	 * freed with the context */
@@ -1348,6 +1352,27 @@ static JSValue n_states(JSContext *js, JSValueConst this, int argc,
 	return JS_UNDEFINED;
 }
 
+/* popoverOpen(el) / setPopoverOpen(el, open): :popover-open state */
+static JSValue n_popover_open(JSContext *js, JSValueConst this, int argc,
+	JSValueConst *argv)
+{
+	NODE(0, n);
+
+	(void)this;
+	return JS_NewBool(js, soie_element_popover_open(n));
+}
+
+static JSValue n_set_popover_open(JSContext *js, JSValueConst this, int argc,
+	JSValueConst *argv)
+{
+	NODE(0, n);
+	int open = argc > 1 ? JS_ToBool(js, argv[1]) : 0;
+
+	(void)this;
+	soie_element_set_popover_open(n, open > 0 ? 1 : 0);
+	return JS_UNDEFINED;
+}
+
 /* shadowCss(root, text): its adopted style sheets */
 static JSValue n_shadow_css(JSContext *js, JSValueConst this, int argc,
 	JSValueConst *argv)
@@ -1699,6 +1724,18 @@ static JSValue n_media(JSContext *js, JSValueConst this, int argc,
 	m = soie_media_matches(ctx_of(js)->doc, q);
 	JS_FreeCString(js, q);
 	return JS_NewBool(js, m);
+}
+
+static JSValue n_css_supports(JSContext *js, JSValueConst this, int argc,
+	JSValueConst *argv)
+{
+	int ok;
+	STR(0, q);
+
+	(void)this;
+	ok = soie_css_supports(q);
+	JS_FreeCString(js, q);
+	return JS_NewBool(js, ok);
 }
 
 /* Natives: the host */
@@ -3231,18 +3268,51 @@ static JSValue n_random(JSContext *js, JSValueConst this, int argc,
 	return JS_NewArrayBufferCopy(js, buf, (size_t)n);
 }
 
+static char *mod_resolve_url(const struct sctx *c, const char *base,
+	const char *name, int strict_bare);
+
+static JSValue n_meta_resolve(JSContext *js, JSValueConst this, int argc,
+	JSValueConst *argv, int magic, JSValue *data)
+{
+	struct sctx *c = ctx_of(js);
+	const char *base, *spec;
+	char *res;
+	JSValue ret;
+
+	(void)this;
+	(void)magic;
+	if (argc < 1)
+		return JS_ThrowTypeError(js, "import.meta.resolve requires a specifier");
+	spec = JS_ToCString(js, argv[0]);
+	if (!spec)
+		return JS_EXCEPTION;
+	base = JS_ToCString(js, data[0]);
+	res = mod_resolve_url(c, base ? base : "", spec, 1);
+	if (base)
+		JS_FreeCString(js, base);
+	JS_FreeCString(js, spec);
+	if (!res)
+		return JS_ThrowTypeError(js, "failed to resolve module specifier");
+	ret = JS_NewString(js, res);
+	free(res);
+	return ret;
+}
+
 /* An import map entry: a specifier, or a prefix ending with '/' */
-/* import.meta.url of a compiled module: its own address, which
- * bundlers resolve their lazy chunks against (reddit's loader gave
- * "new URL(undefined)" for each of them) */
+/* import.meta.url & import.meta.resolve of a compiled module: its own
+ * address and import-map-aware resolver (Vite/Rolldown preloads use
+ * import.meta.resolve() to remap hashed CSS/JS chunks via importmap). */
 static void module_meta(JSContext *js, JSValueConst f, const char *url)
 {
 	JSValue meta = JS_GetImportMeta(js, JS_VALUE_GET_PTR(f));
+	JSValue uval, rfn;
 
 	if (JS_IsException(meta))
 		return;
-	JS_DefinePropertyValueStr(js, meta, "url", JS_NewString(js, url),
-		JS_PROP_C_W_E);
+	uval = JS_NewString(js, url);
+	rfn = JS_NewCFunctionData(js, n_meta_resolve, 1, 0, 1, &uval);
+	JS_DefinePropertyValueStr(js, meta, "url", uval, JS_PROP_C_W_E);
+	JS_DefinePropertyValueStr(js, meta, "resolve", rfn, JS_PROP_C_W_E);
 	JS_FreeValue(js, meta);
 }
 
@@ -3268,19 +3338,41 @@ static JSValue n_map_module(JSContext *js, JSValueConst this, int argc,
 	struct sctx *c = ctx_of(js);
 	STR(0, from);
 	STR(1, to);
+	const char *scope = NULL;
+	int i;
 
 	(void)this;
-	c->map_from = realloc(c->map_from, (size_t)(c->nmap + 1) *
-		sizeof(char *));
-	c->map_to = realloc(c->map_to, (size_t)(c->nmap + 1) *
-		sizeof(char *));
-	if (!c->map_from || !c->map_to)
+	if (argc >= 3 && !JS_IsUndefined(argv[2]) && !JS_IsNull(argv[2]))
+		scope = JS_ToCString(js, argv[2]);
+	if (scope && !*scope) {
+		JS_FreeCString(js, scope);
+		scope = NULL;
+	}
+	/* Overwrite existing identical (scope, from) entry if present */
+	for (i = 0; i < c->nmap; i++) {
+		int same_scope = (!c->maps[i].scope && !scope) ||
+			(c->maps[i].scope && scope && !strcmp(c->maps[i].scope, scope));
+		if (same_scope && !strcmp(c->maps[i].from, from)) {
+			free(c->maps[i].to);
+			c->maps[i].to = strdup(to);
+			JS_FreeCString(js, from);
+			JS_FreeCString(js, to);
+			if (scope)
+				JS_FreeCString(js, scope);
+			return JS_UNDEFINED;
+		}
+	}
+	c->maps = realloc(c->maps, (size_t)(c->nmap + 1) * sizeof(*c->maps));
+	if (!c->maps)
 		abort();
-	c->map_from[c->nmap] = strdup(from);
-	c->map_to[c->nmap] = strdup(to);
+	c->maps[c->nmap].scope = scope ? strdup(scope) : NULL;
+	c->maps[c->nmap].from = strdup(from);
+	c->maps[c->nmap].to = strdup(to);
 	c->nmap++;
 	JS_FreeCString(js, from);
 	JS_FreeCString(js, to);
+	if (scope)
+		JS_FreeCString(js, scope);
 	return JS_UNDEFINED;
 }
 
@@ -7262,6 +7354,8 @@ static const JSCFunctionListEntry natives[] = {
 	JS_CFUNC_DEF("shadowCss", 2, n_shadow_css),
 	JS_CFUNC_DEF("defined", 1, n_defined),
 	JS_CFUNC_DEF("states", 2, n_states),
+	JS_CFUNC_DEF("popoverOpen", 1, n_popover_open),
+	JS_CFUNC_DEF("setPopoverOpen", 2, n_set_popover_open),
 	JS_CFUNC_DEF("shadows", 1, n_shadows),
 	JS_CFUNC_DEF("connected", 1, n_connected),
 	JS_CFUNC_DEF("newDocument", 2, n_new_document),
@@ -7304,6 +7398,7 @@ static const JSCFunctionListEntry natives[] = {
 	JS_CFUNC_DEF("viewport", 0, n_viewport),
 	JS_CFUNC_DEF("scroll", 2, n_scroll),
 	JS_CFUNC_DEF("media", 1, n_media),
+	JS_CFUNC_DEF("cssSupports", 1, n_css_supports),
 	JS_CFUNC_DEF("clipWrite", 1, n_clip_write),
 	JS_CFUNC_DEF("clipRead", 0, n_clip_read),
 	JS_CFUNC_DEF("resolve", 2, n_resolve),
@@ -7336,7 +7431,7 @@ static const JSCFunctionListEntry natives[] = {
 	JS_CFUNC_DEF("mseControl", 5, n_mse_control),
 	JS_CFUNC_DEF("utf8Decode", 1, n_utf8_decode),
 	JS_CFUNC_DEF("utf8Encode", 1, n_utf8_encode),
-	JS_CFUNC_DEF("mapModule", 2, n_map_module),
+	JS_CFUNC_DEF("mapModule", 3, n_map_module),
 	JS_CFUNC_DEF("workerNew", 2, n_worker_new),
 	JS_CFUNC_DEF("csp", 4, n_csp),
 	JS_CFUNC_DEF("workerRun", 2, n_worker_run),
@@ -7402,37 +7497,130 @@ static const JSCFunctionListEntry natives[] = {
 
 /* Modules: specifiers are URLs, fetched through the host. */
 
-static char *mod_normalize(JSContext *js, const char *base, const char *name,
-	void *opaque)
+static int mod_is_url_like(const char *s)
 {
-	struct sctx *c = opaque;
-	char *u = NULL, *r;
+	const char *p;
+
+	if (!s || !*s)
+		return 0;
+	if (s[0] == '/' ||
+	    (s[0] == '.' && (s[1] == '/' || (s[1] == '.' && s[2] == '/'))))
+		return 1;
+	if ((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z')) {
+		for (p = s + 1; *p; p++) {
+			if (*p == ':')
+				return 1;
+			if (!((*p >= 'a' && *p <= 'z') ||
+			      (*p >= 'A' && *p <= 'Z') ||
+			      (*p >= '0' && *p <= '9') ||
+			      *p == '+' || *p == '-' || *p == '.'))
+				break;
+		}
+	}
+	return 0;
+}
+
+/* Look up norm in the import map entries belonging to scope (NULL = top-level).
+ * Exact match wins; else longest trailing-'/' prefix match. */
+static char *mod_map_lookup(const struct sctx *c, const char *scope,
+	const char *norm)
+{
 	size_t len, best = 0;
 	int i, k = -1;
 
-	/* the import map: exact, else the longest "prefix/" */
 	for (i = 0; i < c->nmap; i++) {
-		len = strlen(c->map_from[i]);
-		if (!strcmp(name, c->map_from[i])) {
+		if (scope ? (!c->maps[i].scope || strcmp(c->maps[i].scope, scope))
+			  : (c->maps[i].scope != NULL))
+			continue;
+		len = strlen(c->maps[i].from);
+		if (!strcmp(norm, c->maps[i].from)) {
 			k = i;
+			best = len;
 			break;
 		}
-		if (len > best && c->map_from[i][len - 1] == '/' &&
-		    !strncmp(name, c->map_from[i], len)) {
+		if (len > best && len > 0 && c->maps[i].from[len - 1] == '/' &&
+		    !strncmp(norm, c->maps[i].from, len)) {
 			best = len;
 			k = i;
 		}
 	}
-	if (k >= 0 && !strcmp(name, c->map_from[k])) {
-		u = strdup(c->map_to[k]);
-	} else if (k >= 0) {
-		u = malloc(strlen(c->map_to[k]) + strlen(name) + 1);
+	if (k < 0)
+		return NULL;
+	if (!strcmp(norm, c->maps[k].from))
+		return strdup(c->maps[k].to);
+	{
+		char *u = malloc(strlen(c->maps[k].to) + strlen(norm + best) + 1);
 		if (u)
-			sprintf(u, "%s%s", c->map_to[k], name + best);
-	} else {
-		u = soie_url_resolve(base, name);
+			sprintf(u, "%s%s", c->maps[k].to, norm + best);
+		return u;
 	}
-	r = js_strdup(js, u ? u : name);
+}
+
+static char *mod_resolve_url(const struct sctx *c, const char *base,
+	const char *name, int strict_bare)
+{
+	const char *ref = (base && *base) ? base : (c->url ? c->url : "");
+	char *as_url = NULL, *u = NULL;
+	const char *norm;
+
+	/* HTML Import Maps: resolve URL-like specifiers against referring URL
+	 * first so URL-keyed imports and scopes match relative imports. */
+	if (mod_is_url_like(name))
+		as_url = soie_url_resolve(ref, name);
+	norm = as_url ? as_url : name;
+
+	/* 1. Check matching scopes, longest (most specific) scope prefix first. */
+	if (c->nmap > 0 && *ref) {
+		size_t prev_max = (size_t)-1;
+		for (;;) {
+			const char *best_scope = NULL;
+			size_t best_len = 0;
+			int i;
+			for (i = 0; i < c->nmap; i++) {
+				const char *sc = c->maps[i].scope;
+				size_t sl;
+				if (!sc)
+					continue;
+				sl = strlen(sc);
+				if (sl >= prev_max || sl <= best_len)
+					continue;
+				if (!strcmp(sc, ref) ||
+				    (sl > 0 && sc[sl - 1] == '/' &&
+				     !strncmp(ref, sc, sl))) {
+					best_len = sl;
+					best_scope = sc;
+				}
+			}
+			if (!best_scope)
+				break;
+			u = mod_map_lookup(c, best_scope, norm);
+			if (u)
+				break;
+			prev_max = best_len;
+		}
+	}
+
+	/* 2. Check top-level "imports". */
+	if (!u && c->nmap > 0)
+		u = mod_map_lookup(c, NULL, norm);
+
+	/* 3. Fallback to resolved URL. */
+	if (!u) {
+		if (as_url)
+			return as_url;
+		return strict_bare ? NULL : soie_url_resolve(ref, name);
+	}
+	free(as_url);
+	return u;
+}
+
+static char *mod_normalize(JSContext *js, const char *base, const char *name,
+	void *opaque)
+{
+	struct sctx *c = opaque;
+	char *u = mod_resolve_url(c, base, name, 0);
+	char *r = js_strdup(js, u ? u : name);
+
 	free(u);
 	return r;
 }
@@ -7749,11 +7937,11 @@ static void stop(void *ctx)
 	}
 	JS_FreeValue(c->js, c->docw);
 	while (c->nmap--) {
-		free(c->map_from[c->nmap]);
-		free(c->map_to[c->nmap]);
+		free(c->maps[c->nmap].scope);
+		free(c->maps[c->nmap].from);
+		free(c->maps[c->nmap].to);
 	}
-	free(c->map_from);
-	free(c->map_to);
+	free(c->maps);
 	JS_FreeValue(c->js, c->proto_for);
 	JS_FreeValue(c->js, c->dispatch);
 	JS_FreeValue(c->js, c->tick);

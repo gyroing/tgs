@@ -31,7 +31,7 @@ static const struct {
 	{ "only-of-type", PC_ONLY_OF_TYPE }, { "open", PC_OPEN },
 	{ "optional", PC_OPTIONAL }, { "out-of-range", PC_FALSE },
 	{ "paused", PC_FALSE }, { "placeholder-shown", PC_PLACEHOLDER_SHOWN },
-	{ "playing", PC_FALSE }, { "popover-open", PC_FALSE },
+	{ "playing", PC_FALSE }, { "popover-open", PC_POPOVER_OPEN },
 	{ "read-only", PC_READ_ONLY }, { "read-write", PC_READ_WRITE },
 	{ "required", PC_REQUIRED }, { "root", PC_ROOT },
 	{ "scope", PC_ROOT }, { "target", PC_TARGET },
@@ -1211,6 +1211,8 @@ static int match_pseudo(const struct simple *s, const soie_node *el)
 			(!(t = attr(el, "value")) || !*t);
 	case PC_OPEN:
 		return attr(el, "open") != NULL;
+	case PC_POPOVER_OPEN:
+		return el->popover_open != 0;
 	case PC_HOST:
 		return is_host(el) && (!s->args ||
 			matches_outside(s->args, el));
@@ -1365,7 +1367,8 @@ static int pseudo_reads(int pc, const char *name)
 		{ PC_READ_ONLY, " readonly contenteditable disabled type " },
 		{ PC_READ_WRITE, " readonly contenteditable disabled type " },
 		{ PC_PLACEHOLDER_SHOWN, " placeholder value type " },
-		{ PC_OPEN, " open " }, { PC_LANG, " lang xml:lang " },
+		{ PC_OPEN, " open " }, { PC_POPOVER_OPEN, " popover " },
+		{ PC_LANG, " lang xml:lang " },
 		{ PC_DIR, " dir " }, { PC_DEFINED, " is " }
 	};
 	char w[64];

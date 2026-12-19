@@ -639,6 +639,22 @@ void soie_element_set_states(soie_node *el, const char *names)
 	style_changed(el, CH_ATTR);
 }
 
+void soie_element_set_popover_open(soie_node *el, int open)
+{
+	unsigned char v = open ? 1 : 0;
+
+	if (!el || el->type != SOIE_ELEMENT || el->popover_open == v)
+		return;
+	el->popover_open = v;
+	el->doc->u.doc->gen++;
+	style_changed(el, CH_ATTR);
+}
+
+int soie_element_popover_open(const soie_node *el)
+{
+	return el && el->type == SOIE_ELEMENT && el->popover_open != 0;
+}
+
 void soie_document_set_target(soie_node *doc, soie_node *el)
 {
 	struct docinfo *d;

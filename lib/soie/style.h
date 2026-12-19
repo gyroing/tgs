@@ -86,6 +86,8 @@ char *soie_node_dump_style(const soie_node *n, const char *props,
 /* Whether a media query list matches the document's last cascade
  * (its viewport and preferences); matchMedia() for scripts. */
 int soie_media_matches(const soie_node *doc, const char *query);
+/* Whether a CSS @supports condition string is supported by the engine. */
+int soie_css_supports(const char *cond);
 
 /* Resolve a URL reference against a base URL; free() the result. */
 char *soie_url_resolve(const char *base, const char *ref);

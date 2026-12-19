@@ -1184,6 +1184,58 @@ static void test_div255(void)
 	CHECK(bad == 0);
 }
 
+static void test_popover_and_supports(void)
+{
+	const char *html = "<!doctype html><div id=p popover>menu</div>"
+		"<dialog id=d popover open>dlg</dialog>";
+	soie_node *doc = soie_html_parse(html, strlen(html), NULL);
+	soie_node **els;
+	soie_style_options o;
+	size_t n;
+	char *v;
+
+	memset(&o, 0, sizeof(o));
+	o.width = 800;
+	o.height = 600;
+
+	CHECK(doc != NULL);
+	CHECK(soie_style_document(doc, &o) == 0);
+	els = soie_query(doc, "#p", 0, &n);
+	CHECK(n == 1);
+	v = soie_computed_value(els[0], NULL, "display");
+	CHECK(v && !strcmp(v, "none"));
+	free(v);
+	CHECK(soie_element_popover_open(els[0]) == 0);
+
+	soie_element_set_popover_open(els[0], 1);
+	CHECK(soie_element_popover_open(els[0]) == 1);
+	CHECK(soie_style_document(doc, &o) == 0);
+	v = soie_computed_value(els[0], NULL, "display");
+	CHECK(v && !strcmp(v, "block"));
+	free(v);
+
+	soie_element_set_popover_open(els[0], 0);
+	CHECK(soie_style_document(doc, &o) == 0);
+	v = soie_computed_value(els[0], NULL, "display");
+	CHECK(v && !strcmp(v, "none"));
+	free(v);
+	free(els);
+
+	/* <dialog popover open> stays visible even when not :popover-open */
+	els = soie_query(doc, "#d", 0, &n);
+	CHECK(n == 1);
+	v = soie_computed_value(els[0], NULL, "display");
+	CHECK(v && !strcmp(v, "block"));
+	free(v);
+	free(els);
+	soie_node_free(doc);
+
+	CHECK(soie_css_supports("(display: grid)") == 1);
+	CHECK(soie_css_supports("(anchor-name: --a)") == 0);
+	CHECK(soie_css_supports("(top: anchor(bottom))") == 0);
+	CHECK(soie_css_supports("selector(:popover-open)") == 1);
+}
+
 int main(void)
 {
 	soie_fonts_stub(1);
@@ -1211,6 +1263,7 @@ int main(void)
 	test_hit_inline();
 	test_damage_svg();
 	test_sheet_urls();
+	test_popover_and_supports();
 	printf("unit: %s (%d failures)\n", failures ? "FAIL" : "ok", failures);
 	return failures != 0;
 }

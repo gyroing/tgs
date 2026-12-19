@@ -11,6 +11,7 @@ noframes, param, rp, script, style, template, title { display: none; }
 embed[hidden] { display: inline; height: 0; width: 0; }
 input[type=hidden i] { display: none !important; }
 dialog:not([open]) { display: none; }
+[popover]:not(:popover-open):not(dialog[open]) { display: none; }
 /* scripts run: <noscript> holds raw text, never shown */
 @media (scripting) { noscript { display: none !important; } }
 
@@ -39,6 +40,13 @@ dialog {
   border: solid; padding: 1em; background-color: Canvas; color: CanvasText;
   width: fit-content; height: fit-content;
 }
+[popover] {
+  position: fixed; inset: 0; margin: auto;
+  border: solid; padding: 0.25em; overflow: auto;
+  background-color: Canvas; color: CanvasText;
+  width: fit-content; height: fit-content;
+}
+[popover]:popover-open { z-index: 9999999; }
 center { text-align: -webkit-center; }
 
 /* 15.3.4 Phrasing content */

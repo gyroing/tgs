@@ -424,3 +424,16 @@ int supports_match(const struct cvlist *l, int from, int to)
 	r = eval_condition(&c, &e, 1);
 	return cur_end(&c) && r == 1;
 }
+
+int soie_css_supports(const char *cond)
+{
+	struct cvlist l = { NULL, 0, 0 };
+	int ok;
+
+	if (!cond || !*cond)
+		return 0;
+	css_component_values(cond, strlen(cond), &l);
+	ok = supports_match(&l, 0, l.n);
+	cvlist_free(&l);
+	return ok;
+}

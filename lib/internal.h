@@ -129,6 +129,7 @@ struct soie_node {
 	unsigned char sheet;	/* <link>: its style sheet came (1), failed (2) */
 	unsigned char defined;	/* a custom element, upgraded: :defined */
 	unsigned char states;	/* it has custom states: :state() */
+	unsigned char popover_open; /* open popover: :popover-open */
 	unsigned char anim;	/* bit 0: an animation of it began, for
 				 * soie_animations() to tell scripts; the
 				 * others: a hash of its animation-name */
