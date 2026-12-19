@@ -507,7 +507,7 @@ int soie_media_tick_rect(soie_node *doc, int *repaint, float *rect)
 		if (st.duration != p->last.duration && st.duration > 0)
 			fire(&q, p->el, "durationchange");
 		if (!p->meta_fired && (st.duration > 0 || st.width > 0 ||
-		    st.time > 0 || (!st.paused && st.changes > 0))) {
+		    st.time > 0 || (!st.paused && !st.waiting && st.changes > 0))) {
 			p->meta_fired = 1;
 			fire(&q, p->el, "loadedmetadata");
 			fire(&q, p->el, "loadeddata");
@@ -515,7 +515,8 @@ int soie_media_tick_rect(soie_node *doc, int *repaint, float *rect)
 			fire(&q, p->el, "canplaythrough");
 		}
 		if (st.paused != p->last.paused)
-			fire(&q, p->el, st.paused ? "pause" : "playing");
+			fire(&q, p->el, st.paused ? "pause" :
+				(st.waiting ? "waiting" : "playing"));
 		else if (st.waiting != p->last.waiting && !st.paused)
 			fire(&q, p->el, st.waiting ? "waiting" : "playing");
 		if (st.seeks != p->last.seeks)
@@ -546,8 +547,8 @@ int soie_media_tick_rect(soie_node *doc, int *repaint, float *rect)
 			if (next < 0 || d < next)
 				next = d;
 		} else if ((!p->req || !p->meta_fired) && !st.error && !st.ended &&
-			 (next < 0 || next > 100))
-			next = 100;	/* a script feeds it or metadata pending */
+			 (next < 0 || next > 20))
+			next = 20;	/* a script feeds it or metadata pending */
 	}
 	/* the rest of the page did not change: its boxes are enough */
 	if (full)

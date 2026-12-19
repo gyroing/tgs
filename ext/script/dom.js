@@ -1869,9 +1869,13 @@ function insert(parent, node, ref) {
 			const mels = n instanceof HTMLMediaElement ? [n] :
 				(api.first(n) ? query(n, 'video, audio', 0) : []);
 			for (const mel of mels) {
-				if ((mel._wantPlay || mel.hasAttribute('autoplay')) && !api.playerState(mel)) {
+				const st = api.playerState(mel);
+				if (mel.isConnected && (mel._wantPlay || (mel.hasAttribute('autoplay') && !mel._userPaused)) &&
+				    (!st || st.paused)) {
 					addTimer(() => {
-						if ((mel._wantPlay || mel.hasAttribute('autoplay')) && !api.playerState(mel))
+						const st2 = api.playerState(mel);
+						if (mel.isConnected && (mel._wantPlay || (mel.hasAttribute('autoplay') && !mel._userPaused)) &&
+						    (!st2 || st2.paused))
 							mel.play().catch(() => {});
 					}, 10, [], false);
 				}
@@ -5813,10 +5817,15 @@ html('HTMLMediaElement', [], (B) => class extends B {
 						this._ms.readyState === 'ended' ? 4 : 2;
 			return 1;
 		}
-		if (s && (s.duration > 0 || s.width || s.time > 0 || !s.paused)) return 4;
+		if (s && (s.duration > 0 || s.width || s.time > 0 || (!s.paused && !s.waiting))) return 4;
 		return this._meta ? 4 : 0;
 	}
-	get networkState() { return (this._st || this._meta) ? 1 : 0; }
+	get networkState() {
+		const s = this._st;
+		if (s)
+			return (s.waiting && !s.duration && !s.width && !s.time) ? 2 : 1;
+		return this._meta ? 1 : 0;
+	}
 	get videoWidth() {
 		const s = this._st;
 		return (s && s.width) ? s.width : (this._meta ? this._meta.width : 0);
@@ -5907,6 +5916,7 @@ html('HTMLMediaElement', [], (B) => class extends B {
 	load() { mediaLoad(this, true); }
 	play() {
 		this._wantPlay = true;
+		this._userPaused = false;
 		if (api.player(this, M_PLAY, 0)) {
 			if (this._playbackRate && this._playbackRate !== 1)
 				api.player(this, M_RATE, this._playbackRate);
@@ -5943,6 +5953,7 @@ html('HTMLMediaElement', [], (B) => class extends B {
 	}
 	pause() {
 		this._wantPlay = false;
+		this._userPaused = true;
 		api.player(this, M_PAUSE, 0);
 	}
 	fastSeek(t) { this.currentTime = t; }
@@ -5963,6 +5974,16 @@ reflect(HTMLMediaElement, ['src'], 'url');
 reflect(HTMLMediaElement, ['preload', 'crossOrigin']);
 reflect(HTMLMediaElement, ['autoplay', 'loop', 'controls',
 	['defaultMuted', 'muted']], 'bool');
+for (const [k, v] of [
+	['NETWORK_EMPTY', 0], ['NETWORK_IDLE', 1],
+	['NETWORK_LOADING', 2], ['NETWORK_NO_SOURCE', 3],
+	['HAVE_NOTHING', 0], ['HAVE_METADATA', 1],
+	['HAVE_CURRENT_DATA', 2], ['HAVE_FUTURE_DATA', 3],
+	['HAVE_ENOUGH_DATA', 4],
+]) {
+	HTMLMediaElement[k] = v;
+	HTMLMediaElement.prototype[k] = v;
+}
 html('HTMLVideoElement', ['video'], (B) => class extends B {
 	getVideoPlaybackQuality() {
 		const s = this._st;
@@ -6067,6 +6088,7 @@ function mediaLoad(el, reload) {
 	el._loaded = src;
 	el._seekMark = undefined;
 	el._meta = null;
+	el._userPaused = false;
 	const mgen = el._mgen = (el._mgen || 0) + 1;
 	if (ms instanceof MediaSource && !el._ms) {
 		ms._attach(el);
@@ -6100,16 +6122,29 @@ function mediaLoad(el, reload) {
 			}, 20, [], false);
 		}
 	} else if (src) {
-		const isSwSrc = !!(!api.worker && typeof _swContainer !== 'undefined' &&
-			_swContainer && _swContainer._controller && _swContainer._controller._reg &&
-			src.startsWith(_swContainer._controller._reg.scope));
-		const wantAuto = el.hasAttribute('autoplay') || el._wantPlay;
-		if (wantAuto) {
+		const swReg = !api.worker && typeof _swContainer !== 'undefined' &&
+			_swContainer && _swContainer._controller && _swContainer._controller._reg;
+		let isSwSrc = false;
+		if (swReg && swReg.scope) {
+			isSwSrc = src.startsWith(swReg.scope);
+			if (!isSwSrc) {
+				try {
+					isSwSrc = new URL(src).origin === new URL(swReg.scope).origin;
+				} catch (_) {}
+			}
+		}
+		const shouldAuto = el._wantPlay ||
+			((el.isConnected || api.name(el) === 'audio') && el.hasAttribute('autoplay'));
+		if (shouldAuto) {
 			addTimer(() => {
 				if (el._mgen !== mgen) return;
 				if ((el._wantPlay || ((el.isConnected || api.name(el) === 'audio') && el.hasAttribute('autoplay'))) && !api.playerState(el))
 					el.play().catch(() => {});
-			}, 20, [], false);
+				else if ((isSwSrc || reload) && !api.playerState(el)) {
+					dispatch(el, new Event('loadstart'));
+					api.player(el, M_LOAD, 0);
+				}
+			}, el._wantPlay ? 0 : 10, [], false);
 		} else if (isSwSrc || reload) {
 			/* ServiceWorker-streamed media (e.g., Telegram /k/stream/...) and
 			 * explicit .load() calls must open the paused player so FFmpeg probes
@@ -6120,7 +6155,7 @@ function mediaLoad(el, reload) {
 					dispatch(el, new Event('loadstart'));
 					api.player(el, M_LOAD, 0);
 				}
-			}, 10, [], false);
+			}, 0, [], false);
 		}
 	}
 }
@@ -8522,7 +8557,8 @@ function fetch(input, init = {}) {
 			const netFetch = () => doRequestAsync(req.method, req.url, h, req._body,
 				req.credentials, req.mode).then(answered, () =>
 				reject(new TypeError('Failed to fetch')));
-			if (!api.worker && typeof _swInterceptFetch === 'function' &&
+			if (!api.worker && _swContainer && _swContainer._controller &&
+			    _swContainer._controller._wid &&
 			    /^(https?|file):/i.test(req.url)) {
 				_swInterceptFetch(req).then((swRes) => {
 					if (swRes) {
@@ -8660,9 +8696,9 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
 		this.readyState = n;
 		this._fire('readystatechange');
 	}
-	_fire(type) {
+	_fire(type, init) {
 		const ev = type === 'readystatechange' ? new Event(type) :
-			new ProgressEvent(type);
+			new ProgressEvent(type, init);
 		const h = this['on' + type];
 		ev.target = ev.currentTarget = this;
 		if (typeof h === 'function')
@@ -8697,6 +8733,45 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
 					headers: 'content-type: ' + d.type + '\r\n' });
 				return;
 			}
+			/* Route async XHR through the controlling ServiceWorker (e.g., hls.js
+			 * loading Telegram hls/, hls_quality_file/, hls_stream/ playlists & chunks) */
+			if (this._async && !api.worker && _swContainer &&
+			    _swContainer._controller && _swContainer._controller._wid &&
+			    /^(https?|file):/i.test(this._url)) {
+				const init = {
+					method: this._method,
+					headers: this._headers,
+					credentials: this.withCredentials ? 'include' : 'same-origin',
+					mode: 'cors',
+				};
+				if (b !== null)
+					init.body = b;
+				const req = new Request(this._url, init);
+				_swInterceptFetch(req, 30000).then((swRes) => {
+					if (this._aborted)
+						return;
+					if (!swRes) {
+						doRequestAsync(...args).then(done, () => done(null));
+						return;
+					}
+					let hstr = '';
+					swRes.headers.forEach((v, k) => { hstr += k + ': ' + v + '\r\n'; });
+					swRes.arrayBuffer().then((ab) => {
+						if (this._aborted)
+							return;
+						done({
+							status: swRes.status || 200,
+							url: swRes.url || this._url,
+							headers: hstr,
+							body: new Uint8Array(ab),
+						});
+					}, () => done(null));
+				}, () => {
+					if (!this._aborted)
+						doRequestAsync(...args).then(done, () => done(null));
+				});
+				return;
+			}
 			/* asynchronous ones in the background: the page lives
 			 * on while they wait */
 			if (this._async)
@@ -8721,11 +8796,15 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
 			this._raw = asBytes(r.body) || new Uint8Array(0);
 			this._text = null;
 			this._xml = undefined;
+			const sz = this._raw.byteLength;
+			const pinfo = { lengthComputable: true, loaded: sz, total: sz };
 			this._state(2);
 			this._state(3);
+			if (sz > 0)
+				this._fire('progress', pinfo);
 			this._state(4);
-			this._fire('load');
-			this._fire('loadend');
+			this._fire('load', pinfo);
+			this._fire('loadend', pinfo);
 		};
 		this._fire('loadstart');
 		if (this._async)

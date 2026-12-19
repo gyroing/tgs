@@ -360,7 +360,36 @@ static void test_service_worker(void)
 		"    w.onmessage = (e) => { w.terminate(); resolve(e.data); };\n"
 		"    w.postMessage('check');\n"
 		"  });\n"
-		"  console.log('SW1=' + JSON.stringify({ state: reg.active && reg.active.state, r1, r2, r3, pong, dw }));\n"
+		"  const xhrSw = await new Promise((resolve) => {\n"
+		"    const x = new XMLHttpRequest();\n"
+		"    x.open('GET', '/stream/media.mp4', true);\n"
+		"    x.responseType = 'arraybuffer';\n"
+		"    x.setRequestHeader('Range', 'bytes=4-19');\n"
+		"    x.onload = () => {\n"
+		"      const u = new Uint8Array(x.response || new ArrayBuffer(0));\n"
+		"      resolve({ st: x.status, len: u.length, b0: u[0], b15: u[15], cr: x.getResponseHeader('content-range') });\n"
+		"    };\n"
+		"    x.onerror = () => resolve({ st: -1 });\n"
+		"    x.send();\n"
+		"  });\n"
+		"  const xhrPass = await new Promise((resolve) => {\n"
+		"    const x = new XMLHttpRequest();\n"
+		"    x.open('GET', '/passthrough.txt', true);\n"
+		"    x.onload = () => resolve(x.responseText);\n"
+		"    x.onerror = () => resolve('ERR');\n"
+		"    x.send();\n"
+		"  });\n"
+		"  const v = document.createElement('video');\n"
+		"  const mConst = (HTMLMediaElement.HAVE_METADATA === 1 && v.HAVE_CURRENT_DATA === 2 && v.HAVE_FUTURE_DATA === 3 && v.HAVE_ENOUGH_DATA === 4 && HTMLMediaElement.NETWORK_LOADING === 2);\n"
+		"  const detAutoLoad = await new Promise((resolve) => {\n"
+		"    const dv = document.createElement('video');\n"
+		"    let ok = false;\n"
+		"    dv.addEventListener('loadstart', () => { ok = true; resolve(true); });\n"
+		"    dv.setAttribute('autoplay', '');\n"
+		"    dv.setAttribute('src', '/stream/media.mp4');\n"
+		"    setTimeout(() => { if (!ok) resolve(false); }, 500);\n"
+		"  });\n"
+		"  console.log('SW1=' + JSON.stringify({ state: reg.active && reg.active.state, r1, r2, r3, pong, dw, xhrSw, xhrPass, mConst, detAutoLoad }));\n"
 		"})().catch(e => console.error('SW1_ERR=' + e));\n"
 		"</script>";
 	const char *html2 =
@@ -392,6 +421,10 @@ static void test_service_worker(void)
 	CHECK(strstr(log_buf, "\"swScope\":true,\"dedScope\":false") != NULL);
 	CHECK(strstr(log_buf, "\"clientUrl\":\"https://pwa.test/index.html\"") != NULL);
 	CHECK(strstr(log_buf, "\"dw\":{\"dedScope\":true,\"swScope\":false}") != NULL);
+	CHECK(strstr(log_buf, "\"xhrSw\":{\"st\":206,\"len\":16,\"b0\":4,\"b15\":19,\"cr\":\"bytes 4-19/64\"}") != NULL);
+	CHECK(strstr(log_buf, "\"xhrPass\":\"from-network\"") != NULL);
+	CHECK(strstr(log_buf, "\"mConst\":true") != NULL);
+	CHECK(strstr(log_buf, "\"detAutoLoad\":true") != NULL);
 
 	/* Test C-to-ServiceWorker Range media fetch from background decoder thread */
 	{

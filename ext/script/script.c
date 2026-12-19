@@ -7551,12 +7551,25 @@ static void deliver_sw_reqs(struct sctx *c)
 	}
 }
 
+static size_t sw_origin_prefix_len(const char *url)
+{
+	const char *p, *s;
+
+	if (!url)
+		return 0;
+	p = strstr(url, "://");
+	if (!p)
+		return 0;
+	s = strchr(p + 3, '/');
+	return s ? (size_t)(s - url + 1) : strlen(url);
+}
+
 static int sw_c_fetch_hook(const char *url, const char *method,
 	const char *headers, int *out_status, char **out_headers,
 	char **out_body, size_t *out_len)
 {
-	struct sctx *c, *best = NULL;
-	size_t best_len = 0, ulen;
+	struct sctx *c, *best = NULL, *orig_best = NULL;
+	size_t best_len = 0, orig_len = 0, ulen;
 	struct sw_c_req *r;
 	struct timespec ts;
 	int handled = 0;
@@ -7566,7 +7579,7 @@ static int sw_c_fetch_hook(const char *url, const char *method,
 	ulen = strlen(url);
 	pthread_mutex_lock(&jobs_lock);
 	for (c = all_ctxs; c; c = c->ctx_next) {
-		size_t slen;
+		size_t slen, olen;
 		if (c->self || !c->sw_scope[0])
 			continue;
 		if (pthread_equal(pthread_self(), c->owner_tid))
@@ -7576,8 +7589,18 @@ static int sw_c_fetch_hook(const char *url, const char *method,
 		    slen > best_len) {
 			best = c;
 			best_len = slen;
+		} else if (!best) {
+			olen = sw_origin_prefix_len(c->sw_scope);
+			if (olen > 0 && olen <= ulen &&
+			    !memcmp(url, c->sw_scope, olen) &&
+			    olen > orig_len) {
+				orig_best = c;
+				orig_len = olen;
+			}
 		}
 	}
+	if (!best)
+		best = orig_best;
 	if (!best) {
 		pthread_mutex_unlock(&jobs_lock);
 		return 1;

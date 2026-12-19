@@ -84,7 +84,8 @@ static int64_t frame_duration(const AVFrame *fr)
 #endif
 }
 
-#define CHUNK (1 << 20)		/* bytes per range request */
+#define FIRST_CHUNK (64 << 10)	/* initial probe: fast audio onset & safe for small SW streams */
+#define CHUNK (512 << 10)	/* bytes per range request (aligned to 512 KB parts) */
 #define NFRAMES 4		/* decoded frames waiting */
 #define MAX_PIXELS (1280 * 720)	/* frames are scaled down to this */
 #define PCM_FRAMES 32768	/* sound waiting, in stereo frames */
@@ -272,9 +273,18 @@ static int fetch_range(struct source *s, int64_t pos)
 	soie_request rq;
 	soie_response res;
 	char headers[96], *cr;
+	int64_t end;
 
+	if (s->size < 0 && pos == 0)
+		end = FIRST_CHUNK - 1;
+	else
+		end = ((pos / CHUNK) + 1) * CHUNK - 1;
+	if (s->size > 0 && end >= s->size)
+		end = s->size - 1;
+	if (end < pos)
+		return -1;
 	snprintf(headers, sizeof(headers), "Range: bytes=%lld-%lld\r\n",
-		(long long)pos, (long long)(pos + CHUNK - 1));
+		(long long)pos, (long long)end);
 	memset(&rq, 0, sizeof(rq));
 	rq.url = s->url;
 	rq.headers = headers;
@@ -373,7 +383,7 @@ static double clock_now(struct player *p)
 {
 	double r = p->playback_rate > 0 ? p->playback_rate : 1.0;
 
-	if (!p->started)
+	if (!p->started || !p->opened)
 		return p->base;
 	if (p->audio_clock >= 0) {
 		/* read at each write to the card (every 80 ms or so):
@@ -888,8 +898,8 @@ static int open_media(struct player *p)
 		return -1;
 	p->fmt->pb = io;
 	p->fmt->flags |= AVFMT_FLAG_CUSTOM_IO;
-	p->fmt->probesize = 2 * 1024 * 1024;
-	p->fmt->max_analyze_duration = 5 * AV_TIME_BASE;
+	p->fmt->probesize = 512 * 1024;
+	p->fmt->max_analyze_duration = 2 * AV_TIME_BASE;
 	if (avformat_open_input(&p->fmt,
 	    (p->src.url && !strncmp(p->src.url, "blob:", 5)) ? NULL : p->src.url,
 	    NULL, NULL) < 0) {
@@ -938,7 +948,10 @@ static int open_media(struct player *p)
 		p->as = -1;
 	}
 	p->opened = 1;
+	if (p->playing)
+		p->started = now();
 	p->changes++;
+	pthread_cond_broadcast(&p->cond);
 	pthread_mutex_unlock(&p->lock);
 	return 0;
 }
@@ -1249,7 +1262,7 @@ static void start_audio(struct player *p)
 		ss.channels = 2;
 		ba.maxlength = (uint32_t)-1;
 		ba.tlength   = ss.rate * 4u / 8u;  /* 125 ms target latency */
-		ba.prebuf    = (uint32_t)-1;
+		ba.prebuf    = ss.rate * 4u / 25u; /* ~40 ms prebuf for fast audio start */
 		ba.minreq    = (uint32_t)-1;
 		ba.fragsize  = (uint32_t)-1;
 		p->dev = pa_simple_new(NULL, "tgs", PA_STREAM_PLAYBACK,
@@ -2301,7 +2314,7 @@ static void state(void *h, soie_media_state *st)
 	st->height = p->height;
 	st->error = p->error;
 	st->changes = p->changes;
-	st->waiting = p->waiting;
+	st->waiting = p->waiting || (!p->source && !p->opened && !p->error);
 	st->seeks = p->seeks;
 	st->decoded = p->decoded;
 	st->dropped = p->dropped;
