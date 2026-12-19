@@ -49,6 +49,7 @@ static void tgs_log_console(int kind, const char *text) {
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <pthread.h>
 #include <quickjs.h>
@@ -56,6 +57,7 @@ static void tgs_log_console(int kind, const char *text) {
 #include <soie/soie.h>
 #include <soie/ext.h>
 #include "digest.h"
+#include "sab.h"
 #ifdef SOIE_WASM
 extern const JSCFunctionListEntry soie_wamr_natives[];
 extern const size_t soie_wamr_natives_count;
@@ -3435,12 +3437,23 @@ static void ws_dispatch(struct sctx *c, unsigned int ws_id, int kind,
 static int extract_port_ids(JSContext *js, JSValueConst arr,
 	unsigned int *out, int cap);
 
-/* SharedArrayBuffer allocator shared across the page and its workers */
+/* SharedArrayBuffer allocator shared across the page and its workers.
+ * Normal JS SharedArrayBuffers use calloc (magic == 0).
+ * Wasm shared WebAssembly.Memory uses mmap (magic == SOIE_SAB_WASM_MAGIC)
+ * with a leading header page so data stays page-aligned for mprotect grow. */
 struct sab_hdr {
+	uint32_t magic;
 	int ref;
-	int pad;
+	void *map_base;
+	size_t map_size;
+	void *wamr_mem;
+	soie_sab_wamr_dtor_t wamr_dtor;
 	uint64_t align;
 };
+
+#ifndef MAP_ANONYMOUS
+#define MAP_ANONYMOUS MAP_ANON
+#endif
 
 static void *sab_alloc(void *opaque, size_t size)
 {
@@ -3449,6 +3462,7 @@ static void *sab_alloc(void *opaque, size_t size)
 	(void)opaque;
 	if (!h)
 		return NULL;
+	h->magic = 0;
 	h->ref = 1;
 	return h + 1;
 }
@@ -3461,8 +3475,20 @@ static void sab_free(void *opaque, void *ptr)
 	if (!ptr)
 		return;
 	h = (struct sab_hdr *)ptr - 1;
-	if (__atomic_sub_fetch(&h->ref, 1, __ATOMIC_ACQ_REL) == 0)
-		free(h);
+	if (__atomic_sub_fetch(&h->ref, 1, __ATOMIC_ACQ_REL) == 0) {
+		if (h->magic == SOIE_SAB_WASM_MAGIC) {
+			void *map_base = h->map_base;
+			size_t map_size = h->map_size;
+			void *wmem = h->wamr_mem;
+			soie_sab_wamr_dtor_t dtor = h->wamr_dtor;
+			if (wmem && dtor)
+				dtor(wmem);
+			if (map_base && map_size > 0)
+				munmap(map_base, map_size);
+		} else {
+			free(h);
+		}
+	}
 }
 
 static void sab_dup(void *opaque, void *ptr)
@@ -3474,6 +3500,86 @@ static void sab_dup(void *opaque, void *ptr)
 		return;
 	h = (struct sab_hdr *)ptr - 1;
 	__atomic_add_fetch(&h->ref, 1, __ATOMIC_RELAXED);
+}
+
+void *soie_sab_alloc_wasm(size_t init_bytes, size_t max_bytes,
+	void *wamr_mem, soie_sab_wamr_dtor_t dtor)
+{
+	long ps = sysconf(_SC_PAGESIZE);
+	size_t page_sz = ps > 0 ? (size_t)ps : 4096;
+	size_t reserve = max_bytes > init_bytes ? max_bytes : init_bytes;
+	size_t total;
+	uint8_t *base, *data;
+	struct sab_hdr *h;
+
+	if (page_sz < sizeof(*h))
+		page_sz = 4096;
+	reserve = (reserve + page_sz - 1) & ~(page_sz - 1);
+	if (reserve == 0)
+		reserve = page_sz;
+	total = page_sz + reserve;
+	if (total < reserve)
+		return NULL;
+
+	base = mmap(NULL, total, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (base == MAP_FAILED)
+		return NULL;
+	if (mprotect(base, page_sz, PROT_READ | PROT_WRITE) != 0) {
+		munmap(base, total);
+		return NULL;
+	}
+	if (init_bytes > 0) {
+		size_t commit = (init_bytes + page_sz - 1) & ~(page_sz - 1);
+		if (mprotect(base + page_sz, commit, PROT_READ | PROT_WRITE) != 0) {
+			munmap(base, total);
+			return NULL;
+		}
+	}
+	data = base + page_sz;
+	h = (struct sab_hdr *)data - 1;
+	memset(h, 0, sizeof(*h));
+	h->magic = SOIE_SAB_WASM_MAGIC;
+	h->ref = 1;
+	h->map_base = base;
+	h->map_size = total;
+	h->wamr_mem = wamr_mem;
+	h->wamr_dtor = dtor;
+	return data;
+}
+
+void soie_sab_dup(void *ptr)
+{
+	sab_dup(NULL, ptr);
+}
+
+void soie_sab_free(void *ptr)
+{
+	sab_free(NULL, ptr);
+}
+
+void *soie_sab_get_wamr_mem(void *ptr)
+{
+	struct sab_hdr *h;
+
+	if (!ptr)
+		return NULL;
+	h = (struct sab_hdr *)ptr - 1;
+	if (h->magic != SOIE_SAB_WASM_MAGIC)
+		return NULL;
+	return h->wamr_mem;
+}
+
+void soie_sab_set_wamr_mem(void *ptr, void *wamr_mem, soie_sab_wamr_dtor_t dtor)
+{
+	struct sab_hdr *h;
+
+	if (!ptr)
+		return;
+	h = (struct sab_hdr *)ptr - 1;
+	if (h->magic != SOIE_SAB_WASM_MAGIC)
+		return;
+	h->wamr_mem = wamr_mem;
+	h->wamr_dtor = dtor;
 }
 
 /* Append m to *list; jobs_lock held */

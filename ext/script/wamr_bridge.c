@@ -6,8 +6,10 @@
 #include <pthread.h>
 #include <wasm_c_api.h>
 #include <quickjs.h>
+#include "sab.h"
 
 #define WAMR_MAX_INSTS 128
+#define WAMR_MAX_HOST_MEMS 128
 
 struct wamr_cb {
 	JSContext *js;
@@ -35,7 +37,9 @@ struct wamr_slot {
 	wasm_module_t *module;
 	wasm_instance_t *instance;
 	wasm_memory_t *memory; /* borrowed from exports */
-	JSValue mem_ab;        /* live zero-copy ArrayBuffer view of memory */
+	int mem_is_shared;
+	int mem_hid;           /* >= 0 if importing an unshared host memory */
+	JSValue mem_ab;        /* live zero-copy ArrayBuffer/SharedArrayBuffer view */
 	void *mem_ptr;
 	size_t mem_size;
 	wasm_extern_vec_t imports;
@@ -47,8 +51,66 @@ struct wamr_slot {
 	size_t nexports;
 };
 
+struct wamr_host_mem {
+	int used;
+	JSContext *js;
+	void *wamr_mem;
+	JSValue ab;
+	void *ptr;
+	size_t size;
+};
+
 static struct wamr_slot g_slots[WAMR_MAX_INSTS];
+static struct wamr_host_mem g_host_mems[WAMR_MAX_HOST_MEMS];
 static pthread_mutex_t g_wamr_lock = PTHREAD_MUTEX_INITIALIZER;
+static wasm_engine_t *g_persistent_engine = NULL;
+
+static void wamr_sab_mem_dtor(void *wmem)
+{
+	soie_wamr_mem_destroy(wmem, 0);
+}
+
+static void *wamr_alloc_shared_mem_cb(uint32_t init_pages, uint32_t max_pages,
+	uint32_t page_bytes)
+{
+	size_t init_bytes = (size_t)init_pages * page_bytes;
+	size_t max_bytes = (size_t)max_pages * page_bytes;
+	void *data, *wmem;
+
+	data = soie_sab_alloc_wasm(init_bytes, max_bytes, NULL, wamr_sab_mem_dtor);
+	if (!data)
+		return NULL;
+	wmem = soie_wamr_mem_create(init_pages, max_pages, 1, data);
+	if (!wmem) {
+		soie_sab_free(data);
+		return NULL;
+	}
+	soie_sab_set_wamr_mem(data, wmem, wamr_sab_mem_dtor);
+	return wmem;
+}
+
+static uint32_t wamr_notify_qjs_cb(void *addr, uint32_t count)
+{
+	return JS_AtomicsNotifyPtr(addr, count);
+}
+
+static int wamr_ensure_init(void)
+{
+	pthread_mutex_lock(&g_wamr_lock);
+	if (!g_persistent_engine) {
+		g_persistent_engine = wasm_engine_new();
+		if (g_persistent_engine) {
+			soie_wamr_set_atomic_notify_cb(wamr_notify_qjs_cb);
+			JS_AtomicsSetNotifyHook(soie_wamr_atomic_notify_addr);
+			soie_wamr_set_shared_mem_hooks(
+				wamr_alloc_shared_mem_cb,
+				soie_sab_dup,
+				soie_sab_free);
+		}
+	}
+	pthread_mutex_unlock(&g_wamr_lock);
+	return g_persistent_engine != NULL;
+}
 
 static char *wamr_strdup(const char *s)
 {
@@ -75,15 +137,33 @@ static int slot_valid_for(JSContext *js, int id)
 		g_slots[id].used && g_slots[id].js == js;
 }
 
+static int host_mem_valid_for(JSContext *js, int hid)
+{
+	return hid >= 0 && hid < WAMR_MAX_HOST_MEMS &&
+		g_host_mems[hid].used && g_host_mems[hid].js == js;
+}
+
 static void wamr_detach_mem(struct wamr_slot *s)
 {
 	if (s->js && !JS_IsUndefined(s->mem_ab)) {
-		JS_DetachArrayBuffer(s->js, s->mem_ab);
+		if (!s->mem_is_shared)
+			JS_DetachArrayBuffer(s->js, s->mem_ab);
 		JS_FreeValue(s->js, s->mem_ab);
 	}
 	s->mem_ab = JS_UNDEFINED;
 	s->mem_ptr = NULL;
 	s->mem_size = 0;
+}
+
+static void host_mem_detach(struct wamr_host_mem *hm)
+{
+	if (hm->js && !JS_IsUndefined(hm->ab)) {
+		JS_DetachArrayBuffer(hm->js, hm->ab);
+		JS_FreeValue(hm->js, hm->ab);
+	}
+	hm->ab = JS_UNDEFINED;
+	hm->ptr = NULL;
+	hm->size = 0;
 }
 
 static void wamr_free_slot(int id)
@@ -131,6 +211,23 @@ static void wamr_free_slot(int id)
 	pthread_mutex_lock(&g_wamr_lock);
 	memset(s, 0, sizeof(*s));
 	s->mem_ab = JS_UNDEFINED;
+	s->mem_hid = -1;
+	pthread_mutex_unlock(&g_wamr_lock);
+}
+
+static void wamr_free_host_mem(int hid)
+{
+	struct wamr_host_mem *hm;
+
+	if (hid < 0 || hid >= WAMR_MAX_HOST_MEMS || !g_host_mems[hid].used)
+		return;
+	hm = &g_host_mems[hid];
+	host_mem_detach(hm);
+	if (hm->wamr_mem)
+		soie_wamr_mem_destroy(hm->wamr_mem, 1);
+	pthread_mutex_lock(&g_wamr_lock);
+	memset(hm, 0, sizeof(*hm));
+	hm->ab = JS_UNDEFINED;
 	pthread_mutex_unlock(&g_wamr_lock);
 }
 
@@ -139,9 +236,14 @@ void soie_wamr_cleanup_ctx(JSContext *js)
 	int i;
 	if (!js)
 		return;
+	/* Free instances before unshared host memories they may reference */
 	for (i = 0; i < WAMR_MAX_INSTS; i++) {
 		if (g_slots[i].used && g_slots[i].js == js)
 			wamr_free_slot(i);
+	}
+	for (i = 0; i < WAMR_MAX_HOST_MEMS; i++) {
+		if (g_host_mems[i].used && g_host_mems[i].js == js)
+			wamr_free_host_mem(i);
 	}
 }
 
@@ -295,7 +397,7 @@ static JSValue n_wasm_validate(JSContext *js, JSValueConst this_val, int argc,
 	bool ok;
 
 	(void)this_val;
-	if (argc < 1)
+	if (argc < 1 || !wamr_ensure_init())
 		return JS_FALSE;
 	buf = JS_GetArrayBuffer(js, &len, argv[0]);
 	if (!buf || len == 0)
@@ -329,7 +431,7 @@ static JSValue n_wasm_inspect(JSContext *js, JSValueConst this_val, int argc,
 	JSValue out, imp_arr, exp_arr;
 
 	(void)this_val;
-	if (argc < 1)
+	if (argc < 1 || !wamr_ensure_init())
 		return JS_NULL;
 	buf = JS_GetArrayBuffer(js, &len, argv[0]);
 	if (!buf || len == 0)
@@ -393,6 +495,131 @@ static JSValue n_wasm_inspect(JSContext *js, JSValueConst this_val, int argc,
 	return out;
 }
 
+static void *extract_wamr_mem_from_js(JSContext *js, JSValueConst val,
+	int *out_hid)
+{
+	void *wmem = NULL;
+	JSValue pv;
+
+	if (out_hid)
+		*out_hid = -1;
+	if (!JS_IsObject(val))
+		return NULL;
+
+	/* Shared WebAssembly.Memory backed by sab_hdr */
+	pv = JS_GetPropertyStr(js, val, "_sab");
+	if (!JS_IsException(pv) && !JS_IsUndefined(pv) && !JS_IsNull(pv)) {
+		size_t blen = 0;
+		uint8_t *buf = JS_GetArrayBuffer(js, &blen, pv);
+		if (buf && !JS_IsArrayBuffer(pv))
+			wmem = soie_sab_get_wamr_mem(buf);
+		JS_FreeValue(js, pv);
+		if (wmem)
+			return wmem;
+	} else {
+		JS_FreeValue(js, pv);
+	}
+
+	/* Host-allocated unshared WebAssembly.Memory */
+	pv = JS_GetPropertyStr(js, val, "_hid");
+	if (!JS_IsException(pv) && JS_IsNumber(pv)) {
+		int32_t hid = -1;
+		JS_ToInt32(js, &hid, pv);
+		JS_FreeValue(js, pv);
+		if (host_mem_valid_for(js, hid)) {
+			if (out_hid)
+				*out_hid = hid;
+			return g_host_mems[hid].wamr_mem;
+		}
+	} else {
+		JS_FreeValue(js, pv);
+	}
+
+	/* Exported memory from another live instance in this context */
+	pv = JS_GetPropertyStr(js, val, "_id");
+	if (!JS_IsException(pv) && JS_IsNumber(pv)) {
+		int32_t eid = -1;
+		JS_ToInt32(js, &eid, pv);
+		JS_FreeValue(js, pv);
+		if (slot_valid_for(js, eid) && g_slots[eid].memory)
+			return soie_wamr_memory_get_raw(g_slots[eid].memory);
+	} else {
+		JS_FreeValue(js, pv);
+	}
+
+	return NULL;
+}
+
+static JSValue n_wasm_mem_new(JSContext *js, JSValueConst this_val, int argc,
+	JSValueConst *argv)
+{
+	uint32_t init = 0, max = 65536;
+	int shared = 0;
+	JSValue out;
+
+	(void)this_val;
+	if (!wamr_ensure_init())
+		return JS_ThrowInternalError(js, "WAMR init failed");
+	if (argc >= 1)
+		JS_ToUint32(js, &init, argv[0]);
+	if (argc >= 2 && !JS_IsUndefined(argv[1]) && !JS_IsNull(argv[1]))
+		JS_ToUint32(js, &max, argv[1]);
+	if (argc >= 3)
+		shared = JS_ToBool(js, argv[2]) > 0;
+
+	if (init > 65536 || max > 65536 || init > max)
+		return JS_ThrowRangeError(js, "Invalid WebAssembly.Memory size");
+
+	if (shared) {
+		void *wmem = wamr_alloc_shared_mem_cb(init, max, 65536);
+		void *data = NULL;
+		size_t sz = 0;
+		JSValue sab;
+
+		if (!wmem)
+			return JS_ThrowRangeError(js, "Failed to allocate shared WebAssembly.Memory");
+		soie_wamr_mem_info(wmem, &data, &sz, NULL, NULL, NULL);
+		sab = JS_NewArrayBuffer(js, (uint8_t *)data, sz, NULL, NULL, 1);
+		/* Drop creator ref; JS SharedArrayBuffer now owns a ref via sab_dup */
+		soie_sab_free(data);
+		if (JS_IsException(sab))
+			return JS_EXCEPTION;
+		out = JS_NewObject(js);
+		JS_SetPropertyStr(js, out, "shared", JS_TRUE);
+		JS_SetPropertyStr(js, out, "sab", sab);
+		return out;
+	} else {
+		int hid = -1, i;
+		void *wmem;
+
+		pthread_mutex_lock(&g_wamr_lock);
+		for (i = 0; i < WAMR_MAX_HOST_MEMS; i++) {
+			if (!g_host_mems[i].used) {
+				hid = i;
+				memset(&g_host_mems[hid], 0, sizeof(g_host_mems[hid]));
+				g_host_mems[hid].used = 1;
+				g_host_mems[hid].js = js;
+				g_host_mems[hid].ab = JS_UNDEFINED;
+				break;
+			}
+		}
+		pthread_mutex_unlock(&g_wamr_lock);
+		if (hid < 0)
+			return JS_ThrowInternalError(js, "WAMR host memory table full");
+
+		wmem = soie_wamr_mem_create(init, max, 0, NULL);
+		if (!wmem) {
+			wamr_free_host_mem(hid);
+			return JS_ThrowRangeError(js, "Failed to allocate WebAssembly.Memory");
+		}
+		g_host_mems[hid].wamr_mem = wmem;
+		out = JS_NewObject(js);
+		JS_SetPropertyStr(js, out, "shared", JS_FALSE);
+		JS_SetPropertyStr(js, out, "hid", JS_NewInt32(js, hid));
+		return out;
+	}
+}
+
 static JSValue n_wasm_instantiate(JSContext *js, JSValueConst this_val, int argc,
 	JSValueConst *argv)
 {
@@ -404,9 +631,15 @@ static JSValue n_wasm_instantiate(JSContext *js, JSValueConst this_val, int argc
 	wasm_importtype_vec_t imp_types;
 	wasm_exporttype_vec_t ex_types;
 	wasm_trap_t *trap = NULL;
+	void *imp_mems_stack[16];
+	void **imp_mems = imp_mems_stack;
+	uint32_t n_imp_mems = 0;
+	int first_imp_hid = -1;
 	JSValue imp_obj = JS_UNDEFINED, out, exp_obj;
 
 	(void)this_val;
+	if (!wamr_ensure_init())
+		return JS_ThrowInternalError(js, "WAMR init failed");
 	if (argc < 1)
 		return JS_ThrowTypeError(js, "WebAssembly bytes required");
 	buf = JS_GetArrayBuffer(js, &len, argv[0]);
@@ -426,6 +659,7 @@ static JSValue n_wasm_instantiate(JSContext *js, JSValueConst this_val, int argc
 			g_slots[id].used = 1;
 			g_slots[id].js = js;
 			g_slots[id].mem_ab = JS_UNDEFINED;
+			g_slots[id].mem_hid = -1;
 			break;
 		}
 	}
@@ -452,10 +686,19 @@ static JSValue n_wasm_instantiate(JSContext *js, JSValueConst this_val, int argc
 	memset(&imp_types, 0, sizeof(imp_types));
 	wasm_module_imports(s->module, &imp_types);
 	if (imp_types.size > 0) {
+		if (imp_types.size > 16) {
+			imp_mems = calloc(imp_types.size, sizeof(void *));
+			if (!imp_mems) {
+				wasm_importtype_vec_delete(&imp_types);
+				wamr_free_slot(id);
+				return JS_ThrowOutOfMemory(js);
+			}
+		}
 		wasm_extern_vec_new_uninitialized(&s->imports, imp_types.size);
 		s->imports.num_elems = imp_types.size;
 		s->imp_cbs = calloc(imp_types.size, sizeof(struct wamr_cb));
 		if (!s->imp_cbs) {
+			if (imp_mems != imp_mems_stack) free(imp_mems);
 			wasm_importtype_vec_delete(&imp_types);
 			wamr_free_slot(id);
 			return JS_ThrowOutOfMemory(js);
@@ -478,6 +721,7 @@ static JSValue n_wasm_instantiate(JSContext *js, JSValueConst this_val, int argc
 			if (!JS_IsUndefined(imp_obj)) {
 				JSValue mod_v = JS_GetPropertyStr(js, imp_obj, mod_name);
 				if (JS_IsException(mod_v)) {
+					if (imp_mems != imp_mems_stack) free(imp_mems);
 					wasm_importtype_vec_delete(&imp_types);
 					wamr_free_slot(id);
 					return JS_EXCEPTION;
@@ -486,6 +730,7 @@ static JSValue n_wasm_instantiate(JSContext *js, JSValueConst this_val, int argc
 					val = JS_GetPropertyStr(js, mod_v, fld_name);
 					if (JS_IsException(val)) {
 						JS_FreeValue(js, mod_v);
+						if (imp_mems != imp_mems_stack) free(imp_mems);
 						wasm_importtype_vec_delete(&imp_types);
 						wamr_free_slot(id);
 						return JS_EXCEPTION;
@@ -502,6 +747,7 @@ static JSValue n_wasm_instantiate(JSContext *js, JSValueConst this_val, int argc
 
 				if (!JS_IsFunction(js, val)) {
 					JS_FreeValue(js, val);
+					if (imp_mems != imp_mems_stack) free(imp_mems);
 					wasm_importtype_vec_delete(&imp_types);
 					wamr_free_slot(id);
 					return JS_ThrowTypeError(js,
@@ -548,7 +794,23 @@ static JSValue n_wasm_instantiate(JSContext *js, JSValueConst this_val, int argc
 				JS_FreeValue(js, val);
 				gl = gt ? wasm_global_new(s->store, gt, &init_v) : NULL;
 				s->imports.data[k] = gl ? wasm_global_as_extern(gl) : NULL;
-			} else if (kind == WASM_EXTERN_MEMORY || kind == WASM_EXTERN_TABLE) {
+			} else if (kind == WASM_EXTERN_MEMORY) {
+				int hid = -1;
+				void *wmem = extract_wamr_mem_from_js(js, val, &hid);
+				JS_FreeValue(js, val);
+				if (!wmem) {
+					if (imp_mems != imp_mems_stack) free(imp_mems);
+					wasm_importtype_vec_delete(&imp_types);
+					wamr_free_slot(id);
+					return JS_ThrowTypeError(js,
+						"WASM_LINK:Import %s.%s must be a WebAssembly.Memory",
+						mod_name, fld_name);
+				}
+				if (first_imp_hid < 0 && hid >= 0)
+					first_imp_hid = hid;
+				imp_mems[n_imp_mems++] = wmem;
+				s->imports.data[k] = wasm_extern_new_empty(s->store, kind);
+			} else if (kind == WASM_EXTERN_TABLE) {
 				JS_FreeValue(js, val);
 				s->imports.data[k] = wasm_extern_new_empty(s->store, kind);
 			} else {
@@ -556,6 +818,7 @@ static JSValue n_wasm_instantiate(JSContext *js, JSValueConst this_val, int argc
 			}
 
 			if (!s->imports.data[k]) {
+				if (imp_mems != imp_mems_stack) free(imp_mems);
 				wasm_importtype_vec_delete(&imp_types);
 				wamr_free_slot(id);
 				return JS_ThrowTypeError(js,
@@ -566,8 +829,16 @@ static JSValue n_wasm_instantiate(JSContext *js, JSValueConst this_val, int argc
 	}
 	wasm_importtype_vec_delete(&imp_types);
 
+	s->mem_hid = first_imp_hid;
 	s->js_exc_pending = 0;
+	if (n_imp_mems > 0)
+		soie_wamr_set_next_import_memories(imp_mems, n_imp_mems);
 	s->instance = wasm_instance_new_with_args(s->store, s->module, &s->imports, &trap, 1024 * 1024, 64 * 1024);
+	if (n_imp_mems > 0)
+		soie_wamr_set_next_import_memories(NULL, 0);
+	if (imp_mems != imp_mems_stack)
+		free(imp_mems);
+
 	if (trap) {
 		int had_exc = s->js_exc_pending;
 		char tbuf[256];
@@ -639,9 +910,29 @@ static JSValue n_wasm_instantiate(JSContext *js, JSValueConst this_val, int argc
 			}
 			JS_SetPropertyStr(js, exp_obj, name, JS_NewInt32(js, i));
 		} else if (kind == WASM_EXTERN_MEMORY) {
-			if (!s->memory && s->exports.data[i])
+			int is_sh = 0;
+			uint32_t max_p = 65536;
+			if (!s->memory && s->exports.data[i]) {
 				s->memory = wasm_extern_as_memory(s->exports.data[i]);
-			JS_SetPropertyStr(js, exp_obj, name, JS_NewString(js, "memory"));
+				if (s->memory) {
+					void *raw = soie_wamr_memory_get_raw(s->memory);
+					if (raw)
+						soie_wamr_mem_info(raw, NULL, NULL, NULL, &max_p, &is_sh);
+					s->mem_is_shared = is_sh;
+				}
+			} else if (s->exports.data[i]) {
+				wasm_memory_t *m = wasm_extern_as_memory(s->exports.data[i]);
+				void *raw = m ? soie_wamr_memory_get_raw(m) : NULL;
+				if (raw)
+					soie_wamr_mem_info(raw, NULL, NULL, NULL, &max_p, &is_sh);
+			}
+			{
+				JSValue mmeta = JS_NewObject(js);
+				JS_SetPropertyStr(js, mmeta, "kind", JS_NewString(js, "memory"));
+				JS_SetPropertyStr(js, mmeta, "shared", JS_NewBool(js, is_sh));
+				JS_SetPropertyStr(js, mmeta, "maximum", JS_NewUint32(js, max_p));
+				JS_SetPropertyStr(js, exp_obj, name, mmeta);
+			}
 		} else if (kind == WASM_EXTERN_GLOBAL) {
 			const wasm_globaltype_t *gt = wasm_externtype_as_globaltype_const(xt);
 			wasm_valkind_t vk = gt ?
@@ -757,12 +1048,29 @@ static JSValue n_wasm_call(JSContext *js, JSValueConst this_val, int argc,
 	if (args.data && args.data != stack_args)
 		wasm_val_vec_delete(&args);
 
-	/* If Wasm grew linear memory during the call, detach stale ArrayBuffer */
+	/* If Wasm grew linear memory during the call, invalidate stale buffer view */
 	if (s->memory && !JS_IsUndefined(s->mem_ab)) {
-		void *cur_p = wasm_memory_data(s->memory);
-		size_t cur_sz = wasm_memory_data_size(s->memory);
+		void *cur_p = NULL;
+		size_t cur_sz = 0;
+		void *raw = soie_wamr_memory_get_raw(s->memory);
+		if (raw) {
+			soie_wamr_mem_info(raw, &cur_p, &cur_sz, NULL, NULL, NULL);
+		} else {
+			cur_p = wasm_memory_data(s->memory);
+			cur_sz = wasm_memory_data_size(s->memory);
+		}
 		if (cur_p != s->mem_ptr || cur_sz != s->mem_size)
 			wamr_detach_mem(s);
+	}
+	if (s->mem_hid >= 0 && host_mem_valid_for(js, s->mem_hid)) {
+		struct wamr_host_mem *hm = &g_host_mems[s->mem_hid];
+		if (!JS_IsUndefined(hm->ab)) {
+			void *cur_p = NULL;
+			size_t cur_sz = 0;
+			soie_wamr_mem_info(hm->wamr_mem, &cur_p, &cur_sz, NULL, NULL, NULL);
+			if (cur_p != hm->ptr || cur_sz != hm->size)
+				host_mem_detach(hm);
+		}
 	}
 
 	if (trap) {
@@ -798,39 +1106,167 @@ static JSValue n_wasm_call(JSContext *js, JSValueConst this_val, int argc,
 	return ret;
 }
 
+/* mode 0: instance slot id, mode 1: host unshared memory hid, mode 2: SharedArrayBuffer */
 static JSValue n_wasm_mem_bytes(JSContext *js, JSValueConst this_val, int argc,
 	JSValueConst *argv)
 {
-	int32_t id = -1;
-	struct wamr_slot *s;
-	char *data;
-	size_t size;
+	int32_t mode = 0;
 
 	(void)this_val;
 	if (argc < 1)
 		return JS_NULL;
-	JS_ToInt32(js, &id, argv[0]);
-	if (!slot_valid_for(js, id) || !g_slots[id].memory)
-		return JS_NULL;
-	s = &g_slots[id];
-	data = wasm_memory_data(s->memory);
-	size = wasm_memory_data_size(s->memory);
-	if (!JS_IsUndefined(s->mem_ab) && s->mem_ptr == data && s->mem_size == size)
+	if (argc >= 2)
+		JS_ToInt32(js, &mode, argv[1]);
+
+	if (mode == 2) {
+		size_t cur_blen = 0, live_sz = 0;
+		uint8_t *buf = JS_GetArrayBuffer(js, &cur_blen, argv[0]);
+		void *wmem, *live_ptr = NULL;
+
+		if (!buf || JS_IsArrayBuffer(argv[0]))
+			return JS_NULL;
+		wmem = soie_sab_get_wamr_mem(buf);
+		if (!wmem)
+			return JS_DupValue(js, argv[0]);
+		soie_wamr_mem_info(wmem, &live_ptr, &live_sz, NULL, NULL, NULL);
+		if (live_ptr == buf && live_sz == cur_blen)
+			return JS_DupValue(js, argv[0]);
+		return JS_NewArrayBuffer(js, (uint8_t *)live_ptr, live_sz, NULL, NULL, 1);
+	}
+
+	if (mode == 1) {
+		int32_t hid = -1;
+		struct wamr_host_mem *hm;
+		void *data = NULL;
+		size_t size = 0;
+
+		JS_ToInt32(js, &hid, argv[0]);
+		if (!host_mem_valid_for(js, hid))
+			return JS_NULL;
+		hm = &g_host_mems[hid];
+		soie_wamr_mem_info(hm->wamr_mem, &data, &size, NULL, NULL, NULL);
+		if (!JS_IsUndefined(hm->ab) && hm->ptr == data && hm->size == size)
+			return JS_DupValue(js, hm->ab);
+		host_mem_detach(hm);
+		if (!data || size == 0) {
+			hm->ab = JS_NewArrayBufferCopy(js, (const uint8_t *)"", 0);
+		} else {
+			hm->ab = JS_NewArrayBuffer(js, (uint8_t *)data, size,
+				wamr_noop_free, NULL, 0);
+		}
+		if (JS_IsException(hm->ab)) {
+			hm->ab = JS_UNDEFINED;
+			return JS_EXCEPTION;
+		}
+		hm->ptr = data;
+		hm->size = size;
+		return JS_DupValue(js, hm->ab);
+	}
+
+	/* mode == 0: exported memory on instance slot */
+	{
+		int32_t id = -1;
+		struct wamr_slot *s;
+		void *data = NULL, *raw;
+		size_t size = 0;
+		int is_sh = 0;
+
+		JS_ToInt32(js, &id, argv[0]);
+		if (!slot_valid_for(js, id) || !g_slots[id].memory)
+			return JS_NULL;
+		s = &g_slots[id];
+		raw = soie_wamr_memory_get_raw(s->memory);
+		if (raw) {
+			soie_wamr_mem_info(raw, &data, &size, NULL, NULL, &is_sh);
+			s->mem_is_shared = is_sh;
+		} else {
+			data = wasm_memory_data(s->memory);
+			size = wasm_memory_data_size(s->memory);
+		}
+		if (!JS_IsUndefined(s->mem_ab) && s->mem_ptr == data && s->mem_size == size)
+			return JS_DupValue(js, s->mem_ab);
+		wamr_detach_mem(s);
+		if (s->mem_is_shared && data) {
+			s->mem_ab = JS_NewArrayBuffer(js, (uint8_t *)data, size,
+				NULL, NULL, 1);
+		} else if (!data || size == 0) {
+			s->mem_ab = JS_NewArrayBufferCopy(js, (const uint8_t *)"", 0);
+		} else {
+			s->mem_ab = JS_NewArrayBuffer(js, (uint8_t *)data, size,
+				wamr_noop_free, NULL, 0);
+		}
+		if (JS_IsException(s->mem_ab)) {
+			s->mem_ab = JS_UNDEFINED;
+			return JS_EXCEPTION;
+		}
+		s->mem_ptr = data;
+		s->mem_size = size;
 		return JS_DupValue(js, s->mem_ab);
-	wamr_detach_mem(s);
-	if (!data || size == 0) {
-		s->mem_ab = JS_NewArrayBufferCopy(js, (const uint8_t *)"", 0);
-	} else {
-		s->mem_ab = JS_NewArrayBuffer(js, (uint8_t *)data, size,
-			wamr_noop_free, NULL, 0);
 	}
-	if (JS_IsException(s->mem_ab)) {
-		s->mem_ab = JS_UNDEFINED;
-		return JS_EXCEPTION;
+}
+
+/* wasmMemGrow(target, delta, mode) -> old page count, or throws RangeError */
+static JSValue n_wasm_mem_grow(JSContext *js, JSValueConst this_val, int argc,
+	JSValueConst *argv)
+{
+	uint32_t delta = 0;
+	int32_t mode = 0, old_pages = -1;
+	void *wmem = NULL;
+
+	(void)this_val;
+	if (argc < 2)
+		return JS_ThrowTypeError(js, "wasmMemGrow(target, delta, mode)");
+	JS_ToUint32(js, &delta, argv[1]);
+	if (argc >= 3)
+		JS_ToInt32(js, &mode, argv[2]);
+
+	if (mode == 2) {
+		size_t blen = 0;
+		uint8_t *buf = JS_GetArrayBuffer(js, &blen, argv[0]);
+		if (!buf || JS_IsArrayBuffer(argv[0]))
+			return JS_ThrowRangeError(js, "Invalid shared WebAssembly.Memory");
+		wmem = soie_sab_get_wamr_mem(buf);
+		if (!wmem)
+			return JS_ThrowRangeError(js, "Invalid shared WebAssembly.Memory");
+		old_pages = soie_wamr_mem_grow(wmem, delta);
+		if (old_pages < 0)
+			return JS_ThrowRangeError(js, "WebAssembly.Memory.grow exceeds maximum");
+		return JS_NewInt32(js, old_pages);
 	}
-	s->mem_ptr = data;
-	s->mem_size = size;
-	return JS_DupValue(js, s->mem_ab);
+
+	if (mode == 1) {
+		int32_t hid = -1;
+		JS_ToInt32(js, &hid, argv[0]);
+		if (!host_mem_valid_for(js, hid))
+			return JS_ThrowRangeError(js, "Invalid WebAssembly.Memory");
+		wmem = g_host_mems[hid].wamr_mem;
+		old_pages = soie_wamr_mem_grow(wmem, delta);
+		if (old_pages < 0)
+			return JS_ThrowRangeError(js, "WebAssembly.Memory.grow exceeds maximum");
+		host_mem_detach(&g_host_mems[hid]);
+		return JS_NewInt32(js, old_pages);
+	}
+
+	/* mode == 0: instance slot exported memory */
+	{
+		int32_t id = -1;
+		struct wamr_slot *s;
+
+		JS_ToInt32(js, &id, argv[0]);
+		if (!slot_valid_for(js, id) || !g_slots[id].memory)
+			return JS_ThrowRangeError(js, "Invalid WebAssembly.Memory");
+		s = &g_slots[id];
+		wmem = soie_wamr_memory_get_raw(s->memory);
+		if (!wmem)
+			return JS_ThrowRangeError(js, "WebAssembly.Memory.grow failed");
+		old_pages = soie_wamr_mem_grow(wmem, delta);
+		if (old_pages < 0)
+			return JS_ThrowRangeError(js, "WebAssembly.Memory.grow exceeds maximum");
+		wamr_detach_mem(s);
+		if (s->mem_hid >= 0 && host_mem_valid_for(js, s->mem_hid))
+			host_mem_detach(&g_host_mems[s->mem_hid]);
+		return JS_NewInt32(js, old_pages);
+	}
 }
 
 static JSValue n_wasm_global_get(JSContext *js, JSValueConst this_val, int argc,
@@ -929,7 +1365,9 @@ const JSCFunctionListEntry soie_wamr_natives[] = {
 	JS_CFUNC_DEF("wasmInspect", 1, n_wasm_inspect),
 	JS_CFUNC_DEF("wasmInstantiate", 2, n_wasm_instantiate),
 	JS_CFUNC_DEF("wasmCall", 2, n_wasm_call),
-	JS_CFUNC_DEF("wasmMemBytes", 1, n_wasm_mem_bytes),
+	JS_CFUNC_DEF("wasmMemNew", 3, n_wasm_mem_new),
+	JS_CFUNC_DEF("wasmMemBytes", 2, n_wasm_mem_bytes),
+	JS_CFUNC_DEF("wasmMemGrow", 3, n_wasm_mem_grow),
 	JS_CFUNC_DEF("wasmGlobalGet", 2, n_wasm_global_get),
 	JS_CFUNC_DEF("wasmGlobalSet", 3, n_wasm_global_set),
 	JS_CFUNC_DEF("wasmFree", 1, n_wasm_free),

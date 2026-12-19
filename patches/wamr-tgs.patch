@@ -1,8 +1,181 @@
 diff --git a/core/iwasm/common/wasm_c_api.c b/core/iwasm/common/wasm_c_api.c
-index 8b6d4ba..e2f4c2f 100644
+index 8b6d4ba..883da35 100644
 --- a/core/iwasm/common/wasm_c_api.c
 +++ b/core/iwasm/common/wasm_c_api.c
-@@ -5012,8 +5012,20 @@ wasm_instance_new_with_args_ex(wasm_store_t *store, const wasm_module_t *module,
+@@ -4492,15 +4492,159 @@ wasm_memory_size(const wasm_memory_t *memory)
+     return 0;
+ }
+ 
++extern int32
++wasm_memory_enlarge_ret_old(WASMMemoryInstance *memory, uint32 inc_page_count);
++
+ bool
+ wasm_memory_grow(wasm_memory_t *memory, wasm_memory_pages_t delta)
+ {
+-    (void)memory;
++    void *raw = soie_wamr_memory_get_raw(memory);
++    return raw ? (soie_wamr_mem_grow(raw, delta) >= 0) : false;
++}
++
++void *
++soie_wamr_memory_get_raw(wasm_memory_t *memory)
++{
++    WASMModuleInstanceCommon *module_inst_comm;
++
++    if (!memory || !memory->inst_comm_rt)
++        return NULL;
++
++    module_inst_comm = memory->inst_comm_rt;
++#if WASM_ENABLE_INTERP != 0
++    if (module_inst_comm->module_type == Wasm_Module_Bytecode) {
++        WASMModuleInstance *module_inst =
++            (WASMModuleInstance *)module_inst_comm;
++        return (void *)module_inst->memories[memory->memory_idx_rt];
++    }
++#endif
++    return NULL;
++}
++
++void *
++soie_wamr_mem_create(uint32_t init_pages, uint32_t max_pages, int is_shared,
++                     void *prealloc_data)
++{
++#if WASM_ENABLE_INTERP != 0
++    WASMMemoryInstance *mem =
++        (WASMMemoryInstance *)calloc(1, sizeof(WASMMemoryInstance));
++    uint64 mem_data_size = (uint64)init_pages * 65536ULL;
++
++    if (!mem)
++        return NULL;
++
++    mem->module_type = Wasm_Module_Bytecode;
++    mem->num_bytes_per_page = 65536;
++    mem->cur_page_count = init_pages;
++    mem->max_page_count = max_pages;
++    mem->is_shared_memory = is_shared ? 1 : 0;
++    mem->ref_count = is_shared ? 1 : 0;
++    mem->_paddings[0] = is_shared ? 2 : 1;
++
++    if (prealloc_data) {
++        mem->memory_data = (uint8 *)prealloc_data;
++        mem->memory_data_size = mem_data_size;
++    }
++    else {
++        if (wasm_allocate_linear_memory(&mem->memory_data, is_shared != 0,
++                                        false, 65536, init_pages, max_pages,
++                                        &mem->memory_data_size)
++            != BHT_OK) {
++            free(mem);
++            return NULL;
++        }
++    }
++    mem->memory_data_end = mem->memory_data + mem->memory_data_size;
++    if (mem->memory_data_size > 0)
++        wasm_runtime_set_mem_bound_check_bytes(mem, mem->memory_data_size);
++    return (void *)mem;
++#else
++    (void)init_pages;
++    (void)max_pages;
++    (void)is_shared;
++    (void)prealloc_data;
++    return NULL;
++#endif
++}
++
++void
++soie_wamr_mem_destroy(void *wamr_mem, int free_linear)
++{
++#if WASM_ENABLE_INTERP != 0
++    WASMMemoryInstance *mem = (WASMMemoryInstance *)wamr_mem;
++    if (!mem)
++        return;
++    if (free_linear && mem->memory_data)
++        wasm_deallocate_linear_memory(mem);
++    free(mem);
++#else
++    (void)wamr_mem;
++    (void)free_linear;
++#endif
++}
++
++void
++soie_wamr_mem_info(void *wamr_mem, void **out_data, size_t *out_size,
++                   uint32_t *out_cur_pages, uint32_t *out_max_pages,
++                   int *out_is_shared)
++{
++#if WASM_ENABLE_INTERP != 0
++    WASMMemoryInstance *mem = (WASMMemoryInstance *)wamr_mem;
++    if (!mem)
++        return;
++#if WASM_ENABLE_SHARED_MEMORY != 0
++    shared_memory_lock(mem);
++#endif
++    if (out_data)
++        *out_data = (void *)mem->memory_data;
++    if (out_size)
++        *out_size = (size_t)mem->cur_page_count * mem->num_bytes_per_page;
++    if (out_cur_pages)
++        *out_cur_pages = mem->cur_page_count;
++    if (out_max_pages)
++        *out_max_pages = mem->max_page_count;
++    if (out_is_shared)
++        *out_is_shared = mem->is_shared_memory ? 1 : 0;
++#if WASM_ENABLE_SHARED_MEMORY != 0
++    shared_memory_unlock(mem);
++#endif
++#else
++    (void)wamr_mem;
++    (void)out_data;
++    (void)out_size;
++    (void)out_cur_pages;
++    (void)out_max_pages;
++    (void)out_is_shared;
++#endif
++}
++
++int32_t
++soie_wamr_mem_grow(void *wamr_mem, uint32_t delta)
++{
++#if WASM_ENABLE_INTERP != 0
++    return wasm_memory_enlarge_ret_old((WASMMemoryInstance *)wamr_mem, delta);
++#else
++    (void)wamr_mem;
+     (void)delta;
+-    LOG_WARNING("Calling wasm_memory_grow() by host is not supported."
+-                "Only allow growing a memory via the opcode memory.grow");
+-    return false;
++    return -1;
++#endif
++}
++
++#if WASM_ENABLE_SHARED_MEMORY == 0
++void
++soie_wamr_set_atomic_notify_cb(soie_wasm_atomic_notify_cb cb)
++{
++    (void)cb;
++}
++
++uint32_t
++soie_wamr_atomic_notify_addr(void *addr, uint32_t count)
++{
++    (void)addr;
++    (void)count;
++    return 0;
+ }
++#endif
+ 
+ #if WASM_ENABLE_INTERP != 0
+ static bool
+@@ -4929,8 +5073,6 @@ do_link(const wasm_instance_t *inst, const wasm_module_t *module,
+             case WASM_EXTERN_MEMORY:
+             case WASM_EXTERN_TABLE:
+             {
+-                LOG_WARNING("doesn't support import memories and tables for "
+-                            "now, ignore them");
+                 break;
+             }
+             default:
+@@ -5012,8 +5154,21 @@ wasm_instance_new_with_args_ex(wasm_store_t *store, const wasm_module_t *module,
       * will do the linking result check at the end of wasm_runtime_instantiate
       */
  
@@ -15,6 +188,7 @@ index 8b6d4ba..e2f4c2f 100644
 +#endif
      instance->inst_comm_rt = wasm_runtime_instantiate_ex(
          *module, inst_args, sub_error_buf, sizeof(sub_error_buf));
++    soie_wamr_set_next_import_memories(NULL, 0);
 +#if WASM_ENABLE_INTERP != 0
 +    if ((*module)->module_type == Wasm_Module_Bytecode) {
 +        MODULE_INTERP(module)->start_function = saved_interp_start_func;
@@ -23,7 +197,7 @@ index 8b6d4ba..e2f4c2f 100644
      if (!instance->inst_comm_rt) {
          goto failed;
      }
-@@ -5110,6 +5122,24 @@ wasm_instance_new_with_args_ex(wasm_store_t *store, const wasm_module_t *module,
+@@ -5110,6 +5265,24 @@ wasm_instance_new_with_args_ex(wasm_store_t *store, const wasm_module_t *module,
          }
      }
  
@@ -48,11 +222,322 @@ index 8b6d4ba..e2f4c2f 100644
      /* build the exports list */
  #if WASM_ENABLE_INTERP != 0
      if (instance->inst_comm_rt->module_type == Wasm_Module_Bytecode) {
+@@ -5391,7 +5564,25 @@ wasm_extern_new_empty(wasm_store_t *store, wasm_externkind_t extern_kind)
+     if (extern_kind == WASM_EXTERN_GLOBAL)
+         return wasm_global_as_extern(wasm_global_new_empty(store));
+ 
+-    LOG_ERROR("Don't support linking table and memory for now");
++    if (extern_kind == WASM_EXTERN_MEMORY) {
++        wasm_memory_t *m = malloc_internal(sizeof(wasm_memory_t));
++        if (!m)
++            return NULL;
++        m->store = store;
++        m->kind = WASM_EXTERN_MEMORY;
++        return wasm_memory_as_extern(m);
++    }
++
++    if (extern_kind == WASM_EXTERN_TABLE) {
++        wasm_table_t *t = malloc_internal(sizeof(wasm_table_t));
++        if (!t)
++            return NULL;
++        t->store = store;
++        t->kind = WASM_EXTERN_TABLE;
++        return wasm_table_as_extern(t);
++    }
++
++    LOG_ERROR("Unsupported extern kind for wasm_extern_new_empty");
+     return NULL;
+ }
+ 
+diff --git a/core/iwasm/common/wasm_memory.c b/core/iwasm/common/wasm_memory.c
+index 5560a28..2b0b26f 100644
+--- a/core/iwasm/common/wasm_memory.c
++++ b/core/iwasm/common/wasm_memory.c
+@@ -2018,6 +2018,27 @@ wasm_memory_enlarge(WASMMemoryInstance *memory, uint64 inc_page_count)
+     return ret;
+ }
+ 
++int32
++wasm_memory_enlarge_ret_old(WASMMemoryInstance *memory, uint32 inc_page_count)
++{
++    int32 old_pages = -1;
++
++    if (!memory)
++        return -1;
++#if WASM_ENABLE_SHARED_MEMORY != 0
++    shared_memory_lock(memory);
++#endif
++    {
++        uint32 cur = memory->cur_page_count;
++        if (wasm_enlarge_memory_internal(NULL, memory, inc_page_count))
++            old_pages = (int32)cur;
++    }
++#if WASM_ENABLE_SHARED_MEMORY != 0
++    shared_memory_unlock(memory);
++#endif
++    return old_pages;
++}
++
+ void
+ wasm_deallocate_linear_memory(WASMMemoryInstance *memory_inst)
+ {
+diff --git a/core/iwasm/common/wasm_shared_memory.c b/core/iwasm/common/wasm_shared_memory.c
+index c1aa18f..c30bdde 100644
+--- a/core/iwasm/common/wasm_shared_memory.c
++++ b/core/iwasm/common/wasm_shared_memory.c
+@@ -45,6 +45,15 @@ typedef struct AtomicWaitNode {
+ 
+ /* Atomic wait map */
+ static HashMap *wait_map;
++static volatile int g_shared_memory_inited = 0;
++typedef uint32 (*soie_wasm_atomic_notify_cb_t)(void *addr, uint32 count);
++static soie_wasm_atomic_notify_cb_t g_soie_atomic_notify_cb = NULL;
++
++void
++soie_wamr_set_atomic_notify_cb(soie_wasm_atomic_notify_cb_t cb)
++{
++    g_soie_atomic_notify_cb = cb;
++}
+ 
+ static uint32
+ wait_address_hash(const void *address);
+@@ -67,13 +76,16 @@ wasm_shared_memory_init()
+         os_mutex_destroy(&g_shared_memory_lock);
+         return false;
+     }
++    g_shared_memory_inited = 1;
+     return true;
+ }
+ 
+ void
+ wasm_shared_memory_destroy()
+ {
++    g_shared_memory_inited = 0;
+     bh_hash_map_destroy(wait_map);
++    wait_map = NULL;
+     os_mutex_destroy(&g_shared_memory_lock);
+ }
+ 
+@@ -469,13 +481,37 @@ wasm_runtime_atomic_notify(WASMModuleInstanceCommon *module, void *address,
+     /* Nobody wait on this address */
+     if (!wait_info) {
+         os_mutex_unlock(lock);
+-        return 0;
++        notify_result = 0;
++    }
++    else {
++        /* Notify each wait node in the wait list */
++        notify_result = notify_wait_list(wait_info->wait_list, count);
++        os_mutex_unlock(lock);
+     }
+ 
+-    /* Notify each wait node in the wait list */
+-    notify_result = notify_wait_list(wait_info->wait_list, count);
++    if (g_soie_atomic_notify_cb && notify_result < count) {
++        notify_result +=
++            g_soie_atomic_notify_cb(address, count - notify_result);
++    }
+ 
+-    os_mutex_unlock(lock);
++    return notify_result;
++}
++
++uint32
++soie_wamr_atomic_notify_addr(void *address, uint32 count)
++{
++    AtomicWaitInfo *wait_info;
++    uint32 notify_result = 0;
+ 
++    if (!g_shared_memory_inited || !wait_map || !address || count == 0)
++        return 0;
++
++    os_mutex_lock(&g_shared_memory_lock);
++    if (g_shared_memory_inited && wait_map) {
++        wait_info = acquire_wait_info(address, NULL);
++        if (wait_info)
++            notify_result = notify_wait_list(wait_info->wait_list, count);
++    }
++    os_mutex_unlock(&g_shared_memory_lock);
+     return notify_result;
+ }
+diff --git a/core/iwasm/include/wasm_c_api.h b/core/iwasm/include/wasm_c_api.h
+index 00920ad..6a57523 100644
+--- a/core/iwasm/include/wasm_c_api.h
++++ b/core/iwasm/include/wasm_c_api.h
+@@ -899,6 +899,26 @@ static inline void* wasm_val_ptr(const wasm_val_t* val) {
+ // Create placeholders filled in `wasm_externvec_t* imports` for `wasm_instance_new()`
+ WASM_API_EXTERN wasm_extern_t *wasm_extern_new_empty(wasm_store_t *,  wasm_externkind_t);
+ 
++// TGS extensions: host/shared memory import & grow, bidirectional atomic.notify bridge
++typedef uint32_t (*soie_wasm_atomic_notify_cb)(void *addr, uint32_t count);
++typedef void *(*soie_wasm_shared_mem_alloc_cb)(uint32_t init_pages, uint32_t max_pages, uint32_t page_bytes);
++typedef void (*soie_wasm_shared_mem_ref_cb)(void *data);
++
++WASM_API_EXTERN void soie_wamr_set_atomic_notify_cb(soie_wasm_atomic_notify_cb cb);
++WASM_API_EXTERN uint32_t soie_wamr_atomic_notify_addr(void *addr, uint32_t count);
++WASM_API_EXTERN void soie_wamr_set_shared_mem_hooks(
++    soie_wasm_shared_mem_alloc_cb alloc_cb,
++    soie_wasm_shared_mem_ref_cb dup_cb,
++    soie_wasm_shared_mem_ref_cb free_cb);
++WASM_API_EXTERN void *soie_wamr_mem_create(uint32_t init_pages, uint32_t max_pages, int is_shared, void *prealloc_data);
++WASM_API_EXTERN void soie_wamr_mem_destroy(void *wamr_mem, int free_linear);
++WASM_API_EXTERN void soie_wamr_mem_info(void *wamr_mem, void **out_data, size_t *out_size,
++                                        uint32_t *out_cur_pages, uint32_t *out_max_pages,
++                                        int *out_is_shared);
++WASM_API_EXTERN int32_t soie_wamr_mem_grow(void *wamr_mem, uint32_t delta);
++WASM_API_EXTERN void *soie_wamr_memory_get_raw(wasm_memory_t *memory);
++WASM_API_EXTERN void soie_wamr_set_next_import_memories(void **mems, uint32_t count);
++
+ ///////////////////////////////////////////////////////////////////////////////
+ 
+ #undef own
+diff --git a/core/iwasm/interpreter/wasm_loader.c b/core/iwasm/interpreter/wasm_loader.c
+index e4255f9..832031c 100644
+--- a/core/iwasm/interpreter/wasm_loader.c
++++ b/core/iwasm/interpreter/wasm_loader.c
+@@ -6710,7 +6710,9 @@ load_from_sections(WASMModule *module, WASMSection *sections,
+         }
+     }
+ 
+-    if (!module->possible_memory_grow) {
++    /* TGS WebAssembly JS API: host WebAssembly.Memory.grow() or peer workers
++     * may grow any memory, so preserve true 64KiB page counts and max limits. */
++    if (0 && !module->possible_memory_grow) {
+ #if WASM_ENABLE_SHRUNK_MEMORY != 0
+         if (aux_data_end_global && aux_heap_base_global
+             && aux_stack_top_global) {
 diff --git a/core/iwasm/interpreter/wasm_runtime.c b/core/iwasm/interpreter/wasm_runtime.c
-index 9ac6a02..15b2715 100644
+index 9ac6a02..16ff766 100644
 --- a/core/iwasm/interpreter/wasm_runtime.c
 +++ b/core/iwasm/interpreter/wasm_runtime.c
-@@ -1648,6 +1648,9 @@ static bool
+@@ -230,6 +230,34 @@ get_sub_module_inst(const WASMModuleInstance *parent_module_inst,
+ }
+ #endif
+ 
++/* TGS host-owned/imported memory hooks */
++typedef void *(*tgs_shared_mem_alloc_cb_t)(uint32 init_pages, uint32 max_pages,
++                                           uint32 page_bytes);
++typedef void (*tgs_shared_mem_ref_cb_t)(void *data);
++
++static tgs_shared_mem_alloc_cb_t g_tgs_shared_mem_alloc = NULL;
++static tgs_shared_mem_ref_cb_t g_tgs_shared_mem_dup = NULL;
++static tgs_shared_mem_ref_cb_t g_tgs_shared_mem_free = NULL;
++static __thread void **g_tgs_import_memories = NULL;
++static __thread uint32 g_tgs_import_memory_count = 0;
++
++void
++soie_wamr_set_shared_mem_hooks(tgs_shared_mem_alloc_cb_t alloc_cb,
++                               tgs_shared_mem_ref_cb_t dup_cb,
++                               tgs_shared_mem_ref_cb_t free_cb)
++{
++    g_tgs_shared_mem_alloc = alloc_cb;
++    g_tgs_shared_mem_dup = dup_cb;
++    g_tgs_shared_mem_free = free_cb;
++}
++
++void
++soie_wamr_set_next_import_memories(void **mems, uint32 count)
++{
++    g_tgs_import_memories = mems;
++    g_tgs_import_memory_count = count;
++}
++
+ /**
+  * Destroy memory instances.
+  */
+@@ -248,6 +276,21 @@ memories_deinstantiate(WASMModuleInstance *module_inst,
+                     continue;
+                 }
+ #endif
++                if (memories[i]->_paddings[0] == 1) {
++                    /* Host-owned unshared memory: lifetime managed by host */
++                    continue;
++                }
++                if (memories[i]->_paddings[0] == 2) {
++                    /* Host SAB-backed shared memory: refcount managed by sab_hdr */
++                    void *mdata = memories[i]->memory_data;
++#if WASM_ENABLE_SHARED_MEMORY != 0
++                    if (shared_memory_is_shared(memories[i]))
++                        shared_memory_dec_reference(memories[i]);
++#endif
++                    if (g_tgs_shared_mem_free && mdata)
++                        g_tgs_shared_mem_free(mdata);
++                    continue;
++                }
+ #if WASM_ENABLE_SHARED_MEMORY != 0
+                 if (shared_memory_is_shared(memories[i])) {
+                     uint32 ref_count = shared_memory_dec_reference(memories[i]);
+@@ -298,6 +341,17 @@ memory_instantiate(WASMModuleInstance *module_inst, WASMModuleInstance *parent,
+         shared_memory_inc_reference(memory);
+         return memory;
+     }
++    if (is_shared_memory && parent == NULL && g_tgs_shared_mem_alloc != NULL) {
++        WASMMemoryInstance *sh_mem =
++            (WASMMemoryInstance *)g_tgs_shared_mem_alloc(
++                init_page_count, max_page_count, num_bytes_per_page);
++        if (!sh_mem) {
++            set_error_buf(error_buf, error_buf_size,
++                          "allocate shared linear memory failed");
++            return NULL;
++        }
++        return sh_mem;
++    }
+ #else
+     (void)parent;
+     (void)memory_idx;
+@@ -551,14 +605,44 @@ memories_instantiate(const WASMModule *module, WASMModuleInstance *module_inst,
+         else
+ #endif
+         {
+-            if (!(memories[mem_index] = memory_instantiate(
+-                      module_inst, parent, memory, mem_index,
+-                      num_bytes_per_page, init_page_count, max_page_count,
+-                      actual_heap_size, flags, error_buf, error_buf_size))) {
+-                memories_deinstantiate(module_inst, memories, memory_count);
+-                return NULL;
++            if (g_tgs_import_memories && i < g_tgs_import_memory_count
++                && g_tgs_import_memories[i]) {
++                WASMMemoryInstance *ext_mem =
++                    (WASMMemoryInstance *)g_tgs_import_memories[i];
++                bool req_shared = (flags & SHARED_MEMORY_FLAG) != 0;
++                bool have_shared = ext_mem->is_shared_memory != 0;
++                uint32 imp_max = import->u.memory.mem_type.max_page_count;
++
++                if (req_shared != have_shared
++                    || ext_mem->cur_page_count < init_page_count
++                    || (imp_max < DEFAULT_MAX_PAGES
++                        && ext_mem->max_page_count > imp_max)) {
++                    set_error_buf(error_buf, error_buf_size,
++                                  "incompatible import memory type");
++                    memories_deinstantiate(module_inst, memories, mem_index);
++                    return NULL;
++                }
++#if WASM_ENABLE_SHARED_MEMORY != 0
++                if (have_shared)
++                    shared_memory_inc_reference(ext_mem);
++#endif
++                if (ext_mem->_paddings[0] == 2 && g_tgs_shared_mem_dup
++                    && ext_mem->memory_data) {
++                    g_tgs_shared_mem_dup(ext_mem->memory_data);
++                }
++                memories[mem_index++] = ext_mem;
++            }
++            else {
++                if (!(memories[mem_index] = memory_instantiate(
++                          module_inst, parent, memory, mem_index,
++                          num_bytes_per_page, init_page_count, max_page_count,
++                          actual_heap_size, flags, error_buf,
++                          error_buf_size))) {
++                    memories_deinstantiate(module_inst, memories, memory_count);
++                    return NULL;
++                }
++                mem_index++;
+             }
+-            mem_index++;
+         }
+     }
+ 
+@@ -1648,6 +1732,9 @@ static bool
  execute_post_instantiate_functions(WASMModuleInstance *module_inst,
                                     bool is_sub_inst, WASMExecEnv *exec_env_main)
  {

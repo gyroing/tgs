@@ -528,6 +528,13 @@ if (typeof File !== 'undefined' && v instanceof File)
 return { __soie_w__: 'File', b: v._b, t: v.type || '', n: v.name || '', m: v.lastModified || 0 };
 if (typeof Blob !== 'undefined' && v instanceof Blob)
 return { __soie_w__: 'Blob', b: v._b, t: v.type || '' };
+if (typeof WebAssemblyModule !== 'undefined' && v instanceof WebAssemblyModule)
+return { __soie_w__: 'WasmModule', b: v._bytes };
+if (typeof WebAssemblyMemory !== 'undefined' && v instanceof WebAssemblyMemory) {
+if (!v._shared)
+throw new DOMException('Cannot clone non-shared WebAssembly.Memory', 'DataCloneError');
+return { __soie_w__: 'WasmMemory', sab: v.buffer, max: v._max };
+}
 if (seen.has(v))
 return seen.get(v);
 if (v instanceof Map) {
@@ -609,6 +616,16 @@ if (tag === 'Blob') {
 const bl = new Blob([v.b || new Uint8Array(0)], { type: v.t || '' });
 seen.set(v, bl);
 return bl;
+}
+if (tag === 'WasmModule') {
+const wm = new WebAssemblyModule(v.b);
+seen.set(v, wm);
+return wm;
+}
+if (tag === 'WasmMemory') {
+const mem = new WebAssemblyMemory({ _sab: v.sab, maximum: v.max, shared: true });
+seen.set(v, mem);
+return mem;
 }
 if (tag === 'Map') {
 const m = new Map();
@@ -12394,29 +12411,88 @@ class WebAssemblyMemory {
 	constructor(desc = {}) {
 		if (!desc || typeof desc !== 'object')
 			throw new TypeError('WebAssembly.Memory descriptor must be an object');
+		if (desc._sab != null) {
+			this._id = -1;
+			this._hid = -1;
+			this._shared = true;
+			this._sab = desc._sab;
+			this._max = desc.maximum !== undefined ? (desc.maximum >>> 0) : 65536;
+			this._buf = null;
+			return;
+		}
 		if (desc._id != null) {
 			this._id = desc._id;
-			this._max = Infinity;
+			this._hid = -1;
+			this._shared = !!desc.shared;
+			this._sab = null;
+			this._max = desc.maximum !== undefined ? (desc.maximum >>> 0) : 65536;
 			this._buf = null;
 			return;
 		}
 		const init = desc.initial >>> 0;
-		const max = desc.maximum !== undefined ? (desc.maximum >>> 0) : 65536;
-		if (init > 65536 || init > max)
+		const hasMax = desc.maximum !== undefined;
+		const max = hasMax ? (desc.maximum >>> 0) : 65536;
+		const shared = !!desc.shared;
+		if (shared && !hasMax)
+			throw new TypeError('Shared WebAssembly.Memory requires a maximum size');
+		if (init > 65536 || max > 65536 || init > max)
 			throw new RangeError('Invalid WebAssembly.Memory size');
 		this._id = -1;
+		this._hid = -1;
+		this._shared = shared;
+		this._sab = null;
 		this._max = max;
-		this._buf = new ArrayBuffer(init * 65536);
+		this._buf = null;
+		if (api.wasmMemNew) {
+			const res = api.wasmMemNew(init, max, shared);
+			if (res && res.shared) {
+				this._sab = res.sab;
+			} else if (res && typeof res.hid === 'number') {
+				this._hid = res.hid;
+			}
+		} else {
+			this._buf = shared ? new SharedArrayBuffer(init * 65536) : new ArrayBuffer(init * 65536);
+		}
 	}
 	get buffer() {
-		if (this._id >= 0 && api.wasmMemBytes)
-			return api.wasmMemBytes(this._id) || new ArrayBuffer(0);
+		if (this._sab) {
+			if (api.wasmMemBytes) {
+				const cur = api.wasmMemBytes(this._sab, 2);
+				if (cur)
+					this._sab = cur;
+			}
+			return this._sab;
+		}
+		if (this._id >= 0 && api.wasmMemBytes) {
+			const b = api.wasmMemBytes(this._id, 0);
+			if (b) {
+				if (this._shared)
+					this._sab = b;
+				return b;
+			}
+			return new ArrayBuffer(0);
+		}
+		if (this._hid >= 0 && api.wasmMemBytes)
+			return api.wasmMemBytes(this._hid, 1) || new ArrayBuffer(0);
 		return this._buf || new ArrayBuffer(0);
 	}
 	grow(delta) {
 		const d = delta >>> 0;
-		if (this._id >= 0)
-			throw new RangeError('Host WebAssembly.Memory.grow is not supported on WAMR-backed memory');
+		if (this._sab && api.wasmMemGrow) {
+			const old = api.wasmMemGrow(this._sab, d, 2);
+			if (api.wasmMemBytes) {
+				const cur = api.wasmMemBytes(this._sab, 2);
+				if (cur)
+					this._sab = cur;
+			}
+			return old;
+		}
+		if (this._id >= 0 && api.wasmMemGrow)
+			return api.wasmMemGrow(this._id, d, 0);
+		if (this._hid >= 0 && api.wasmMemGrow)
+			return api.wasmMemGrow(this._hid, d, 1);
+		if (this._id >= 0 || this._hid >= 0)
+			throw new RangeError('Host WebAssembly.Memory.grow failed');
 		const oldPages = (this._buf.byteLength / 65536) | 0;
 		const nextPages = oldPages + d;
 		if (nextPages > this._max || nextPages > 65536)
@@ -12549,8 +12625,10 @@ class WebAssemblyInstance {
 						_wasmRethrow(e);
 					}
 				};
-			} else if (desc === 'memory') {
-				exports[k] = new WebAssemblyMemory({ _id: this._id });
+			} else if (desc === 'memory' || (desc && typeof desc === 'object' && desc.kind === 'memory')) {
+				const sh = !!(desc && typeof desc === 'object' && desc.shared);
+				const mx = (desc && typeof desc === 'object' && desc.maximum !== undefined) ? desc.maximum : 65536;
+				exports[k] = new WebAssemblyMemory({ _id: this._id, shared: sh, maximum: mx });
 			} else if (desc && typeof desc === 'object' && desc.kind === 'global') {
 				exports[k] = new WebAssemblyGlobal({
 					value: desc.value,

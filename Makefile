@@ -338,7 +338,7 @@ ext/script/webaudio.o: override CPPFLAGS += -isystem $(QJS_INC) $(AUDIO_CFLAGS) 
 ext/script/script.o: override CPPFLAGS += -isystem $(QJS_INC) $(WAMR_CPPFLAGS) $(SCRIPT_OS_CFLAGS)
 ext/script/script.o: $(wildcard $(QJS_INC)/quickjs.h)
 ext/script/script.o ext/script/dom-js.o: $(HEADERS)
-ext/script/script.o ext/script/digest.o ext/script/wamr_bridge.o: ext/script/digest.h
+ext/script/script.o ext/script/digest.o ext/script/wamr_bridge.o: ext/script/digest.h ext/script/sab.h
 
 ifneq ($(QJS_OBJS),)
 ext/script.so: ext/script/script.o ext/script/digest.o ext/script/dom-js.o ext/script/wamr_bridge.o ext/script/webaudio.o \
