@@ -156,9 +156,29 @@ struct sctx {
 	JSValue wsevent;	/* api.wsEvent(id, kind, code, wasClean, data) */
 	JSValue bcevent;	/* api.bcEvent(chan, senderId, data) */
 	JSValue stevent;	/* api.stEvent(key, oldVal, newVal, url) */
+	JSValue swcreq;		/* api.swCReq(id, url, method, headers) */
+	pthread_t owner_tid;
+	char sw_scope[1024];	/* active controlling ServiceWorker scope */
 	struct bcmsg *bc_in, *bc_tail;
 	struct stmsg *st_in, *st_tail;
+	struct sw_c_req *sw_in, *sw_tail, *sw_inflight;
 	struct sctx *ctx_next;
+};
+
+struct sw_c_req {
+	unsigned int id;
+	char *url;
+	char *method;
+	char *headers;
+	int done;
+	int handled;
+	int status;
+	int orphaned;
+	char *res_headers;
+	char *res_body;
+	size_t res_len;
+	pthread_cond_t cond;
+	struct sw_c_req *next;
 };
 
 struct stmsg {
@@ -2456,6 +2476,11 @@ static JSValue n_request_async(JSContext *js, JSValueConst this, int argc,
 	/* the script says how (R_*), C what the page's requests carry */
 	j->mode = mode;
 	j->flags = c->host->flags & SOIE_REQ_PAGE;
+	/* JS fetch() already ran _swInterceptFetch before api.requestAsync;
+	 * ServiceWorker's own fetches must also bypass SW to avoid recursion.
+	 * Keep SW interception enabled for Image() loads (j->image). */
+	if (!j->image || (c->self && c->self->is_sw))
+		j->flags |= SOIE_REQ_NO_SW;
 	pthread_mutex_lock(&jobs_lock);
 	job_queue(j);
 	c->inflight++;
@@ -2545,9 +2570,12 @@ static int request_blocking(struct sctx *c, const soie_request *rq,
 	struct job *j, **p;
 	int r;
 
-	if (!c->self)
-		return cors_fetch(c->host->request, c->host->data, rq,
+	if (!c->self) {
+		soie_request q = *rq;
+		q.flags |= SOIE_REQ_NO_SW;
+		return cors_fetch(c->host->request, c->host->data, &q,
 			c->origin, mode, res);
+	}
 	if (!c->host->request || !(j = calloc(1, sizeof(*j))))
 		return -1;
 	j->c = c;
@@ -2566,6 +2594,8 @@ static int request_blocking(struct sctx *c, const soie_request *rq,
 		j->blen = rq->body_len;
 	}
 	j->flags = rq->flags;
+	if (c->self && c->self->is_sw)
+		j->flags |= SOIE_REQ_NO_SW;
 	j->mode = mode;
 	j->origin = dup_or_null(c->origin, strlen(c->origin));
 	pthread_mutex_lock(&jobs_lock);
@@ -7357,6 +7387,313 @@ static JSValue n_sw_regs_save(JSContext *js, JSValueConst this, int argc,
 	return JS_NewBool(js, ok);
 }
 
+/* C-to-ServiceWorker fetch bridge (for <video>/<audio> Range & <img> loaders) */
+typedef int (*soie_sw_fetch_fn)(const char *url, const char *method,
+	const char *headers, int *out_status, char **out_headers,
+	char **out_body, size_t *out_len);
+typedef void (*soie_sw_cancel_fn)(const char *url);
+extern void soie_sw_set_hooks(soie_sw_fetch_fn fetch_fn,
+	soie_sw_cancel_fn cancel_fn);
+
+static unsigned int sw_c_req_seq;
+
+static void sw_c_req_free(struct sw_c_req *r)
+{
+	if (!r)
+		return;
+	pthread_cond_destroy(&r->cond);
+	free(r->url);
+	free(r->method);
+	free(r->headers);
+	free(r->res_headers);
+	free(r->res_body);
+	free(r);
+}
+
+static JSValue n_sw_scope_set(JSContext *js, JSValueConst this, int argc,
+	JSValueConst *argv)
+{
+	struct sctx *c = ctx_of(js);
+	const char *sc = NULL;
+
+	(void)this;
+	if (c->self)
+		return JS_UNDEFINED;
+	if (argc > 0 && JS_IsString(argv[0]))
+		sc = JS_ToCString(js, argv[0]);
+	pthread_mutex_lock(&jobs_lock);
+	snprintf(c->sw_scope, sizeof(c->sw_scope), "%s", sc ? sc : "");
+	pthread_mutex_unlock(&jobs_lock);
+	if (sc)
+		JS_FreeCString(js, sc);
+	return JS_UNDEFINED;
+}
+
+static JSValue n_sw_c_res(JSContext *js, JSValueConst this, int argc,
+	JSValueConst *argv)
+{
+	struct sctx *c = ctx_of(js);
+	uint32_t id = 0;
+	int32_t status = 200;
+	int handled = 0;
+	const char *hdrs = NULL;
+	uint8_t *ab = NULL;
+	size_t blen = 0;
+	struct sw_c_req **pp, *r = NULL;
+
+	(void)this;
+	if (argc < 2 || JS_ToUint32(js, &id, argv[0]))
+		return JS_UNDEFINED;
+	handled = JS_ToBool(js, argv[1]) > 0;
+	if (handled && argc > 2)
+		JS_ToInt32(js, &status, argv[2]);
+	if (handled && argc > 3 && JS_IsString(argv[3]))
+		hdrs = JS_ToCString(js, argv[3]);
+	if (handled && argc > 4 && !JS_IsNull(argv[4]) && !JS_IsUndefined(argv[4])) {
+		ab = JS_GetArrayBuffer(js, &blen, argv[4]);
+		if (!ab) {
+			size_t bo = 0, bl = 0, bpe = 0;
+			JSValue tb = JS_GetTypedArrayBuffer(js, argv[4], &bo, &bl, &bpe);
+			if (!JS_IsException(tb)) {
+				size_t full = 0;
+				uint8_t *raw = JS_GetArrayBuffer(js, &full, tb);
+				if (raw && bo + bl <= full) {
+					ab = raw + bo;
+					blen = bl;
+				}
+				JS_FreeValue(js, tb);
+			} else {
+				JS_FreeValue(js, JS_GetException(js));
+			}
+		}
+	}
+
+	pthread_mutex_lock(&jobs_lock);
+	for (pp = &c->sw_inflight; *pp; pp = &(*pp)->next) {
+		if ((*pp)->id == id) {
+			r = *pp;
+			*pp = r->next;
+			r->next = NULL;
+			break;
+		}
+	}
+	if (r) {
+		if (r->orphaned) {
+			pthread_mutex_unlock(&jobs_lock);
+			if (hdrs)
+				JS_FreeCString(js, hdrs);
+			sw_c_req_free(r);
+			return JS_UNDEFINED;
+		}
+		r->handled = handled;
+		r->status = status > 0 ? status : 200;
+		if (handled) {
+			r->res_headers = strdup(hdrs ? hdrs : "");
+			r->res_body = malloc(blen + 1);
+			if (r->res_body) {
+				if (blen && ab)
+					memcpy(r->res_body, ab, blen);
+				r->res_body[blen] = '\0';
+				r->res_len = blen;
+			} else {
+				r->handled = 0;
+			}
+		}
+		r->done = 1;
+		pthread_cond_signal(&r->cond);
+	}
+	pthread_mutex_unlock(&jobs_lock);
+	if (hdrs)
+		JS_FreeCString(js, hdrs);
+	return JS_UNDEFINED;
+}
+
+static void deliver_sw_reqs(struct sctx *c)
+{
+	if (!c || c->self || JS_IsUndefined(c->swcreq))
+		return;
+	for (;;) {
+		struct sw_c_req *r;
+		unsigned int id;
+		char *u, *m, *h;
+		JSValue args[4], res;
+
+		pthread_mutex_lock(&jobs_lock);
+		r = c->sw_in;
+		if (!r) {
+			pthread_mutex_unlock(&jobs_lock);
+			break;
+		}
+		c->sw_in = r->next;
+		if (!c->sw_in)
+			c->sw_tail = NULL;
+		r->next = c->sw_inflight;
+		c->sw_inflight = r;
+		id = r->id;
+		u = strdup(r->url ? r->url : "");
+		m = strdup(r->method ? r->method : "GET");
+		h = strdup(r->headers ? r->headers : "");
+		pthread_mutex_unlock(&jobs_lock);
+
+		args[0] = JS_NewUint32(c->js, id);
+		args[1] = JS_NewString(c->js, u ? u : "");
+		args[2] = JS_NewString(c->js, m ? m : "GET");
+		args[3] = JS_NewString(c->js, h ? h : "");
+		free(u);
+		free(m);
+		free(h);
+		res = JS_Call(c->js, c->swcreq, JS_UNDEFINED, 4, args);
+		JS_FreeValue(c->js, args[0]);
+		JS_FreeValue(c->js, args[1]);
+		JS_FreeValue(c->js, args[2]);
+		JS_FreeValue(c->js, args[3]);
+		settle(c, res);
+	}
+}
+
+static int sw_c_fetch_hook(const char *url, const char *method,
+	const char *headers, int *out_status, char **out_headers,
+	char **out_body, size_t *out_len)
+{
+	struct sctx *c, *best = NULL;
+	size_t best_len = 0, ulen;
+	struct sw_c_req *r;
+	struct timespec ts;
+	int handled = 0;
+
+	if (!url || !*url)
+		return 1;
+	ulen = strlen(url);
+	pthread_mutex_lock(&jobs_lock);
+	for (c = all_ctxs; c; c = c->ctx_next) {
+		size_t slen;
+		if (c->self || !c->sw_scope[0])
+			continue;
+		if (pthread_equal(pthread_self(), c->owner_tid))
+			continue;
+		slen = strlen(c->sw_scope);
+		if (slen <= ulen && !memcmp(url, c->sw_scope, slen) &&
+		    slen > best_len) {
+			best = c;
+			best_len = slen;
+		}
+	}
+	if (!best) {
+		pthread_mutex_unlock(&jobs_lock);
+		return 1;
+	}
+	r = calloc(1, sizeof(*r));
+	if (!r) {
+		pthread_mutex_unlock(&jobs_lock);
+		return 1;
+	}
+	r->id = ++sw_c_req_seq;
+	r->url = strdup(url);
+	r->method = strdup((method && *method) ? method : "GET");
+	r->headers = headers ? strdup(headers) : strdup("");
+	pthread_cond_init(&r->cond, NULL);
+	if (best->sw_tail)
+		best->sw_tail->next = r;
+	else
+		best->sw_in = r;
+	best->sw_tail = r;
+
+	clock_gettime(CLOCK_REALTIME, &ts);
+	ts.tv_sec += 25;
+	while (!r->done) {
+		if (pthread_cond_timedwait(&r->cond, &jobs_lock, &ts) == ETIMEDOUT)
+			break;
+	}
+	if (r->done) {
+		handled = r->handled;
+		if (handled) {
+			*out_status = r->status;
+			*out_headers = r->res_headers;
+			*out_body = r->res_body;
+			*out_len = r->res_len;
+			r->res_headers = NULL;
+			r->res_body = NULL;
+			r->res_len = 0;
+		}
+		pthread_mutex_unlock(&jobs_lock);
+		sw_c_req_free(r);
+		return handled ? 0 : 1;
+	}
+	/* Timed out: detach from sw_in if still queued, else mark orphaned */
+	{
+		struct sw_c_req **pp;
+		int found_in = 0;
+		for (c = all_ctxs; c; c = c->ctx_next) {
+			for (pp = &c->sw_in; *pp; pp = &(*pp)->next) {
+				if (*pp == r) {
+					*pp = r->next;
+					if (c->sw_tail == r) {
+						struct sw_c_req *t = c->sw_in;
+						while (t && t->next) t = t->next;
+						c->sw_tail = t;
+					}
+					found_in = 1;
+					break;
+				}
+			}
+			if (found_in)
+				break;
+		}
+		if (found_in) {
+			pthread_mutex_unlock(&jobs_lock);
+			sw_c_req_free(r);
+			return 1;
+		}
+		r->orphaned = 1;
+		pthread_mutex_unlock(&jobs_lock);
+		return 1;
+	}
+}
+
+static void sw_c_cancel_hook(const char *url)
+{
+	struct sctx *c;
+	struct sw_c_req **pp, *r;
+
+	pthread_mutex_lock(&jobs_lock);
+	for (c = all_ctxs; c; c = c->ctx_next) {
+		for (pp = &c->sw_in; *pp; ) {
+			r = *pp;
+			if (!url || (r->url && !strcmp(r->url, url))) {
+				*pp = r->next;
+				r->next = NULL;
+				r->done = 1;
+				r->handled = 0;
+				pthread_cond_signal(&r->cond);
+			} else {
+				pp = &(*pp)->next;
+			}
+		}
+		{
+			struct sw_c_req *t = c->sw_in;
+			while (t && t->next) t = t->next;
+			c->sw_tail = t;
+		}
+		for (pp = &c->sw_inflight; *pp; ) {
+			r = *pp;
+			if (!url || (r->url && !strcmp(r->url, url))) {
+				*pp = r->next;
+				r->next = NULL;
+				if (r->orphaned) {
+					sw_c_req_free(r);
+				} else {
+					r->done = 1;
+					r->handled = 0;
+					pthread_cond_signal(&r->cond);
+				}
+			} else {
+				pp = &(*pp)->next;
+			}
+		}
+	}
+	pthread_mutex_unlock(&jobs_lock);
+}
+
 /* Cross-context BroadcastChannel (Main Thread <-> Workers <-> same-origin tabs) */
 static void bcmsg_free_all(struct bcmsg *m)
 {
@@ -7861,6 +8198,8 @@ static const JSCFunctionListEntry natives[] = {
 	JS_CFUNC_DEF("storageEstimate", 0, n_storage_estimate),
 	JS_CFUNC_DEF("swRegsLoad", 0, n_sw_regs_load),
 	JS_CFUNC_DEF("swRegsSave", 1, n_sw_regs_save),
+	JS_CFUNC_DEF("swScopeSet", 1, n_sw_scope_set),
+	JS_CFUNC_DEF("swCRes", 5, n_sw_c_res),
 	JS_CFUNC_DEF("bcPost", 3, n_bc_post),
 	JS_CFUNC_DEF("storageNotify", 4, n_storage_notify),
 };
@@ -8080,6 +8419,8 @@ static struct sctx *ctx_new(soie_node *doc, const char *url,
 	c->wsevent = JS_UNDEFINED;
 	c->bcevent = JS_UNDEFINED;
 	c->stevent = JS_UNDEFINED;
+	c->swcreq = JS_UNDEFINED;
+	c->owner_tid = pthread_self();
 	c->host = host;
 	c->self = self;
 	c->url = strdup(url);
@@ -8250,6 +8591,7 @@ static struct sctx *ctx_new(soie_node *doc, const char *url,
 	c->wsevent = JS_GetPropertyStr(c->js, c->api, "wsEvent");
 	c->bcevent = JS_GetPropertyStr(c->js, c->api, "bcEvent");
 	c->stevent = JS_GetPropertyStr(c->js, c->api, "stEvent");
+	c->swcreq = JS_GetPropertyStr(c->js, c->api, "swCReq");
 	pthread_mutex_lock(&jobs_lock);
 	c->ctx_next = all_ctxs;
 	all_ctxs = c;
@@ -8341,12 +8683,39 @@ static void stop(void *ctx)
 	JS_FreeValue(c->js, c->wsevent);
 	JS_FreeValue(c->js, c->bcevent);
 	JS_FreeValue(c->js, c->stevent);
+	JS_FreeValue(c->js, c->swcreq);
 	JS_FreeValue(c->js, c->api);
 	/* requests still out: abandoned, their threads free them */
 	{
 		struct job *j, *next;
+		struct sw_c_req *sr, *snx;
 
 		pthread_mutex_lock(&jobs_lock);
+		c->sw_scope[0] = '\0';
+		for (sr = c->sw_in; sr; sr = snx) {
+			snx = sr->next;
+			sr->next = NULL;
+			if (sr->orphaned) {
+				sw_c_req_free(sr);
+			} else {
+				sr->done = 1;
+				sr->handled = 0;
+				pthread_cond_signal(&sr->cond);
+			}
+		}
+		c->sw_in = c->sw_tail = NULL;
+		for (sr = c->sw_inflight; sr; sr = snx) {
+			snx = sr->next;
+			sr->next = NULL;
+			if (sr->orphaned) {
+				sw_c_req_free(sr);
+			} else {
+				sr->done = 1;
+				sr->handled = 0;
+				pthread_cond_signal(&sr->cond);
+			}
+		}
+		c->sw_inflight = NULL;
 		{
 			struct sctx **cp;
 			for (cp = &all_ctxs; *cp; cp = &(*cp)->ctx_next)
@@ -8542,6 +8911,7 @@ static int tick(void *ctx)
 	deliver_wports(c);
 	deliver_bc(c);
 	deliver_st(c);
+	deliver_sw_reqs(c);
 	if (more) {
 		c->deadline = 0;
 		return 0; /* yield to UI/STDIN, continue immediately next turn */
@@ -8684,5 +9054,6 @@ static struct soie_ext_script hooks = {
 
 int soie_ext_init(void)
 {
+	soie_sw_set_hooks(sw_c_fetch_hook, sw_c_cancel_hook);
 	return soie_ext_register(&hooks.base);
 }

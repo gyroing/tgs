@@ -3106,6 +3106,9 @@ void net_blocking(int on)
 }
 
 extern int soie_blob_get(const char *url, char **buf, size_t *len);
+extern int soie_sw_fetch(const char *url, const char *method,
+	const char *headers, int *out_status, char **out_headers,
+	char **out_body, size_t *out_len);
 
 /* Allow HTTP cache when headers are empty or only benign fetch/CORS headers
  * (Origin, Accept-Language, Referer, Sec-Fetch-*, Priority, generic Accept). */
@@ -3291,6 +3294,34 @@ return -1;
 		return -1;
 	}
 	method = rq->method ? rq->method : body ? "POST" : "GET";
+	if (!(rq->flags & SOIE_REQ_NO_SW) && rq->first_party && !dl && !body) {
+		int sw_st = 0;
+		char *sw_hdrs = NULL, *sw_body = NULL;
+		size_t sw_len = 0;
+
+		if (soie_sw_fetch(url, method, headers, &sw_st, &sw_hdrs,
+		    &sw_body, &sw_len) == 0) {
+			soie_response tmp;
+			char *t;
+
+			memset(&tmp, 0, sizeof(tmp));
+			tmp.headers = sw_hdrs;
+			t = sw_hdrs ? soie_response_header(&tmp, "content-type") : NULL;
+			r->status = sw_st;
+			r->body = sw_body;
+			r->len = r->cap = sw_len;
+			r->headers = sw_hdrs;
+			snprintf(r->url, sizeof(r->url), "%s", url);
+			if (t) {
+				snprintf(r->type, sizeof(r->type), "%.*s",
+					(int)strcspn(t, ";"), t);
+				free(t);
+			}
+			debug(2, "net sw hit: %s -> HTTP %d (%zu bytes)",
+				url, sw_st, sw_len);
+			return 0;
+		}
+	}
 	cur = strdup(url);
 	if (!cur)
 		abort();

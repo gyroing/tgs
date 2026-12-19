@@ -5739,7 +5739,7 @@ html('HTMLDialogElement', ['dialog'], (B) => class extends B {
 reflect(HTMLDialogElement, ['open'], 'bool');
 /* Media: the engine's players (SOIE_MEDIA_* operations) */
 const M_PLAY = 0, M_PAUSE = 1, M_SEEK = 3, M_VOLUME = 4, M_MUTE = 5,
-	M_CLOSE = 6, M_RATE = 7;
+	M_CLOSE = 6, M_RATE = 7, M_LOAD = 8;
 class TimeRanges {
 	constructor(a = []) { this._a = a; }
 	get length() { return this._a.length >> 1; }
@@ -6099,12 +6099,29 @@ function mediaLoad(el, reload) {
 					el.play().catch(() => {});
 			}, 20, [], false);
 		}
-	} else if (src && (el.hasAttribute('autoplay') || el._wantPlay)) {
-		addTimer(() => {
-			if (el._mgen !== mgen) return;
-			if ((el._wantPlay || ((el.isConnected || api.name(el) === 'audio') && el.hasAttribute('autoplay'))) && !api.playerState(el))
-				el.play().catch(() => {});
-		}, 20, [], false);
+	} else if (src) {
+		const isSwSrc = !!(!api.worker && typeof _swContainer !== 'undefined' &&
+			_swContainer && _swContainer._controller && _swContainer._controller._reg &&
+			src.startsWith(_swContainer._controller._reg.scope));
+		const wantAuto = el.hasAttribute('autoplay') || el._wantPlay;
+		if (wantAuto) {
+			addTimer(() => {
+				if (el._mgen !== mgen) return;
+				if ((el._wantPlay || ((el.isConnected || api.name(el) === 'audio') && el.hasAttribute('autoplay'))) && !api.playerState(el))
+					el.play().catch(() => {});
+			}, 20, [], false);
+		} else if (isSwSrc || reload) {
+			/* ServiceWorker-streamed media (e.g., Telegram /k/stream/...) and
+			 * explicit .load() calls must open the paused player so FFmpeg probes
+			 * metadata/first frame and fires loadedmetadata + canplay. */
+			addTimer(() => {
+				if (el._mgen !== mgen) return;
+				if (!api.playerState(el)) {
+					dispatch(el, new Event('loadstart'));
+					api.player(el, M_LOAD, 0);
+				}
+			}, 10, [], false);
+		}
 	}
 }
 
@@ -10761,6 +10778,10 @@ class ServiceWorker extends EventTarget {
 			api.workerStop(this._wid);
 			this._wid = 0;
 		}
+		if (_swContainer && _swContainer._controller === this) {
+			_swContainer._controller = null;
+			if (api.swScopeSet) api.swScopeSet('');
+		}
 		this._setState('redundant');
 	}
 }
@@ -10841,6 +10862,8 @@ class ServiceWorkerContainer extends EventTarget {
 	_setController(reg, sw) {
 		const changed = this._controller !== sw;
 		this._controller = sw;
+		if (api.swScopeSet)
+			api.swScopeSet(sw && reg && reg.scope ? reg.scope : '');
 		if (reg && sw && sw.state === 'activated')
 			this._resolveReady(reg);
 		if (changed)
@@ -11021,6 +11044,7 @@ class ServiceWorkerContainer extends EventTarget {
 		if (had) {
 			if (this._controller && this._controller._reg && this._controller._reg.scope === scope) {
 				this._controller = null;
+				if (api.swScopeSet) api.swScopeSet('');
 				dispatch(this, new Event('controllerchange'));
 			}
 			this._saveRegs();
@@ -11031,7 +11055,7 @@ class ServiceWorkerContainer extends EventTarget {
 handlerProps(ServiceWorkerContainer.prototype, ['controllerchange', 'message', 'messageerror']);
 const _swContainer = api.worker ? null : new ServiceWorkerContainer();
 
-function _swInterceptFetch(req) {
+function _swInterceptFetch(req, timeoutMs = 20000) {
 	if (!_swContainer || !_swContainer._controller || !_swContainer._controller._wid)
 		return Promise.resolve(null);
 	const sw = _swContainer._controller;
@@ -11051,7 +11075,7 @@ function _swInterceptFetch(req) {
 		credentials: req.credentials,
 		mode: req.mode,
 		clientId: sw._clientId,
-	}, 6000).then((res) => {
+	}, timeoutMs).then((res) => {
 		if (!res || !res.handled)
 			return null;
 		const h = new Headers();
@@ -11068,6 +11092,36 @@ function _swInterceptFetch(req) {
 		r.url = res.url || req.url;
 		return r;
 	});
+}
+
+if (!api.worker) {
+	api.swCReq = (id, url, method, rawHeaders) => {
+		try {
+			const req = new Request(url, {
+				method: method || 'GET',
+				headers: rawHeaders ? parseHeaders(rawHeaders) : new Headers(),
+				credentials: 'same-origin',
+				mode: 'cors',
+			});
+			_swInterceptFetch(req, 20000).then((swRes) => {
+				if (!swRes) {
+					api.swCRes(id, false, 0, '', null);
+					return;
+				}
+				let hstr = '';
+				swRes.headers.forEach((v, k) => { hstr += k + ': ' + v + '\r\n'; });
+				swRes.arrayBuffer().then((ab) => {
+					api.swCRes(id, true, swRes.status || 200, hstr, ab);
+				}, () => {
+					api.swCRes(id, false, 0, '', null);
+				});
+			}, () => {
+				api.swCRes(id, false, 0, '', null);
+			});
+		} catch (_) {
+			api.swCRes(id, false, 0, '', null);
+		}
+	};
 }
 
 const CSS = {

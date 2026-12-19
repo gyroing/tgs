@@ -101,6 +101,23 @@ static const char *sw_js_source =
 	"    e.respondWith(caches.match(e.request));\n"
 	"  } else if (u.pathname === '/synth.txt') {\n"
 	"    e.respondWith(new Response('from-sw-synth', { status: 201, headers: { 'x-sw': 'yes' } }));\n"
+	"  } else if (u.pathname === '/stream/media.mp4') {\n"
+	"    const rng = e.request.headers.get('Range') || 'bytes=0-15';\n"
+	"    const m = /bytes=(\\d+)-(\\d*)/.exec(rng);\n"
+	"    const s = m ? parseInt(m[1], 10) : 0;\n"
+	"    const en = m && m[2] ? parseInt(m[2], 10) : 15;\n"
+	"    const out = new Uint8Array(en - s + 1);\n"
+	"    for (let i = 0; i < out.length; i++) out[i] = (s + i) & 255;\n"
+	"    e.respondWith(new Response(out, {\n"
+	"      status: 206,\n"
+	"      statusText: 'Partial Content',\n"
+	"      headers: {\n"
+	"        'Accept-Ranges': 'bytes',\n"
+	"        'Content-Range': 'bytes ' + s + '-' + en + '/64',\n"
+	"        'Content-Length': String(out.length),\n"
+	"        'Content-Type': 'video/mp4',\n"
+	"      }\n"
+	"    }));\n"
 	"  }\n"
 	"});\n"
 	"self.addEventListener('message', (e) => {\n"
@@ -291,6 +308,37 @@ static void test_intl_persian_and_locales(void)
 	soie_node_free(doc);
 }
 
+extern int soie_sw_fetch(const char *url, const char *method,
+	const char *headers, int *out_status, char **out_headers,
+	char **out_body, size_t *out_len);
+
+struct sw_media_bg {
+	int rc;
+	int status;
+	char *headers;
+	char *body;
+	size_t len;
+	int passthrough_rc;
+	volatile int done;
+};
+
+static void *sw_media_bg_thread(void *arg)
+{
+	struct sw_media_bg *m = (struct sw_media_bg *)arg;
+	int st2 = 0;
+	char *h2 = NULL, *b2 = NULL;
+	size_t l2 = 0;
+
+	m->rc = soie_sw_fetch("https://pwa.test/stream/media.mp4", "GET",
+		"Range: bytes=4-19\r\n", &m->status, &m->headers, &m->body, &m->len);
+	m->passthrough_rc = soie_sw_fetch("https://pwa.test/passthrough.txt", "GET",
+		NULL, &st2, &h2, &b2, &l2);
+	free(h2);
+	free(b2);
+	m->done = 1;
+	return NULL;
+}
+
 static void test_service_worker(void)
 {
 	soie_script_host h;
@@ -344,6 +392,41 @@ static void test_service_worker(void)
 	CHECK(strstr(log_buf, "\"swScope\":true,\"dedScope\":false") != NULL);
 	CHECK(strstr(log_buf, "\"clientUrl\":\"https://pwa.test/index.html\"") != NULL);
 	CHECK(strstr(log_buf, "\"dw\":{\"dedScope\":true,\"swScope\":false}") != NULL);
+
+	/* Test C-to-ServiceWorker Range media fetch from background decoder thread */
+	{
+		struct sw_media_bg bg;
+		pthread_t tid;
+		int elapsed = 0;
+
+		memset(&bg, 0, sizeof(bg));
+		bg.rc = -99;
+		bg.passthrough_rc = -99;
+		pthread_create(&tid, NULL, sw_media_bg_thread, &bg);
+		while (!bg.done && elapsed < 3000) {
+			struct timespec ts = { 0, 5000000L };
+			soie_script_tick(doc1);
+			nanosleep(&ts, NULL);
+			elapsed += 5;
+		}
+		pthread_join(tid, NULL);
+		CHECK(bg.done == 1);
+		CHECK(bg.rc == 0);
+		CHECK(bg.status == 206);
+		CHECK(bg.len == 16);
+		CHECK(bg.headers != NULL && strstr(bg.headers, "bytes 4-19/64") != NULL);
+		CHECK(bg.headers != NULL && strstr(bg.headers, "video/mp4") != NULL);
+		if (bg.body && bg.len == 16) {
+			int ok_bytes = 1;
+			for (int bi = 0; bi < 16; bi++)
+				if ((unsigned char)bg.body[bi] != (unsigned char)(4 + bi))
+					ok_bytes = 0;
+			CHECK(ok_bytes == 1);
+		}
+		CHECK(bg.passthrough_rc == 1);
+		free(bg.headers);
+		free(bg.body);
+	}
 	soie_node_free(doc1);
 
 	/* Second page load on same origin verifies persistence of SW registration & Cache API */

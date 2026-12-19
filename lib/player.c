@@ -25,12 +25,15 @@
 
 #define BAR_H 32		/* the controls' height */
 
+extern void soie_sw_cancel_url(const char *url);
+
 /* The host's request function, with the page as first party: what
  * the player fetches is the page's subresource (cookies, blocking). */
 struct preq {
 	soie_request_fn fn;
 	void *data;
 	char *first_party;
+	char *url;
 };
 
 static int page_request(void *data, const soie_request *req,
@@ -177,6 +180,7 @@ static struct player *open_player(soie_node *el)
 	q->data = o->request_data;
 	q->first_party = xstrndup(o->base_url ? o->base_url : "about:blank",
 		strlen(o->base_url ? o->base_url : "about:blank"));
+	q->url = xstrndup(url, strlen(url));
 	if (getenv("SOIE_DEBUG_MEDIA"))
 		fprintf(stderr, "media_open: <%s> url=%s\n", el->name, url);
 	for (i = 0; !h && (e = (const void *)soie_ext_get(SOIE_EXT_MEDIA,
@@ -187,6 +191,7 @@ static struct player *open_player(soie_node *el)
 		fprintf(stderr, "media_open FAILED: <%s> url=%s\n", el->name, url);
 	free(url);
 	if (!h) {
+		free(q->url);
 		free(q->first_party);
 		free(q);
 		return NULL;
@@ -197,9 +202,14 @@ static struct player *open_player(soie_node *el)
 
 static void close_player(struct player *p)
 {
+	/* Abort any pending ServiceWorker fetch for this player's URL before
+	 * joining its decode thread, so close_player never blocks on main tick. */
+	if (p->req && p->req->url)
+		soie_sw_cancel_url(p->req->url);
 	/* close joins the player's threads: then its requests end */
 	p->ext->close(p->p);
 	if (p->req) {
+		free(p->req->url);
 		free(p->req->first_party);
 		free(p->req);
 	}
@@ -245,6 +255,12 @@ int soie_media_control(soie_node *el, int op, double value)
 	if (op == SOIE_MEDIA_CLOSE) {
 		media_forget(el);
 		return 0;
+	}
+	if (op == SOIE_MEDIA_LOAD) {
+		p = find(el);
+		if (!p)
+			p = open_player(el);
+		return p ? 0 : -1;
 	}
 	p = find(el);
 	if (!p && (op == SOIE_MEDIA_PLAY || op == SOIE_MEDIA_TOGGLE))

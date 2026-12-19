@@ -103,6 +103,7 @@ typedef struct {
 /* Request metadata hints for W3C Sec-Fetch-* headers */
 #define SOIE_REQ_CORS 32	/* script fetch/XHR in CORS mode */
 #define SOIE_REQ_IFRAME 64	/* iframe document navigation */
+#define SOIE_REQ_NO_SW 128	/* bypass ServiceWorker fetch interception */
 
 typedef struct {
 	int status;		/* HTTP status, 200 for files */
@@ -502,7 +503,8 @@ enum {
 	SOIE_MEDIA_VOLUME,	/* value: 0 to 1 */
 	SOIE_MEDIA_MUTE,	/* value: 0 or 1 */
 	SOIE_MEDIA_CLOSE,	/* the player goes */
-	SOIE_MEDIA_RATE		/* value: playback speed (0.25 to 4.0) */
+	SOIE_MEDIA_RATE,	/* value: playback speed (0.25 to 4.0) */
+	SOIE_MEDIA_LOAD		/* open player paused to probe metadata & first frame */
 };
 
 /* Control the player of a <video> or <audio> element, opening it

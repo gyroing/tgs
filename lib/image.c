@@ -2520,3 +2520,52 @@ unsigned long soie_blob_generation(void)
 {
 	return __atomic_load_n(&soie_blob_gen, __ATOMIC_ACQUIRE);
 }
+
+/*
+ * C-to-ServiceWorker fetch bridge: lets background media (<video>/<audio>
+ * Range requests) and subresource (<img>/<video poster>) loaders route
+ * through an active ServiceWorker's FetchEvent handler (e.g., Telegram Web K
+ * /k/stream/... virtual streaming URLs).
+ */
+typedef int (*soie_sw_fetch_fn)(const char *url, const char *method,
+	const char *headers, int *out_status, char **out_headers,
+	char **out_body, size_t *out_len);
+typedef void (*soie_sw_cancel_fn)(const char *url);
+
+static soie_sw_fetch_fn soie_sw_fetch_hook;
+static soie_sw_cancel_fn soie_sw_cancel_hook;
+static pthread_mutex_t soie_sw_mu = PTHREAD_MUTEX_INITIALIZER;
+
+void soie_sw_set_hooks(soie_sw_fetch_fn fetch_fn, soie_sw_cancel_fn cancel_fn)
+{
+	pthread_mutex_lock(&soie_sw_mu);
+	soie_sw_fetch_hook = fetch_fn;
+	soie_sw_cancel_hook = cancel_fn;
+	pthread_mutex_unlock(&soie_sw_mu);
+}
+
+int soie_sw_fetch(const char *url, const char *method, const char *headers,
+	int *out_status, char **out_headers, char **out_body, size_t *out_len)
+{
+	soie_sw_fetch_fn fn;
+
+	if (!url || !*url)
+		return 1;
+	pthread_mutex_lock(&soie_sw_mu);
+	fn = soie_sw_fetch_hook;
+	pthread_mutex_unlock(&soie_sw_mu);
+	if (!fn)
+		return 1;
+	return fn(url, method, headers, out_status, out_headers, out_body, out_len);
+}
+
+void soie_sw_cancel_url(const char *url)
+{
+	soie_sw_cancel_fn fn;
+
+	pthread_mutex_lock(&soie_sw_mu);
+	fn = soie_sw_cancel_hook;
+	pthread_mutex_unlock(&soie_sw_mu);
+	if (fn)
+		fn(url);
+}

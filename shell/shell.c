@@ -633,6 +633,9 @@ static int res_pending(struct shell *s, int kind)
  */
 extern int soie_blob_get(const char *url, char **buf, size_t *len);
 extern unsigned long soie_blob_generation(void);
+extern int soie_sw_fetch(const char *url, const char *method,
+	const char *headers, int *out_status, char **out_headers,
+	char **out_body, size_t *out_len);
 
 static int page_fetch(void *data, const char *url, char **buf, size_t *len)
 {
@@ -1462,6 +1465,26 @@ static int player_request(void *data, const soie_request *req,
 		}
 		debug(1, "media blob hit: %s (%s, %zu bytes)", req->url, mime, len);
 		return 0;
+	}
+	if (req && req->url && !(req->flags & SOIE_REQ_NO_SW) &&
+	    (!strncasecmp(req->url, "https://", 8) ||
+	     !strncasecmp(req->url, "http://", 7))) {
+		int st = 0;
+		char *shdrs = NULL, *sbody = NULL;
+		size_t slen = 0;
+		const char *m = (req->method && *req->method) ? req->method : "GET";
+		if (soie_sw_fetch(req->url, m, req->headers, &st, &shdrs,
+		    &sbody, &slen) == 0) {
+			memset(res, 0, sizeof(*res));
+			res->status = st;
+			res->url = strdup(req->url);
+			res->headers = shdrs ? shdrs : strdup("");
+			res->body = sbody;
+			res->len = slen;
+			debug(2, "media sw hit: %s -> HTTP %d (%zu bytes)",
+				req->url, st, slen);
+			return 0;
+		}
 	}
 	q.flags |= (int)(intptr_t)data;
 	return net_request(NULL, &q, res);
