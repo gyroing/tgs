@@ -54,6 +54,10 @@ if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
   set(CMAKE_C_FLAGS_RELEASE "-O3 -DNDEBUG")
 endif()
 
+if(DEFINED WAMR_COMPAT_INC_DIR AND NOT "${WAMR_COMPAT_INC_DIR}" STREQUAL "" AND EXISTS "${WAMR_COMPAT_INC_DIR}")
+  include_directories(SYSTEM "${WAMR_COMPAT_INC_DIR}")
+endif()
+
 get_filename_component(WAMR_ROOT_DIR "${WAMR_ROOT_DIR}" ABSOLUTE)
 include("${WAMR_ROOT_DIR}/build-scripts/runtime_lib.cmake")
 add_library(vmlib STATIC ${WAMR_RUNTIME_LIB_SOURCE})

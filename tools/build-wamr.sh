@@ -109,11 +109,11 @@ SIMDE_ARGS=""
 if [ -d "${WAMR_ABS}/.simde-cache" ]; then
   SIMDE_ARGS="-DFETCHCONTENT_SOURCE_DIR_SIMDE=${WAMR_ABS}/.simde-cache"
 fi
-COMPAT_CFLAGS=""
+COMPAT_INC_DIR=""
 if ! printf "#include <sys/timeb.h>\n" | "${CC:-cc}" -fsyntax-only -x c - >/dev/null 2>&1; then
-  mkdir -p "${BUILD_DIR}/compat/sys"
-  printf "#ifndef _TGS_COMPAT_SYS_TIMEB_H\n#define _TGS_COMPAT_SYS_TIMEB_H\n#include <sys/time.h>\nstruct timeb { time_t time; unsigned short millitm; short timezone; short dstflag; };\n#endif\n" > "${BUILD_DIR}/compat/sys/timeb.h"
-  COMPAT_CFLAGS="-isystem ${BUILD_DIR}/compat"
+  COMPAT_INC_DIR="${WAMR_ABS}/build/compat"
+  mkdir -p "${COMPAT_INC_DIR}/sys"
+  printf "#ifndef _TGS_COMPAT_SYS_TIMEB_H\n#define _TGS_COMPAT_SYS_TIMEB_H\n#include <sys/time.h>\nstruct timeb { time_t time; unsigned short millitm; short timezone; short dstflag; };\n#endif\n" > "${COMPAT_INC_DIR}/sys/timeb.h"
 fi
 WAMR_SIMD="${WAMR_SIMD:-1}"
 WAMR_TAIL_CALL="${WAMR_TAIL_CALL:-1}"
@@ -135,7 +135,7 @@ cmake -S "$CMAKE_SRC" -B "$BUILD_DIR" -DWAMR_ROOT_DIR="$WAMR_ABS" $GEN_ARGS $SIM
   -DWAMR_BUILD_EXTENDED_CONST_EXPR="$WAMR_EXTENDED_CONST_EXPR" \
   -DWAMR_BUILD_BRANCH_HINTS="$WAMR_BRANCH_HINTS" \
   -DWAMR_BUILD_EXCE_HANDLING="$WAMR_LEGACY_EH" \
-  ${COMPAT_CFLAGS:+-DCMAKE_C_FLAGS="$COMPAT_CFLAGS"}
+  -DWAMR_COMPAT_INC_DIR="$COMPAT_INC_DIR"
 
 echo "[wamr] Building static libvmlib.a ..."
 cmake --build "$BUILD_DIR" --target vmlib --parallel
