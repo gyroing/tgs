@@ -1751,7 +1751,9 @@ api.tick = function () {
 		if (t.due <= now)
 			due.push([id, t]);
 	due.sort((a, b) => a[1].due - b[1].due || a[0] - b[0]);
-	for (const [id, t] of due) {
+	const sliceEnd = now + 40;
+	for (let i = 0; i < due.length; i++) {
+		const [id, t] = due[i];
 		if (timers.get(id) !== t)
 			continue;	/* cleared by an earlier one */
 		if (t.every >= 0)
@@ -1766,6 +1768,11 @@ api.tick = function () {
 					(0, evalNative)(String(t.fn));
 		} catch (e) {
 			report(e);
+		}
+		if (i + 1 < due.length) {
+			api.drain();
+			if (api.now() >= sliceEnd)
+				break;
 		}
 	}
 	animationCheck();
@@ -2508,6 +2515,12 @@ class Attr {
 	get specified() { return true; }
 }
 
+class DOMStringMap {
+	constructor() {
+		throw new TypeError('Illegal constructor');
+	}
+}
+
 class DOMTokenList {
 	constructor(el, attr) {
 		this._el = el;
@@ -3006,12 +3019,12 @@ class Element extends Node {
 			(c) => '-' + c.toLowerCase());
 		const prop = (a) => a.slice(5).replace(/-([a-z])/g,
 			(m, c) => c.toUpperCase());
-		return (this._dataset = new Proxy({}, {
-			get(t, p) {
+		return (this._dataset = new Proxy(Object.create(DOMStringMap.prototype), {
+			get(t, p, r) {
 				if (typeof p !== 'string')
-					return undefined;
+					return Reflect.get(t, p, r);
 				const v = el.getAttribute(attr(p));
-				return v === null ? undefined : v;
+				return v === null ? (p in t ? t[p] : undefined) : v;
 			},
 			set(t, p, v) {
 				el.setAttribute(attr(p), v);
@@ -3021,12 +3034,14 @@ class Element extends Node {
 				el.removeAttribute(attr(p));
 				return true;
 			},
-			has(t, p) { return el.hasAttribute(attr(p)); },
+			has(t, p) { return typeof p === 'string' ? el.hasAttribute(attr(p)) : Reflect.has(t, p); },
 			ownKeys() {
 				return el.getAttributeNames()
 					.filter((a) => a.startsWith('data-')).map(prop);
 			},
 			getOwnPropertyDescriptor(t, p) {
+				if (typeof p !== 'string')
+					return Reflect.getOwnPropertyDescriptor(t, p);
 				const v = el.getAttribute(attr(p));
 				return v === null ? undefined : { value: v,
 					enumerable: true, configurable: true,
@@ -3037,7 +3052,15 @@ class Element extends Node {
 	getBoundingClientRect() {
 		const r = api.rect(this) || [0, 0, 0, 0];
 		const v = api.viewport();
-		return new DOMRect(r[0] - v[2], r[1] - v[3], r[2], r[3]);
+		let fixed = false;
+		for (let n = this; n && n instanceof Element; n = api.up(n)) {
+			if (api.style(n, 'position') === 'fixed') {
+				fixed = true;
+				break;
+			}
+		}
+		return fixed ? new DOMRect(r[0], r[1], r[2], r[3]) :
+			new DOMRect(r[0] - v[2], r[1] - v[3], r[2], r[3]);
 	}
 	getClientRects() {
 		const r = api.rect(this);
@@ -14198,7 +14221,7 @@ const globals = {
 	SVGLineElement, SVGPolygonElement, SVGPolylineElement, SVGTextElement,
 	SVGUseElement, SVGDefsElement, SVGClipPathElement, SVGMaskElement,
 	SVGSymbolElement, SVGForeignObjectElement, MathMLElement, Attr,
-	DOMTokenList, CSSStyleDeclaration, DOMRect, DOMRectReadOnly,
+	DOMTokenList, DOMStringMap, CSSStyleDeclaration, DOMRect, DOMRectReadOnly,
 	DOMMatrix, DOMMatrixReadOnly, CanvasRenderingContext2D,
 	CanvasGradient, CanvasPattern, Path2D, ImageData, TextMetrics,
 	DOMException, MessageChannel, MessagePort, BroadcastChannel, DOMStringList,

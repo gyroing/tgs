@@ -826,11 +826,92 @@ static void keep_sel(struct styledb *db, struct sellist *s)
 	}
 }
 
+#define SHEET_CACHE_MAX 64
+#define SHEET_CACHE_MIN_LEN 256
+#define SHEET_CACHE_MAX_LEN (2u << 20)
+
+struct sheet_cache_entry {
+	uint64_t h1, h2;
+	size_t len;
+	char *base;
+	struct crule **rules;
+	int nrules;
+	int in_use;
+	unsigned long used;
+};
+
+static struct sheet_cache_entry sheet_cache[SHEET_CACHE_MAX];
+static unsigned long sheet_cache_stamp;
+
+static void sheet_hash(const char *s, size_t len, uint64_t *h1, uint64_t *h2)
+{
+	uint64_t a = 14695981039346656037ULL;
+	uint64_t b = 5381ULL;
+	size_t i;
+
+	for (i = 0; i < len; i++) {
+		unsigned char c = (unsigned char)s[i];
+		a = (a ^ c) * 1099511628211ULL;
+		b = ((b << 5) + b) ^ c;
+	}
+	*h1 = a;
+	*h2 = b;
+}
+
 static void load_sheet(struct styledb *db, const char *css, size_t len,
 	const struct pctx *pc)
 {
 	struct crule **rules;
-	int n, i;
+	int n, i, slot = -1;
+
+	if (len >= SHEET_CACHE_MIN_LEN && len <= SHEET_CACHE_MAX_LEN) {
+		uint64_t h1, h2;
+		const char *base = pc->base ? pc->base : "";
+		unsigned long oldest = (unsigned long)-1;
+
+		sheet_hash(css, len, &h1, &h2);
+		for (i = 0; i < SHEET_CACHE_MAX; i++) {
+			struct sheet_cache_entry *e = &sheet_cache[i];
+			if (e->rules && e->len == len && e->h1 == h1 &&
+			    e->h2 == h2 && e->base && !strcmp(e->base, base)) {
+				e->used = ++sheet_cache_stamp;
+				e->in_use++;
+				process_rules(db, e->rules, e->nrules, pc);
+				e->in_use--;
+				return;
+			}
+			if (!e->in_use && (!e->rules || e->used < oldest)) {
+				oldest = e->rules ? e->used : 0;
+				slot = i;
+			}
+		}
+		rules = css_parse_stylesheet(css, len, &n);
+		if (slot >= 0) {
+			struct sheet_cache_entry *e = &sheet_cache[slot];
+			if (e->rules) {
+				for (i = 0; i < e->nrules; i++)
+					crule_free(e->rules[i]);
+				free(e->rules);
+				free(e->base);
+			}
+			e->h1 = h1;
+			e->h2 = h2;
+			e->len = len;
+			e->base = xstrndup(base, strlen(base));
+			e->rules = rules;
+			e->nrules = n;
+			e->used = ++sheet_cache_stamp;
+			e->in_use = 1;
+			process_rules(db, e->rules, e->nrules, pc);
+			e->in_use = 0;
+			return;
+		}
+		process_rules(db, rules, n, pc);
+		for (i = 0; i < n; i++)
+			crule_free(rules[i]);
+		free(rules);
+		return;
+	}
 
 	rules = css_parse_stylesheet(css, len, &n);
 	process_rules(db, rules, n, pc);
@@ -985,9 +1066,16 @@ static void at_import(struct styledb *db, struct crule *r,
 	free(url);
 }
 
+static void ensure_block_parsed(struct crule *r)
+{
+	if (r->block.n > 0) {
+		css_parse_block(&r->block, r, 1);
+		cvlist_free(&r->block);
+	}
+}
+
 static void at_property(struct styledb *db, struct crule *r)
 {
-	struct crule tmp;
 	const struct cv *v = r->prelude.v;
 	int i, n = r->prelude.n;
 	struct reg g;
@@ -1000,10 +1088,9 @@ static void at_property(struct styledb *db, struct crule *r)
 	memset(&g, 0, sizeof(g));
 	g.name = db_string(db, v[i].str, strlen(v[i].str));
 	g.inherits = 1;
-	memset(&tmp, 0, sizeof(tmp));
-	css_parse_block(&r->block, &tmp, 1);
-	for (i = 0; i < tmp.ndecls; i++) {
-		struct decl *d = &tmp.decls[i];
+	ensure_block_parsed(r);
+	for (i = 0; i < r->ndecls; i++) {
+		struct decl *d = &r->decls[i];
 
 		if (ascii_ieq(d->name, "inherits")) {
 			g.inherits = d->value.n && d->value.v[0].type ==
@@ -1016,14 +1103,6 @@ static void at_property(struct styledb *db, struct crule *r)
 			buf_free(&b);
 		}
 	}
-	for (i = 0; i < tmp.ndecls; i++) {
-		free(tmp.decls[i].name);
-		cvlist_free(&tmp.decls[i].value);
-	}
-	free(tmp.decls);
-	for (i = 0; i < tmp.nrules; i++)
-		crule_free(tmp.rules[i]);
-	free(tmp.rules);
 	db->regs = xrealloc(db->regs, (size_t)(db->nregs + 1) *
 		sizeof(*db->regs));
 	db->regs[db->nregs++] = g;
@@ -1035,27 +1114,15 @@ static void at_property(struct styledb *db, struct crule *r)
 static void conditional_block(struct styledb *db, struct crule *r,
 	const struct pctx *pc)
 {
-	struct crule tmp;
-	int i;
-
-	memset(&tmp, 0, sizeof(tmp));
-	css_parse_block(&r->block, &tmp, 1);
-	if (pc->parent && tmp.ndecls) {
+	ensure_block_parsed(r);
+	if (pc->parent && r->ndecls) {
 		/* nested: declarations apply to the parent selector */
 		struct srule *nr = new_rule(db, pc->parent, pc);
 
-		add_decls(nr, tmp.decls, tmp.ndecls, pc->base);
+		add_decls(nr, r->decls, r->ndecls, pc->base);
 		add_rule(db, nr);
 	}
-	process_rules(db, tmp.rules, tmp.nrules, pc);
-	for (i = 0; i < tmp.ndecls; i++) {
-		free(tmp.decls[i].name);
-		cvlist_free(&tmp.decls[i].value);
-	}
-	free(tmp.decls);
-	for (i = 0; i < tmp.nrules; i++)
-		crule_free(tmp.rules[i]);
-	free(tmp.rules);
+	process_rules(db, r->rules, r->nrules, pc);
 }
 
 /*
@@ -1066,7 +1133,6 @@ static void conditional_block(struct styledb *db, struct crule *r,
 static void at_keyframes(struct styledb *db, struct crule *r,
 	const struct pctx *pc)
 {
-	struct crule tmp;
 	struct keyframes *kf;
 	const char *name = NULL;
 	int i, j, k;
@@ -1092,10 +1158,9 @@ static void at_keyframes(struct styledb *db, struct crule *r,
 	svec_free(&kf->to);
 	memset(&kf->from, 0, sizeof(kf->from));
 	memset(&kf->to, 0, sizeof(kf->to));
-	memset(&tmp, 0, sizeof(tmp));
-	css_parse_block(&r->block, &tmp, 1);
-	for (i = 0; i < tmp.nrules; i++) {
-		const struct crule *q = tmp.rules[i];
+	ensure_block_parsed(r);
+	for (i = 0; i < r->nrules; i++) {
+		const struct crule *q = r->rules[i];
 
 		if (q->type != R_QUALIFIED)
 			continue;
@@ -1119,14 +1184,6 @@ static void at_keyframes(struct styledb *db, struct crule *r,
 			}
 		}
 	}
-	for (i = 0; i < tmp.ndecls; i++) {
-		free(tmp.decls[i].name);
-		cvlist_free(&tmp.decls[i].value);
-	}
-	free(tmp.decls);
-	for (i = 0; i < tmp.nrules; i++)
-		crule_free(tmp.rules[i]);
-	free(tmp.rules);
 }
 
 static void at_rule(struct styledb *db, struct crule *r,

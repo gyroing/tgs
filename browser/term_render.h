@@ -48,12 +48,27 @@ typedef struct {
 	const unsigned char *font_data;
 	size_t font_data_len;
 	long font_index;
+	uint32_t occ_stamp;
 } TermTextSpan;
+
+#define TERM_SPAN_BANDS 128
+#define TERM_SPAN_BAND_PX 16
+
+typedef struct {
+	uint32_t span_idx;
+	int32_t next;
+} TermSpanBandNode;
 
 typedef struct {
 	TermTextSpan *items;
 	size_t count;
 	size_t cap;
+	int32_t band_head[TERM_SPAN_BANDS];
+	TermSpanBandNode *band_nodes;
+	size_t band_count;
+	size_t band_cap;
+	uint32_t occ_stamp;
+	bool has_caret;
 } TermSpanList;
 
 #ifndef OCTANT_NO_TTF
@@ -91,6 +106,8 @@ typedef struct {
 	int buf_w;
 	int buf_h;
 	TermSpanList spans;
+	uint8_t *used_buf;
+	size_t used_cap;
 	/* Active selection rects & keyboard-focus rect (viewport CSS px) */
 	float sel_rects[128][4];
 	int sel_count;

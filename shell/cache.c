@@ -252,7 +252,8 @@ static int vary_ok(const char *h)
 		if (e > s && !(e - s == 15 &&
 		    !strncasecmp(v + s, "accept-encoding", 15)) &&
 		    !(e - s == 10 && !strncasecmp(v + s, "user-agent", 10)) &&
-		    !(e - s == 15 && !strncasecmp(v + s, "accept-language", 15)))
+		    !(e - s == 15 && !strncasecmp(v + s, "accept-language", 15)) &&
+		    !(e - s == 6 && !strncasecmp(v + s, "origin", 6)))
 			return 0;
 	}
 	return 1;

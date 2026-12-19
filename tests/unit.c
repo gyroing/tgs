@@ -1236,6 +1236,62 @@ static void test_popover_and_supports(void)
 	CHECK(soie_css_supports("selector(:popover-open)") == 1);
 }
 
+static void test_sheet_cache_and_popover_rect(void)
+{
+	/* Large enough (>= 256 bytes) to exercise the parsed stylesheet LRU cache */
+	const char *html = "<!doctype html><head><style>"
+		"@layer base{body{margin:0;padding:0;font-size:16px}}"
+		"@media screen{.a{color:#111}.b{color:#222}.c{color:#333}.d{color:#444}"
+		".e{color:#555}.f{color:#666}.g{color:#777}.h{color:#888}"
+		".i{color:#999}.j{color:#aaa}.k{color:#bbb}.l{color:#ccc}}"
+		"#p{width:120px;height:40px;top:30px;left:50px;right:auto;bottom:auto;margin:0}"
+		"</style></head><body><div id=p popover>menu</div></body>";
+	soie_node *doc = soie_html_parse(html, strlen(html), NULL);
+	soie_node **els, *head, *st, *tx;
+	soie_style_options o;
+	size_t n;
+	float x = 0, y = 0, w = 0, h = 0;
+	char *v;
+
+	memset(&o, 0, sizeof(o));
+	o.width = 800;
+	o.height = 600;
+	CHECK(doc != NULL);
+	CHECK(soie_style_document(doc, &o) == 0);
+	CHECK(soie_layout_document(doc, 800, 600) == 0);
+
+	els = soie_query(doc, "#p", 0, &n);
+	CHECK(n == 1);
+	CHECK(soie_element_rect(els[0], &x, &y, &w, &h) != 0);
+
+	/* Open popover and verify soie_document_update lays it out at (50, 30) */
+	soie_element_set_popover_open(els[0], 1);
+	CHECK(soie_document_update(doc) == 1);
+	CHECK(soie_element_rect(els[0], &x, &y, &w, &h) == 0);
+	CHECK(x == 50.0f && y == 30.0f && w >= 120.0f && h >= 40.0f);
+
+	/* Append a new <style> so sheet_signature changes and exercises cache hit
+	 * on the original >=256B stylesheet while applying the new rule */
+	{
+		soie_node **heads = soie_query(doc, "head", 1, &n);
+		CHECK(heads && n == 1);
+		head = heads[0];
+		free(heads);
+	}
+	st = soie_element_new(doc, SOIE_NS_HTML, "style");
+	tx = soie_text_new(doc, "#p{left:90px}", 13);
+	soie_node_append(st, tx);
+	soie_node_append(head, st);
+	CHECK(soie_document_update(doc) == 1);
+	CHECK(soie_element_rect(els[0], &x, &y, &w, &h) == 0);
+	CHECK(x == 90.0f && y == 30.0f);
+	v = soie_computed_value(els[0], NULL, "width");
+	CHECK(v && !strcmp(v, "120px"));
+	free(v);
+	free(els);
+	soie_node_free(doc);
+}
+
 int main(void)
 {
 	soie_fonts_stub(1);
@@ -1264,6 +1320,7 @@ int main(void)
 	test_damage_svg();
 	test_sheet_urls();
 	test_popover_and_supports();
+	test_sheet_cache_and_popover_rect();
 	printf("unit: %s (%d failures)\n", failures ? "FAIL" : "ok", failures);
 	return failures != 0;
 }

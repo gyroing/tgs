@@ -120,6 +120,9 @@ struct sctx {
 		char *scope;	/* NULL for top-level imports, else scope prefix */
 		char *from;
 		char *to;
+		size_t scope_len;
+		size_t from_len;
+		uint32_t from_hash;
 	} *maps;
 	int nmap;
 	/* documents scripts made (createHTMLDocument, DOMParser): inert,
@@ -2475,11 +2478,13 @@ static JSValue image_answer(struct sctx *c, struct job *j)
 	return JS_TRUE;
 }
 
-/* The answers that came: to the scripts */
-static void deliver(struct sctx *c)
+/* The answers that came: to the scripts (time-sliced so UI stays responsive).
+ * Returns 1 if more completed jobs remain queued for the next tick. */
+static int deliver(struct sctx *c)
 {
-	struct job *j, *next;
+	struct job *j, *next, *tail;
 	JSValue args[2], v;
+	double budget = now_ms() + 40.0;
 
 	pthread_mutex_lock(&jobs_lock);
 	j = c->done;
@@ -2498,7 +2503,18 @@ static void deliver(struct sctx *c)
 		pthread_mutex_lock(&jobs_lock);
 		job_free(j);
 		pthread_mutex_unlock(&jobs_lock);
+		if (next && now_ms() >= budget) {
+			/* Prepend remaining jobs back in order for next tick */
+			for (tail = next; tail->next; tail = tail->next)
+				;
+			pthread_mutex_lock(&jobs_lock);
+			tail->next = c->done;
+			c->done = next;
+			pthread_mutex_unlock(&jobs_lock);
+			return 1;
+		}
 	}
+	return 0;
 }
 
 static void wk_wait(struct wk *w, int ms);
@@ -3332,6 +3348,16 @@ static JSValue eval_script(JSContext *js, const char *code, size_t len,
 	return JS_EvalFunction(js, f);
 }
 
+static uint32_t mod_str_hash(const char *s, size_t len)
+{
+	uint32_t h = 2166136261u;
+	size_t i;
+
+	for (i = 0; i < len; i++)
+		h = (h ^ (unsigned char)s[i]) * 16777619u;
+	return h;
+}
+
 static JSValue n_map_module(JSContext *js, JSValueConst this, int argc,
 	JSValueConst *argv)
 {
@@ -3339,6 +3365,8 @@ static JSValue n_map_module(JSContext *js, JSValueConst this, int argc,
 	STR(0, from);
 	STR(1, to);
 	const char *scope = NULL;
+	size_t flen = strlen(from), slen = 0;
+	uint32_t fhash = mod_str_hash(from, flen);
 	int i;
 
 	(void)this;
@@ -3348,11 +3376,17 @@ static JSValue n_map_module(JSContext *js, JSValueConst this, int argc,
 		JS_FreeCString(js, scope);
 		scope = NULL;
 	}
+	if (scope)
+		slen = strlen(scope);
 	/* Overwrite existing identical (scope, from) entry if present */
 	for (i = 0; i < c->nmap; i++) {
 		int same_scope = (!c->maps[i].scope && !scope) ||
-			(c->maps[i].scope && scope && !strcmp(c->maps[i].scope, scope));
-		if (same_scope && !strcmp(c->maps[i].from, from)) {
+			(c->maps[i].scope && scope &&
+			 c->maps[i].scope_len == slen &&
+			 !strcmp(c->maps[i].scope, scope));
+		if (same_scope && c->maps[i].from_hash == fhash &&
+		    c->maps[i].from_len == flen &&
+		    !strcmp(c->maps[i].from, from)) {
 			free(c->maps[i].to);
 			c->maps[i].to = strdup(to);
 			JS_FreeCString(js, from);
@@ -3368,6 +3402,9 @@ static JSValue n_map_module(JSContext *js, JSValueConst this, int argc,
 	c->maps[c->nmap].scope = scope ? strdup(scope) : NULL;
 	c->maps[c->nmap].from = strdup(from);
 	c->maps[c->nmap].to = strdup(to);
+	c->maps[c->nmap].scope_len = slen;
+	c->maps[c->nmap].from_len = flen;
+	c->maps[c->nmap].from_hash = fhash;
 	c->nmap++;
 	JS_FreeCString(js, from);
 	JS_FreeCString(js, to);
@@ -7523,22 +7560,25 @@ static int mod_is_url_like(const char *s)
 /* Look up norm in the import map entries belonging to scope (NULL = top-level).
  * Exact match wins; else longest trailing-'/' prefix match. */
 static char *mod_map_lookup(const struct sctx *c, const char *scope,
-	const char *norm)
+	size_t scope_len, const char *norm, size_t norm_len, uint32_t norm_hash)
 {
 	size_t len, best = 0;
 	int i, k = -1;
 
 	for (i = 0; i < c->nmap; i++) {
-		if (scope ? (!c->maps[i].scope || strcmp(c->maps[i].scope, scope))
+		if (scope ? (!c->maps[i].scope || c->maps[i].scope_len != scope_len ||
+			     strcmp(c->maps[i].scope, scope))
 			  : (c->maps[i].scope != NULL))
 			continue;
-		len = strlen(c->maps[i].from);
-		if (!strcmp(norm, c->maps[i].from)) {
+		len = c->maps[i].from_len;
+		if (c->maps[i].from_hash == norm_hash && len == norm_len &&
+		    !strcmp(norm, c->maps[i].from)) {
 			k = i;
 			best = len;
 			break;
 		}
-		if (len > best && len > 0 && c->maps[i].from[len - 1] == '/' &&
+		if (len > best && len > 0 && len <= norm_len &&
+		    c->maps[i].from[len - 1] == '/' &&
 		    !strncmp(norm, c->maps[i].from, len)) {
 			best = len;
 			k = i;
@@ -7546,10 +7586,10 @@ static char *mod_map_lookup(const struct sctx *c, const char *scope,
 	}
 	if (k < 0)
 		return NULL;
-	if (!strcmp(norm, c->maps[k].from))
+	if (c->maps[k].from_len == norm_len && !strcmp(norm, c->maps[k].from))
 		return strdup(c->maps[k].to);
 	{
-		char *u = malloc(strlen(c->maps[k].to) + strlen(norm + best) + 1);
+		char *u = malloc(strlen(c->maps[k].to) + (norm_len - best) + 1);
 		if (u)
 			sprintf(u, "%s%s", c->maps[k].to, norm + best);
 		return u;
@@ -7560,6 +7600,8 @@ static char *mod_resolve_url(const struct sctx *c, const char *base,
 	const char *name, int strict_bare)
 {
 	const char *ref = (base && *base) ? base : (c->url ? c->url : "");
+	size_t ref_len = strlen(ref), norm_len;
+	uint32_t norm_hash;
 	char *as_url = NULL, *u = NULL;
 	const char *norm;
 
@@ -7568,9 +7610,11 @@ static char *mod_resolve_url(const struct sctx *c, const char *base,
 	if (mod_is_url_like(name))
 		as_url = soie_url_resolve(ref, name);
 	norm = as_url ? as_url : name;
+	norm_len = strlen(norm);
+	norm_hash = mod_str_hash(norm, norm_len);
 
 	/* 1. Check matching scopes, longest (most specific) scope prefix first. */
-	if (c->nmap > 0 && *ref) {
+	if (c->nmap > 0 && ref_len > 0) {
 		size_t prev_max = (size_t)-1;
 		for (;;) {
 			const char *best_scope = NULL;
@@ -7578,13 +7622,12 @@ static char *mod_resolve_url(const struct sctx *c, const char *base,
 			int i;
 			for (i = 0; i < c->nmap; i++) {
 				const char *sc = c->maps[i].scope;
-				size_t sl;
+				size_t sl = c->maps[i].scope_len;
 				if (!sc)
 					continue;
-				sl = strlen(sc);
-				if (sl >= prev_max || sl <= best_len)
+				if (sl >= prev_max || sl <= best_len || sl > ref_len)
 					continue;
-				if (!strcmp(sc, ref) ||
+				if ((sl == ref_len && !strcmp(sc, ref)) ||
 				    (sl > 0 && sc[sl - 1] == '/' &&
 				     !strncmp(ref, sc, sl))) {
 					best_len = sl;
@@ -7593,7 +7636,8 @@ static char *mod_resolve_url(const struct sctx *c, const char *base,
 			}
 			if (!best_scope)
 				break;
-			u = mod_map_lookup(c, best_scope, norm);
+			u = mod_map_lookup(c, best_scope, best_len, norm,
+				norm_len, norm_hash);
 			if (u)
 				break;
 			prev_max = best_len;
@@ -7602,7 +7646,7 @@ static char *mod_resolve_url(const struct sctx *c, const char *base,
 
 	/* 2. Check top-level "imports". */
 	if (!u && c->nmap > 0)
-		u = mod_map_lookup(c, NULL, norm);
+		u = mod_map_lookup(c, NULL, 0, norm, norm_len, norm_hash);
 
 	/* 3. Fallback to resolved URL. */
 	if (!u) {
@@ -8142,14 +8186,19 @@ static int tick(void *ctx)
 	struct sctx *c = ctx;
 	JSValue v;
 	double d = -1, f = -1;
+	int more;
 
 	heap_watch(c);
 	c->deadline = now_ms() + RUN_MS;
 	sweep(c);
-	deliver(c);
+	more = deliver(c);
 	deliver_workers(c);
 	deliver_wports(c);
 	deliver_bc(c);
+	if (more) {
+		c->deadline = 0;
+		return 0; /* yield to UI/STDIN, continue immediately next turn */
+	}
 	settle(c, JS_Call(c->js, c->tick, JS_UNDEFINED, 0, NULL));
 	/* then the rendering step, its own microtasks after it */
 	c->deadline = now_ms() + RUN_MS;

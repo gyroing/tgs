@@ -17,19 +17,49 @@ static char *tr_strdup(const char *s) {
 	return p;
 }
 
+static int span_band_of(float y) {
+	int b = (int)floorf(y / (float)TERM_SPAN_BAND_PX);
+	if (b < 0) b = 0;
+	if (b >= TERM_SPAN_BANDS) b = TERM_SPAN_BANDS - 1;
+	return b;
+}
+
+static void span_band_add(TermSpanList *sl, int band, uint32_t span_idx) {
+	if (sl->band_count == sl->band_cap) {
+		size_t ncap = sl->band_cap ? sl->band_cap * 2 : 256;
+		TermSpanBandNode *nb = (TermSpanBandNode *)realloc(
+			sl->band_nodes, ncap * sizeof(*nb));
+		if (!nb) return;
+		sl->band_nodes = nb;
+		sl->band_cap = ncap;
+	}
+	int32_t idx = (int32_t)sl->band_count++;
+	sl->band_nodes[idx].span_idx = span_idx;
+	sl->band_nodes[idx].next = sl->band_head[band];
+	sl->band_head[band] = idx;
+}
+
 static void span_list_clear(TermSpanList *sl) {
 	for (size_t i = 0; i < sl->count; i++) {
 		free(sl->items[i].utf8);
 		free(sl->items[i].font_path);
 	}
 	sl->count = 0;
+	sl->band_count = 0;
+	sl->occ_stamp = 0;
+	sl->has_caret = false;
+	for (int b = 0; b < TERM_SPAN_BANDS; b++)
+		sl->band_head[b] = -1;
 }
 
 static void span_list_free(TermSpanList *sl) {
 	span_list_clear(sl);
 	free(sl->items);
+	free(sl->band_nodes);
 	sl->items = NULL;
+	sl->band_nodes = NULL;
 	sl->cap = 0;
+	sl->band_cap = 0;
 }
 
 static void term_text_sink_cb(void *data, const struct soie_text_span *sp) {
@@ -44,44 +74,57 @@ static void term_text_sink_cb(void *data, const struct soie_text_span *sp) {
 	if (!(sp->flags & SOIE_TEXT_CARET) && (!sp->utf8 || sp->len == 0)) {
 		float ox0 = sp->clip[0], oy0 = sp->clip[1];
 		float ox1 = sp->clip[2], oy1 = sp->clip[3];
-		if ((ox1 - ox0) < 4.0f || (oy1 - oy0) < 4.0f)
+		if ((ox1 - ox0) < 4.0f || (oy1 - oy0) < 4.0f || sl->count == 0)
 			return;
-		for (size_t i = 0; i < sl->count; i++) {
-			TermTextSpan *t = &sl->items[i];
-			if (!t->utf8 || (t->len == 0 && !(t->flags & SOIE_TEXT_CARET)))
-				continue;
-			float top_y = t->y - t->ascent;
-			float bot_y = t->y + t->descent;
-			float mid_y = t->y - t->ascent * 0.45f;
-			if (bot_y <= oy0 || top_y >= oy1)
-				continue;
-			float sx0 = fmaxf(t->x, t->clip[0]);
-			float sx1 = fminf(t->x + (t->w > 0.0f ? t->w : 1.0f), t->clip[2]);
-			if (sx1 <= sx0)
-			continue;
-			if (ox0 <= sx0 + 2.0f && ox1 >= sx1 - 2.0f) {
-			if (mid_y >= oy0 - 1.0f && mid_y <= oy1 + 1.0f) {
-			free(t->utf8);
-			t->utf8 = NULL;
-			t->len = 0;
-			} else if (oy0 > t->clip[1] && oy0 < t->clip[3]) {
-			t->clip[3] = oy0;
-			} else if (oy1 > t->clip[1] && oy1 < t->clip[3]) {
-			t->clip[1] = oy1;
-			}
-			} else if (mid_y >= oy0 - 1.0f && mid_y <= oy1 + 1.0f) {
-			if (ox0 <= sx0 + 2.0f && ox1 > sx0 && ox1 < sx1) {
-			if (ox1 > t->clip[0])
-			t->clip[0] = ox1;
-			} else if (ox1 >= sx1 - 2.0f && ox0 > sx0 && ox0 < sx1) {
-			if (ox0 < t->clip[2])
-			t->clip[2] = ox0;
-			}
-			if (t->clip[2] <= t->clip[0] + 1.0f) {
-			free(t->utf8);
-			t->utf8 = NULL;
-			t->len = 0;
-			}
+		int b0 = span_band_of(oy0);
+		int b1 = span_band_of(oy1);
+		uint32_t stamp = ++sl->occ_stamp;
+		if (stamp == 0) {
+			for (size_t k = 0; k < sl->count; k++)
+				sl->items[k].occ_stamp = 0;
+			stamp = ++sl->occ_stamp;
+		}
+		for (int b = b0; b <= b1; b++) {
+			for (int32_t ni = sl->band_head[b]; ni >= 0; ni = sl->band_nodes[ni].next) {
+				TermTextSpan *t = &sl->items[sl->band_nodes[ni].span_idx];
+				if (t->occ_stamp == stamp)
+					continue;
+				t->occ_stamp = stamp;
+				if (!t->utf8 || (t->len == 0 && !(t->flags & SOIE_TEXT_CARET)))
+					continue;
+				float top_y = t->y - t->ascent;
+				float bot_y = t->y + t->descent;
+				float mid_y = t->y - t->ascent * 0.45f;
+				if (bot_y <= oy0 || top_y >= oy1)
+					continue;
+				float sx0 = fmaxf(t->x, t->clip[0]);
+				float sx1 = fminf(t->x + (t->w > 0.0f ? t->w : 1.0f), t->clip[2]);
+				if (sx1 <= sx0)
+					continue;
+				if (ox0 <= sx0 + 2.0f && ox1 >= sx1 - 2.0f) {
+					if (mid_y >= oy0 - 1.0f && mid_y <= oy1 + 1.0f) {
+						free(t->utf8);
+						t->utf8 = NULL;
+						t->len = 0;
+					} else if (oy0 > t->clip[1] && oy0 < t->clip[3]) {
+						t->clip[3] = oy0;
+					} else if (oy1 > t->clip[1] && oy1 < t->clip[3]) {
+						t->clip[1] = oy1;
+					}
+				} else if (mid_y >= oy0 - 1.0f && mid_y <= oy1 + 1.0f) {
+					if (ox0 <= sx0 + 2.0f && ox1 > sx0 && ox1 < sx1) {
+						if (ox1 > t->clip[0])
+							t->clip[0] = ox1;
+					} else if (ox1 >= sx1 - 2.0f && ox0 > sx0 && ox0 < sx1) {
+						if (ox0 < t->clip[2])
+							t->clip[2] = ox0;
+					}
+					if (t->clip[2] <= t->clip[0] + 1.0f) {
+						free(t->utf8);
+						t->utf8 = NULL;
+						t->len = 0;
+					}
+				}
 			}
 		}
 		return;
@@ -102,7 +145,8 @@ static void term_text_sink_cb(void *data, const struct soie_text_span *sp) {
 		memcpy(copy, sp->utf8, sp->len);
 	copy[sp->len] = '\0';
 
-	TermTextSpan *dst = &sl->items[sl->count++];
+	uint32_t sidx = (uint32_t)sl->count++;
+	TermTextSpan *dst = &sl->items[sidx];
 	memset(dst, 0, sizeof(*dst));
 	dst->utf8 = copy;
 	dst->len = sp->len;
@@ -119,6 +163,14 @@ static void term_text_sink_cb(void *data, const struct soie_text_span *sp) {
 	dst->font_data = sp->font_data;
 	dst->font_data_len = sp->font_data_len;
 	dst->font_index = sp->font_index;
+	if (sp->flags & SOIE_TEXT_CARET) {
+		sl->has_caret = true;
+	} else {
+		int b0 = span_band_of(sp->y - sp->ascent);
+		int b1 = span_band_of(sp->y + sp->descent);
+		for (int b = b0; b <= b1; b++)
+			span_band_add(sl, b, sidx);
+	}
 }
 
 void term_renderer_init(TermRenderer *tr) {
@@ -134,6 +186,8 @@ void term_renderer_init(TermRenderer *tr) {
 	tr->shape_dumb_term = false;       /* Termux/modern terminals shape Arabic/BiDi natively! */
 	tr->has_override_ttf = false;
 	tr->active_ttf_faces = 0;
+	for (int b = 0; b < TERM_SPAN_BANDS; b++)
+		tr->spans.band_head[b] = -1;
 }
 
 void term_renderer_free(TermRenderer *tr) {
@@ -143,6 +197,9 @@ void term_renderer_free(TermRenderer *tr) {
 	soie_fonts_cell_min(0, 0);
 	soie_fonts_scale(1.0f, 0.0f, 0.0f, 0.0f);
 	span_list_free(&tr->spans);
+	free(tr->used_buf);
+	tr->used_buf = NULL;
+	tr->used_cap = 0;
 	free(tr->rgba_buf);
 	tr->rgba_buf = NULL;
 	tr->rgba_cap = 0;
@@ -421,7 +478,7 @@ typedef struct {
 } PlacedSpan;
 
 static void overlay_native_spans(
-	const TermRenderer *tr,
+	TermRenderer *tr,
 	OctCellGrid *grid,
 	int dst_col,
 	int dst_row,
@@ -431,8 +488,18 @@ static void overlay_native_spans(
 ) {
 	float cw = (float)tr->cell_px_w;
 	float ch = (float)tr->cell_px_h;
-	uint8_t *used = (uint8_t *)calloc(cols * rows, 1);
-	PlacedSpan *placed = tr->spans.count ?
+	size_t need_used = cols * rows;
+	if (need_used > tr->used_cap) {
+		uint8_t *nb = (uint8_t *)realloc(tr->used_buf, need_used);
+		if (nb) {
+			tr->used_buf = nb;
+			tr->used_cap = need_used;
+		}
+	}
+	uint8_t *used = (tr->used_buf && tr->used_cap >= need_used) ? tr->used_buf : NULL;
+	if (used)
+		memset(used, 0, need_used);
+	PlacedSpan *placed = (tr->spans.has_caret && tr->spans.count) ?
 		(PlacedSpan *)malloc(tr->spans.count * sizeof(*placed)) : NULL;
 	size_t nplaced = 0;
 
@@ -466,7 +533,7 @@ static void overlay_native_spans(
 
 		if (r < dirty_r0 || r >= dirty_r1)
 		continue;
-		if (css_c0 >= css_c1)
+		if (css_c0 >= css_c1 || dirty_c0 >= dirty_c1)
 		continue;
 		if ((sp->w > 0.0f && sp->x + sp->w <= sp->clip[0] + 0.5f) ||
 		    sp->x >= sp->clip[2] - 0.5f)
@@ -656,7 +723,7 @@ static void overlay_native_spans(
 	}
 
 	/* Pass 2: render crisp terminal carets (inverse block on char, vertical bar on empty cell) */
-	for (size_t i = 0; i < tr->spans.count; i++) {
+	for (size_t i = 0; tr->spans.has_caret && i < tr->spans.count; i++) {
 		const TermTextSpan *sp = &tr->spans.items[i];
 		if (!(sp->flags & SOIE_TEXT_CARET))
 			continue;
@@ -739,7 +806,6 @@ static void overlay_native_spans(
 	}
 
 	free(placed);
-	free(used);
 }
 
 #ifndef OCTANT_NO_TTF

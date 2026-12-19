@@ -3804,6 +3804,8 @@ static int apply_late(struct shell *s, int *repaint)
 	wait = 2 * s->page.cost;
 	wait = wait < 0.2 ? 0.2 : wait > 2 ? 2 : wait;
 	wait -= now_s() - s->page.laid_out;
+	if (s->page.restyle && res_pending(s, K_STYLE) && wait <= 0)
+		wait = 0.12;
 	if (wait > 0 && res_pending(s, -1))
 		return (int)(wait * 1000) + 1;
 	t0 = now_s();

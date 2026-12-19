@@ -1798,6 +1798,140 @@ static void add_referer(struct response *req, const char *page,
 	free(p.path);
 }
 
+/*
+ * W3C Fetch Metadata headers (Sec-Fetch-Dest/Mode/Site/User) for
+ * potentially trustworthy origins (HTTPS and loopback HTTP). Servers
+ * such as Meta/Instagram enforce these headers for modern browser UAs.
+ */
+static int is_trustworthy_url(const struct url *u)
+{
+	if (!strcasecmp(u->scheme, "https"))
+		return 1;
+	if (!strcasecmp(u->scheme, "http")) {
+		if (!strcasecmp(u->host, "localhost") ||
+		    !strcmp(u->host, "127.0.0.1") ||
+		    !strcmp(u->host, "::1") ||
+		    !strcmp(u->host, "[::1]"))
+			return 1;
+	}
+	return 0;
+}
+
+static const char *registrable_site(const char *host)
+{
+	const char *dot1 = NULL, *dot2 = NULL, *dot3 = NULL, *p;
+	int has_alpha = 0;
+
+	if (!host || !*host || strchr(host, ':'))
+		return host ? host : "";
+	for (p = host; *p; p++) {
+		if (isalpha((unsigned char)*p))
+			has_alpha = 1;
+		if (*p == '.') {
+			dot3 = dot2;
+			dot2 = dot1;
+			dot1 = p;
+		}
+	}
+	if (!has_alpha || !dot1)
+		return host;
+	if (!dot2)
+		return host;
+	/* Handle common two-label ccTLDs such as .co.uk, .com.br, .org.ir */
+	if (strlen(dot1 + 1) == 2 && dot3) {
+		size_t sld_len = (size_t)(dot1 - (dot2 + 1));
+		if ((sld_len == 2 && (!strncasecmp(dot2 + 1, "co", 2) ||
+		    !strncasecmp(dot2 + 1, "ac", 2) ||
+		    !strncasecmp(dot2 + 1, "or", 2))) ||
+		    (sld_len == 3 && (!strncasecmp(dot2 + 1, "com", 3) ||
+		    !strncasecmp(dot2 + 1, "org", 3) ||
+		    !strncasecmp(dot2 + 1, "net", 3) ||
+		    !strncasecmp(dot2 + 1, "gov", 3) ||
+		    !strncasecmp(dot2 + 1, "edu", 3) ||
+		    !strncasecmp(dot2 + 1, "mil", 3))))
+			return dot3 + 1;
+	}
+	return dot2 + 1;
+}
+
+static int path_ends_ci(const char *path, size_t len, const char *ext)
+{
+	size_t el = strlen(ext);
+
+	return len >= el && !strncasecmp(path + len - el, ext, el);
+}
+
+static const char *infer_fetch_dest(const char *path)
+{
+	size_t len;
+
+	if (!path)
+		return "empty";
+	len = strcspn(path, "?#");
+	if (path_ends_ci(path, len, ".css"))
+		return "style";
+	if (path_ends_ci(path, len, ".js") || path_ends_ci(path, len, ".mjs"))
+		return "script";
+	if (path_ends_ci(path, len, ".png") || path_ends_ci(path, len, ".jpg") ||
+	    path_ends_ci(path, len, ".jpeg") || path_ends_ci(path, len, ".gif") ||
+	    path_ends_ci(path, len, ".webp") || path_ends_ci(path, len, ".svg") ||
+	    path_ends_ci(path, len, ".ico") || path_ends_ci(path, len, ".avif"))
+		return "image";
+	if (path_ends_ci(path, len, ".woff2") || path_ends_ci(path, len, ".woff") ||
+	    path_ends_ci(path, len, ".ttf") || path_ends_ci(path, len, ".otf"))
+		return "font";
+	return "empty";
+}
+
+static void add_fetch_metadata(struct response *req, const struct url *to,
+	const soie_request *rq, const char *method, const char *headers)
+{
+	struct url p;
+	const char *site = "cross-site";
+	const char *mode, *dest;
+
+	if (!is_trustworthy_url(to))
+		return;
+	if (!rq->first_party) {
+		adds(req, "Upgrade-Insecure-Requests: 1\r\n"
+			"Sec-Fetch-Dest: document\r\n"
+			"Sec-Fetch-Mode: navigate\r\n"
+			"Sec-Fetch-Site: none\r\n"
+			"Sec-Fetch-User: ?1\r\n");
+		return;
+	}
+	if (!parse_url(rq->first_party, &p)) {
+		if (!strcasecmp(p.scheme, to->scheme) &&
+		    !strcasecmp(p.host, to->host) &&
+		    !strcmp(p.port, to->port))
+			site = "same-origin";
+		else if (!strcasecmp(p.scheme, to->scheme) &&
+		    !strcasecmp(registrable_site(p.host),
+		    registrable_site(to->host)))
+			site = "same-site";
+		free(p.path);
+	}
+	if (has_header(headers, "Origin") ||
+	    (strcmp(method, "GET") && strcmp(method, "HEAD")) ||
+	    has_header(headers, "X-Requested-With") ||
+	    has_header(headers, "X-CSRFToken") ||
+	    has_header(headers, "X-IG-App-ID") ||
+	    has_header(headers, "X-FB-LSD")) {
+		mode = "cors";
+		dest = "empty";
+	} else {
+		dest = infer_fetch_dest(to->path);
+		mode = !strcmp(dest, "font") ? "cors" : "no-cors";
+	}
+	adds(req, "Sec-Fetch-Dest: ");
+	adds(req, dest);
+	adds(req, "\r\nSec-Fetch-Mode: ");
+	adds(req, mode);
+	adds(req, "\r\nSec-Fetch-Site: ");
+	adds(req, site);
+	adds(req, "\r\n");
+}
+
 /* One request; redirects are followed by net_fetch(). */
 static int request(const char *url, const soie_request *rq,
 	const char *method, const char *headers, const char *body_in,
@@ -1854,6 +1988,7 @@ static int request(const char *url, const soie_request *rq,
 		adds(&req, accept_language());
 	if (rq->first_party)
 		add_referer(&req, rq->first_party, &u);
+	add_fetch_metadata(&req, &u, rq, method, headers);
 	if (!(rq->flags & SOIE_REQ_NO_COOKIES) &&
 	    (cookie = soie_cookies_get(url, fp, rq->flags & SOIE_REQ_PRIVATE ?
 	    SOIE_COOKIE_PRIVATE : 0))) {
@@ -2086,6 +2221,111 @@ void net_blocking(int on)
 
 extern int soie_blob_get(const char *url, char **buf, size_t *len);
 
+/* Allow HTTP cache when headers are empty or only benign fetch/CORS headers
+ * (Origin, Accept-Language, Referer, Sec-Fetch-*, Priority, generic Accept). */
+static int headers_cacheable(const char *h, int *has_origin)
+{
+	const char *p, *e, *colon, *v;
+	size_t n, vn;
+
+	*has_origin = 0;
+	for (p = h; p && *p; p = *e ? e + 1 : e) {
+		e = strchr(p, '\n');
+		if (!e)
+			e = p + strlen(p);
+		if (e == p || (e == p + 1 && *p == '\r'))
+			continue;
+		colon = memchr(p, ':', (size_t)(e - p));
+		if (!colon)
+			return 0;
+		n = (size_t)(colon - p);
+		v = colon + 1;
+		while (v < e && (*v == ' ' || *v == '\t'))
+			v++;
+		vn = (size_t)(e - v);
+		while (vn && (v[vn - 1] == '\r' || v[vn - 1] == ' ' ||
+		       v[vn - 1] == '\t'))
+			vn--;
+		if (n == 6 && !strncasecmp(p, "origin", 6)) {
+			*has_origin = 1;
+			continue;
+		}
+		if ((n == 15 && !strncasecmp(p, "accept-language", 15)) ||
+		    (n == 7 && !strncasecmp(p, "referer", 7)) ||
+		    (n == 8 && !strncasecmp(p, "priority", 8)) ||
+		    (n >= 10 && !strncasecmp(p, "sec-fetch-", 10)))
+			continue;
+		if (n == 6 && !strncasecmp(p, "accept", 6) &&
+		    ((vn == 3 && !strncmp(v, "*/*", 3)) ||
+		     (vn >= 6 && !strncasecmp(v, "image/", 6))))
+			continue;
+		return 0;
+	}
+	return 1;
+}
+
+/* In-flight GET coalescing: when multiple threads ask for the same cacheable
+ * key simultaneously (e.g. repeated avatar images), only one fetches it over
+ * the network while peers wait and then hit the populated HTTP cache. */
+struct inflight_req {
+	char *key;
+	struct inflight_req *next;
+};
+static pthread_mutex_t inflight_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t inflight_cond = PTHREAD_COND_INITIALIZER;
+static struct inflight_req *inflight_head;
+
+static int inflight_acquire_or_wait(const char *key)
+{
+	struct inflight_req *it, *node;
+	int waited = 0;
+
+	pthread_mutex_lock(&inflight_lock);
+	for (;;) {
+		for (it = inflight_head; it; it = it->next)
+			if (!strcmp(it->key, key))
+				break;
+		if (!it)
+			break;
+		waited = 1;
+		pthread_cond_wait(&inflight_cond, &inflight_lock);
+	}
+	if (waited) {
+		pthread_mutex_unlock(&inflight_lock);
+		return 1; /* peer finished; caller should re-check cache */
+	}
+	node = malloc(sizeof(*node));
+	if (node) {
+		node->key = strdup(key);
+		if (node->key) {
+			node->next = inflight_head;
+			inflight_head = node;
+		} else {
+			free(node);
+		}
+	}
+	pthread_mutex_unlock(&inflight_lock);
+	return 0;
+}
+
+static void inflight_release(const char *key)
+{
+	struct inflight_req **pp, *it;
+
+	pthread_mutex_lock(&inflight_lock);
+	for (pp = &inflight_head; *pp; pp = &(*pp)->next) {
+		if (!strcmp((*pp)->key, key)) {
+			it = *pp;
+			*pp = it->next;
+			free(it->key);
+			free(it);
+			break;
+		}
+	}
+	pthread_cond_broadcast(&inflight_cond);
+	pthread_mutex_unlock(&inflight_lock);
+}
+
 int net_fetch(const soie_request *rq, struct response *r)
 {
 	const char *url = rq->url, *method, *body = rq->body;
@@ -2169,41 +2409,76 @@ return -1;
 	if (!cur)
 		abort();
 	for (i = 0; i < 10; i++) {
-		char key[4400], cond[1024];
-		int st = CACHE_MISS;
+		char key[4400], cond[1024], merged[2048];
+		const char *req_hdrs = headers;
+		int st = CACHE_MISS, has_origin = 0, own_inflight = 0;
 		time_t t = time(NULL);
 
-		/* the cache: plain GETs, not a private window's, not with
-		 * the caller's own headers (Range, Origin...); partitioned
-		 * by the top page's origin */
+		/* the cache: plain or CORS-safe GETs, not a private window's;
+		 * partitioned by the top page's origin and CORS flag */
 		if (!nocache && !strcmp(method, "GET") && !body &&
-		    (!headers || !*headers) &&
+		    headers_cacheable(headers, &has_origin) &&
 		    !(rq->flags & SOIE_REQ_PRIVATE) &&
 		    !origin_of(rq->first_party ? rq->first_party : cur, key,
-		    300) && strlen(cur) < sizeof(key) - 302) {
+		    300) && strlen(cur) < sizeof(key) - 306) {
 			{
-				char uat[4] = { ' ', active_ua_tag(cur), ' ', '\0' };
+				char uat[6];
+				if (has_origin) {
+					uat[0] = ' '; uat[1] = active_ua_tag(cur);
+					uat[2] = 'C'; uat[3] = ' '; uat[4] = '\0';
+				} else {
+					uat[0] = ' '; uat[1] = active_ua_tag(cur);
+					uat[2] = ' '; uat[3] = '\0';
+				}
 				strcat(key, uat);
 			}
 			strcat(key, cur);
-			st = cache_get(key, (rq->flags & NET_RELOAD) &&
-				!rq->first_party, level_max(rq->flags), r, cond,
-				sizeof(cond));
-			if (st == CACHE_FRESH) {
-				loc = NULL;
-				break;
+			for (;;) {
+				st = cache_get(key, (rq->flags & NET_RELOAD) &&
+					!rq->first_party, level_max(rq->flags),
+					r, cond, sizeof(cond));
+				if (st == CACHE_FRESH) {
+					loc = NULL;
+					break;
+				}
+				if (inflight_acquire_or_wait(key) == 0) {
+					own_inflight = 1;
+					break;
+				}
+				/* Peer finished fetching this key: re-check cache */
 			}
+			if (st == CACHE_FRESH)
+				break;
 		} else {
 			*key = '\0';
 		}
-		if (request(cur, rq, method, st == CACHE_STALE ? cond : headers,
+		if (st == CACHE_STALE) {
+			if (headers && *headers) {
+				size_t hl = strlen(headers), cl = strlen(cond);
+				if (hl + cl + 1 <= sizeof(merged)) {
+					memcpy(merged, headers, hl);
+					memcpy(merged + hl, cond, cl + 1);
+					req_hdrs = merged;
+				} else {
+					req_hdrs = cond;
+				}
+			} else {
+				req_hdrs = cond;
+			}
+		}
+		if (request(cur, rq, method, req_hdrs,
 			    body, rq->body_len, r, &loc)) {
+			if (own_inflight)
+				inflight_release(key);
 			free(cur);
 			free(kept);
 			return -1;
 		}
 		if (st == CACHE_STALE && r->status == 304 && !loc) {
-			if (!cache_revalidated(key, r, t))
+			int rrc = cache_revalidated(key, r, t);
+			if (own_inflight)
+				inflight_release(key);
+			if (!rrc)
 				break;
 			/* gone meanwhile: once more, without validators */
 			free(r->body);
@@ -2217,6 +2492,8 @@ return -1;
 		if (*key && !loc && !r->cut && (!r->dl ||
 		    r->dl->state == DL_NONE))
 			cache_put(key, r, t);
+		if (own_inflight)
+			inflight_release(key);
 		if (strcmp(method, "GET") && strcmp(method, "HEAD") &&
 		    r->status < 400)
 			cache_drop(cur);	/* what a POST changed */
