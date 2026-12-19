@@ -2210,8 +2210,9 @@ static int cors_fetch(soie_request_fn fn, void *data, const soie_request *rq,
 	}
 	q.method = m;
 	q.headers = h.s;
-	q.flags = (rq->flags & ~SOIE_REQ_NO_COOKIES) |
-		(cred ? 0 : SOIE_REQ_NO_COOKIES);
+	q.flags = (rq->flags & ~(SOIE_REQ_NO_COOKIES | SOIE_REQ_CORS)) |
+		(cred ? 0 : SOIE_REQ_NO_COOKIES) |
+		(!(mode & R_NO_CORS) ? SOIE_REQ_CORS : 0);
 	if (!same && !(mode & R_NO_CORS) && (!simple || unsafe.len)) {
 		sb_adds(&pre, "origin: ");
 		sb_adds(&pre, origin);

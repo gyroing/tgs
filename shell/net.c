@@ -1911,14 +1911,24 @@ static void add_fetch_metadata(struct response *req, const struct url *to,
 			site = "same-site";
 		free(p.path);
 	}
-	if (has_header(headers, "Origin") ||
+	if (rq->flags & SOIE_REQ_IFRAME) {
+		adds(req, "Upgrade-Insecure-Requests: 1\r\n"
+			"Sec-Fetch-Dest: iframe\r\n"
+			"Sec-Fetch-Mode: navigate\r\n"
+			"Sec-Fetch-Site: ");
+		adds(req, site);
+		adds(req, "\r\n");
+		return;
+	}
+	if ((rq->flags & SOIE_REQ_CORS) ||
+	    has_header(headers, "Origin") ||
 	    (strcmp(method, "GET") && strcmp(method, "HEAD")) ||
 	    has_header(headers, "X-Requested-With") ||
 	    has_header(headers, "X-CSRFToken") ||
 	    has_header(headers, "X-IG-App-ID") ||
 	    has_header(headers, "X-FB-LSD")) {
 		mode = "cors";
-		dest = "empty";
+		dest = infer_fetch_dest(to->path);
 	} else {
 		dest = infer_fetch_dest(to->path);
 		mode = !strcmp(dest, "font") ? "cors" : "no-cors";

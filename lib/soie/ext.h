@@ -100,6 +100,9 @@ typedef struct {
 	SOIE_REQ_NO_LOOPBACK)
 /* Host-only flag (not sent on requests): page has COOP + COEP headers */
 #define SOIE_HOST_COI 16
+/* Request metadata hints for W3C Sec-Fetch-* headers */
+#define SOIE_REQ_CORS 32	/* script fetch/XHR in CORS mode */
+#define SOIE_REQ_IFRAME 64	/* iframe document navigation */
 
 typedef struct {
 	int status;		/* HTTP status, 200 for files */

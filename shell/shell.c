@@ -1862,6 +1862,38 @@ static void doc_arrived(struct shell *s, struct job *j)
 			r->body = NULL;
 			src = html;
 			len = strlen(html);
+		} else if (r->status >= 400 && len == 0) {
+			/* An empty HTTP error response (e.g. 429 Too Many
+			 * Requests with Content-Length: 0) would otherwise
+			 * render as a silent blank page. */
+			const char *reason =
+				r->status == 400 ? "Bad Request" :
+				r->status == 401 ? "Unauthorized" :
+				r->status == 403 ? "Forbidden" :
+				r->status == 404 ? "Not Found" :
+				r->status == 429 ? "Too Many Requests" :
+				r->status == 500 ? "Internal Server Error" :
+				r->status == 502 ? "Bad Gateway" :
+				r->status == 503 ? "Service Unavailable" :
+				r->status == 504 ? "Gateway Timeout" : "HTTP Error";
+			char *u = escape_html(r->url);
+
+			html = malloc(strlen(u) + 320);
+			if (s->parent)
+				sprintf(html, "<!DOCTYPE html><title>HTTP %d</title>"
+					"<body style='font:13px sans-serif;margin:8px;"
+					"color:#666;background:#f4f4f4'>"
+					"<p>HTTP %d %s</p>", r->status, r->status, reason);
+			else
+				sprintf(html, "<!DOCTYPE html><title>HTTP %d %s</title>"
+					"<body style='font-family:sans-serif;margin:3em'>"
+					"<h1>HTTP %d %s</h1><p>%s</p>"
+					"<p>The server returned an empty response body.</p>",
+					r->status, reason, r->status, reason, u);
+			free(u);
+			src = html;
+			len = strlen(html);
+			ho.charset = "UTF-8";
 		} else if (r->type[0] && strcasecmp(r->type, "text/html") &&
 			   strcasecmp(r->type, "application/xhtml+xml") &&
 			   !strstr(r->type, "xml")) {
@@ -2192,7 +2224,8 @@ static void load_ex(struct shell *s, const char *url, const void *post,
 		fetch_add_ex(url, post, post_len, headers,
 			s->parent ? site_of(s) : NULL, K_DOC,
 			s->page.gen, 1, s->private | (s->reload ? NET_RELOAD :
-			0) | s->nav_guard | s->frame_guard, d);
+			0) | s->nav_guard | s->frame_guard |
+			(s->parent ? SOIE_REQ_IFRAME : 0), d);
 		/* while the page comes, connections for its resources (not
 		 * opened ahead where the guard may refuse them) */
 		if (!s->nav_guard && !s->frame_guard)
