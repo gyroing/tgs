@@ -283,6 +283,155 @@ int oct_ed_map_ascii_to_layout(OctEdLayout layout, unsigned char ch, char out[16
     return n;
 }
 
+unsigned char oct_ed_cp_to_latin_key(uint32_t cp) {
+    if (cp >= 0x20u && cp < 0x7Fu)
+        return (unsigned char)cp;
+
+    /* Persian (ISIRI-9147) + Arabic (101) digits */
+    if (cp >= 0x06F0u && cp <= 0x06F9u) return (unsigned char)('0' + (cp - 0x06F0u));
+    if (cp >= 0x0660u && cp <= 0x0669u) return (unsigned char)('0' + (cp - 0x0660u));
+
+    switch (cp) {
+        /* Persian (ISIRI-9147) & shared Arabic letters -> physical QWERTY key */
+        case 0x0636u: return 'q'; /* ض */
+        case 0x0635u: return 'w'; /* ص */
+        case 0x062Bu: return 'e'; /* ث */
+        case 0x0642u: return 'r'; /* ق */
+        case 0x0641u: return 't'; /* ف */
+        case 0x063Au: return 'y'; /* غ */
+        case 0x0639u: return 'u'; /* ع */
+        case 0x0647u: return 'i'; /* ه */
+        case 0x062Eu: return 'o'; /* خ */
+        case 0x062Du: return 'p'; /* ح */
+        case 0x062Cu: return '['; /* ج */
+        case 0x0686u: return ']'; /* چ */
+
+        case 0x0634u: return 'a'; /* ش */
+        case 0x0633u: return 's'; /* س */
+        case 0x06CCu: return 'd'; /* ی (FA) */
+        case 0x064Au: return 'd'; /* ي (AR / Shift+D FA) */
+        case 0x0628u: return 'f'; /* ب */
+        case 0x0644u: return 'g'; /* ل */
+        case 0x0627u: return 'h'; /* ا */
+        case 0x062Au: return 'j'; /* ت */
+        case 0x0646u: return 'k'; /* ن */
+        case 0x0645u: return 'l'; /* م */
+        case 0x06A9u: return ';'; /* ک */
+        case 0x06AFu: return '\''; /* گ */
+
+        case 0x0638u: return 'z'; /* ظ */
+        case 0x0637u: return 'x'; /* ط */
+        case 0x0632u: return 'c'; /* ز */
+        case 0x0631u: return 'v'; /* ر */
+        case 0x0630u: return 'b'; /* ذ */
+        case 0x062Fu: return 'n'; /* د */
+        case 0x067Eu: return 'm'; /* پ */
+        case 0x0648u: return ','; /* و */
+
+        /* Additional Arabic-101 / Persian shifted forms */
+        case 0x0643u: return 'Z'; /* ك */
+        case 0x0698u: return 'C'; /* ژ */
+        case 0x0622u: return 'H'; /* آ */
+        case 0x0623u: return 'G'; /* أ */
+        case 0x0625u: return 'F'; /* إ */
+        case 0x0624u: return 'A'; /* ؤ */
+        case 0x0626u: return 'S'; /* ئ */
+        case 0x0629u: return 'm'; /* ة (AR m) */
+        case 0x0649u: return 'n'; /* ى (AR n) */
+        case 0x0621u: return 'M'; /* ء */
+        case 0x061Fu: return '?'; /* ؟ */
+        case 0x060Cu: return '&'; /* ، */
+        case 0x061Bu: return '"'; /* ؛ */
+        case 0x00D7u: return '^'; /* × */
+        case 0x00F7u: return '~'; /* ÷ */
+
+        /* Russian JCUKEN lowercase */
+        case 0x0451u: return '`'; /* ё */
+        case 0x0439u: return 'q'; /* й */
+        case 0x0446u: return 'w'; /* ц */
+        case 0x0443u: return 'e'; /* у */
+        case 0x043Au: return 'r'; /* к */
+        case 0x0435u: return 't'; /* е */
+        case 0x043Du: return 'y'; /* н */
+        case 0x0433u: return 'u'; /* г */
+        case 0x0448u: return 'i'; /* ш */
+        case 0x0449u: return 'o'; /* щ */
+        case 0x0437u: return 'p'; /* з */
+        case 0x0445u: return '['; /* х */
+        case 0x044Au: return ']'; /* ъ */
+        case 0x0444u: return 'a'; /* ф */
+        case 0x044Bu: return 's'; /* ы */
+        case 0x0432u: return 'd'; /* в */
+        case 0x0430u: return 'f'; /* а */
+        case 0x043Fu: return 'g'; /* п */
+        case 0x0440u: return 'h'; /* р */
+        case 0x043Eu: return 'j'; /* о */
+        case 0x043Bu: return 'k'; /* л */
+        case 0x0434u: return 'l'; /* д */
+        case 0x0436u: return ';'; /* ж */
+        case 0x044Du: return '\''; /* э */
+        case 0x044Fu: return 'z'; /* я */
+        case 0x0447u: return 'x'; /* ч */
+        case 0x0441u: return 'c'; /* с */
+        case 0x043Cu: return 'v'; /* м */
+        case 0x0438u: return 'b'; /* и */
+        case 0x0442u: return 'n'; /* т */
+        case 0x044Cu: return 'm'; /* ь */
+        case 0x0431u: return ','; /* б */
+        case 0x044Eu: return '.'; /* ю */
+
+        /* Russian JCUKEN uppercase */
+        case 0x0401u: return '~'; /* Ё */
+        case 0x0419u: return 'Q'; /* Й */
+        case 0x0426u: return 'W'; /* Ц */
+        case 0x0423u: return 'E'; /* У */
+        case 0x041Au: return 'R'; /* К */
+        case 0x0415u: return 'T'; /* Е */
+        case 0x041Du: return 'Y'; /* Н */
+        case 0x0413u: return 'U'; /* Г */
+        case 0x0428u: return 'I'; /* Ш */
+        case 0x0429u: return 'O'; /* Щ */
+        case 0x0417u: return 'P'; /* З */
+        case 0x0425u: return '{'; /* Х */
+        case 0x042Au: return '}'; /* Ъ */
+        case 0x0424u: return 'A'; /* Ф */
+        case 0x042Bu: return 'S'; /* Ы */
+        case 0x0412u: return 'D'; /* В */
+        case 0x0410u: return 'F'; /* А */
+        case 0x041Fu: return 'G'; /* П */
+        case 0x0420u: return 'H'; /* Р */
+        case 0x041Eu: return 'J'; /* О */
+        case 0x041Bu: return 'K'; /* Л */
+        case 0x0414u: return 'L'; /* Д */
+        case 0x0416u: return ':'; /* Ж */
+        case 0x042Du: return '"'; /* Э */
+        case 0x042Fu: return 'Z'; /* Я */
+        case 0x0427u: return 'X'; /* Ч */
+        case 0x0421u: return 'C'; /* С */
+        case 0x041Cu: return 'V'; /* М */
+        case 0x0418u: return 'B'; /* И */
+        case 0x0422u: return 'N'; /* Т */
+        case 0x042Cu: return 'M'; /* Ь */
+        case 0x0411u: return '<'; /* Б */
+        case 0x042Eu: return '>'; /* Ю */
+
+        default: return 0;
+    }
+}
+
+unsigned char oct_ed_key_latin_char(const OctEdKey *k) {
+    if (!k) return 0;
+    if (k->kind == OCT_KEY_CTRL_CHAR || k->kind == OCT_KEY_ALT_CHAR)
+        return k->ch;
+    if (k->kind == OCT_KEY_UTF8 && k->utf8_len > 0) {
+        size_t pos = 0;
+        uint32_t cp = 0;
+        if (oct_utf8_decode_next(k->utf8, (size_t)k->utf8_len, &pos, &cp) > 0)
+            return oct_ed_cp_to_latin_key(cp);
+    }
+    return 0;
+}
+
 
 /* ---------------------------------------------------------------------------
  * Word Boundaries & OSC 52 Clipboard
@@ -370,6 +519,7 @@ void oct_ed_osc52_copy(const char *utf8, size_t len) {
 #ifndef _WIN32
 static struct termios g_ed_orig_termios;
 static bool g_ed_raw_active = false;
+static bool g_ed_kitty_kb = false;
 static volatile sig_atomic_t g_ed_winch = 0;
 
 static void ed_handle_winch(int sig) {
@@ -377,8 +527,30 @@ static void ed_handle_winch(int sig) {
     g_ed_winch = 1;
 }
 
+static bool ed_term_supports_kitty_kb(void) {
+    const char *tm = getenv("TERM");
+    if (tm && (!strcmp(tm, "linux") || !strcmp(tm, "dumb") ||
+               !strcmp(tm, "vt100") || !strcmp(tm, "vt220") ||
+               !strcmp(tm, "fbterm")))
+        return false;
+    if (getenv("KITTY_WINDOW_ID") || getenv("GHOSTTY_RESOURCES_DIR") ||
+        getenv("WEZTERM_PANE"))
+        return true;
+    if (tm && (strstr(tm, "kitty") || strstr(tm, "ghostty") ||
+               strstr(tm, "wezterm") || strstr(tm, "foot") ||
+               strstr(tm, "alacritty")))
+        return true;
+    return false;
+}
+
 void oct_ed_term_restore(void) {
     if (!g_ed_raw_active) return;
+    if (g_ed_kitty_kb) {
+        static const char KITTY_POP[] = "\x1b[<u";
+        ssize_t ig = write(STDOUT_FILENO, KITTY_POP, sizeof(KITTY_POP) - 1);
+        (void)ig;
+        g_ed_kitty_kb = false;
+    }
     static const char EXIT_SEQ[] =
         "\x1b[?2004l"
         "\x1b[?1006l"
@@ -404,7 +576,7 @@ int oct_ed_term_enter_raw(void) {
     if (tcgetattr(STDIN_FILENO, &g_ed_orig_termios) != 0) return -1;
 
     struct termios raw = g_ed_orig_termios;
-    raw.c_iflag &= (tcflag_t)~(BRKINT | ICRNL | INPCK | ISTRIP | IXON);
+    raw.c_iflag &= (tcflag_t)~(BRKINT | ICRNL | INPCK | ISTRIP | IXON | IXOFF | IXANY);
     raw.c_cflag |= (tcflag_t)(CS8);
     raw.c_lflag &= (tcflag_t)~(ECHO | ICANON | IEXTEN | ISIG);
     raw.c_cc[VMIN] = 0;
@@ -429,6 +601,13 @@ int oct_ed_term_enter_raw(void) {
         "\x1b[?2004h";
     ssize_t ignored = write(STDOUT_FILENO, ENTER_SEQ, sizeof(ENTER_SEQ) - 1);
     (void)ignored;
+    if (ed_term_supports_kitty_kb()) {
+        /* Enable Kitty disambiguate + report alternate base-layout keys (flags=1|4=5) */
+        static const char KITTY_PUSH[] = "\x1b[>5u";
+        ssize_t ig = write(STDOUT_FILENO, KITTY_PUSH, sizeof(KITTY_PUSH) - 1);
+        (void)ig;
+        g_ed_kitty_kb = true;
+    }
     return 0;
 }
 
@@ -488,6 +667,13 @@ void oct_ed_parse_escape_seq(const char *seq, size_t len, OctEdKey *k) {
     if (!k) return;
     if (!seq || len == 0) { k->kind = OCT_KEY_ESC; return; }
 
+    /* Double-ESC prefix (Alt + CSI/SS3 sequence on some terminals / tmux) */
+    if (len >= 2 && (unsigned char)seq[0] == 0x1Bu) {
+        oct_ed_parse_escape_seq(seq + 1, len - 1, k);
+        k->alt = true;
+        return;
+    }
+
     if (len == 1 && seq[0] == '\t') {
         k->kind = OCT_KEY_TAB;
         k->alt = true;
@@ -495,7 +681,7 @@ void oct_ed_parse_escape_seq(const char *seq, size_t len, OctEdKey *k) {
     }
 
     if (len == 1 && (unsigned char)seq[0] >= 0x20 && (unsigned char)seq[0] < 0x7F) {
-        if (seq[0] == ' ') { k->kind = OCT_KEY_ALT_SPACE; return; }
+        if (seq[0] == ' ') { k->kind = OCT_KEY_ALT_SPACE; k->alt = true; return; }
         k->kind = OCT_KEY_ALT_CHAR;
         k->ch = (unsigned char)seq[0];
         k->alt = true;
@@ -503,8 +689,35 @@ void oct_ed_parse_escape_seq(const char *seq, size_t len, OctEdKey *k) {
         return;
     }
 
-    if (seq[0] == 'O' && len == 2) {
-        switch (seq[1]) {
+    /* Alt + non-Latin UTF-8 character (e.g., Persian/Arabic/Russian OS layout) */
+    if (len >= 2 && (unsigned char)seq[0] >= 0xC0u) {
+        size_t pos = 0;
+        uint32_t cp = 0;
+        if (oct_utf8_decode_next(seq, len, &pos, &cp) > 0) {
+            unsigned char lat = oct_ed_cp_to_latin_key(cp);
+            if (lat >= 0x20 && lat < 0x7F) {
+                k->kind = OCT_KEY_ALT_CHAR;
+                k->ch = lat;
+                k->alt = true;
+                if (lat >= 'A' && lat <= 'Z') k->shift = true;
+                return;
+            }
+        }
+        k->kind = OCT_KEY_NONE;
+        return;
+    }
+
+    /* SS3 sequences: ESC O P..S / H / F / A..D, plus optional modifier ESC O 1;m P..S */
+    if (seq[0] == 'O' && len >= 2) {
+        char fc = seq[len - 1];
+        if (len > 2) {
+            int o1 = 0, o2 = 0;
+            if (sscanf(seq + 1, "%d;%d", &o1, &o2) == 2)
+                ed_decode_modifiers(o2, k);
+            else if (sscanf(seq + 1, "%d", &o1) == 1 && o1 > 1)
+                ed_decode_modifiers(o1, k);
+        }
+        switch (fc) {
             case 'P': k->kind = OCT_KEY_F1; return;
             case 'Q': k->kind = OCT_KEY_F2; return;
             case 'R': k->kind = OCT_KEY_F3; return;
@@ -520,6 +733,18 @@ void oct_ed_parse_escape_seq(const char *seq, size_t len, OctEdKey *k) {
     }
 
     if (seq[0] != '[') { k->kind = OCT_KEY_NONE; return; }
+
+    /* Linux Virtual Console (/dev/tty1..6, TERM=linux) F1-F5: ESC [ [ A..E */
+    if (len == 3 && seq[1] == '[') {
+        switch (seq[2]) {
+            case 'A': k->kind = OCT_KEY_F1; return;
+            case 'B': k->kind = OCT_KEY_F2; return;
+            case 'C': k->kind = OCT_KEY_F3; return;
+            case 'D': k->kind = OCT_KEY_F4; return;
+            case 'E': k->kind = OCT_KEY_F5; return;
+            default:  k->kind = OCT_KEY_NONE; return;
+        }
+    }
 
     if (len >= 6 && seq[1] == '<') {
         int btn = 0, col = 0, row = 0;
@@ -540,38 +765,79 @@ void oct_ed_parse_escape_seq(const char *seq, size_t len, OctEdKey *k) {
     }
 
     char final_ch = seq[len - 1];
+
+    /* Kitty / CSI-u protocol:
+     *   CSI <cp>[:<shifted>[:<base>]] [; <mod>[:<event_type>]] u */
+    if (final_ch == 'u' && len > 2) {
+        int cp = 0, shifted_cp = 0, base_cp = 0;
+        int mod = 1, ev_type = 1;
+        const char *p = seq + 1;
+        const char *end = seq + len - 1;
+        const char *semi = (const char *)memchr(p, ';', (size_t)(end - p));
+        const char *k_end = semi ? semi : end;
+
+        /* Parse key field: cp[:shifted[:base]] */
+        cp = atoi(p);
+        const char *c1 = (const char *)memchr(p, ':', (size_t)(k_end - p));
+        if (c1 && c1 + 1 < k_end) {
+            if (isdigit((unsigned char)c1[1])) shifted_cp = atoi(c1 + 1);
+            const char *c2 = (const char *)memchr(c1 + 1, ':', (size_t)(k_end - (c1 + 1)));
+            if (c2 && c2 + 1 < k_end && isdigit((unsigned char)c2[1]))
+                base_cp = atoi(c2 + 1);
+        }
+        (void)shifted_cp;
+        /* Parse optional modifier field: mod[:event_type] */
+        if (semi && semi + 1 < end) {
+            mod = atoi(semi + 1);
+            const char *mc = (const char *)memchr(semi + 1, ':', (size_t)(end - (semi + 1)));
+            if (mc && mc + 1 < end)
+                ev_type = atoi(mc + 1);
+        }
+        if (ev_type == 3) { /* key release event */
+            k->kind = OCT_KEY_NONE;
+            return;
+        }
+        ed_decode_modifiers(mod, k);
+        if (cp == 32 && k->ctrl)  { k->kind = OCT_KEY_CTRL_SPACE; return; }
+        if (cp == 32 && k->shift) { k->kind = OCT_KEY_SHIFT_SPACE; return; }
+        if (cp == 32 && k->alt)   { k->kind = OCT_KEY_ALT_SPACE; return; }
+        if (cp == 13)             { k->kind = OCT_KEY_ENTER; return; }
+        if (cp == 9)              { k->kind = OCT_KEY_TAB; return; }
+        if (cp == 27)             { k->kind = OCT_KEY_ESC; return; }
+        if (cp == 127 || (cp == 8 && !k->ctrl)) { k->kind = OCT_KEY_BACKSPACE; return; }
+
+        /* Resolve shortcut base key for Ctrl/Alt even under non-Latin OS layouts */
+        unsigned char sc = 0;
+        if (cp >= 32 && cp < 127) sc = (unsigned char)cp;
+        else if (base_cp >= 32 && base_cp < 127) sc = (unsigned char)base_cp;
+        else if (cp >= 128) sc = oct_ed_cp_to_latin_key((uint32_t)cp);
+
+        if (k->ctrl && sc >= 32 && sc < 127) {
+            k->kind = OCT_KEY_CTRL_CHAR;
+            k->ch = (unsigned char)tolower(sc);
+            return;
+        }
+        if (k->alt && sc >= 32 && sc < 127) {
+            k->kind = OCT_KEY_ALT_CHAR;
+            k->ch = k->shift ? (unsigned char)toupper(sc) : sc;
+            return;
+        }
+        if (cp >= 32) {
+            k->kind = OCT_KEY_UTF8;
+            k->utf8_len = oct_utf8_encode((uint32_t)cp, k->utf8);
+            return;
+        }
+        k->kind = OCT_KEY_NONE;
+        return;
+    }
+
     int p1 = 0, p2 = 0, p3 = 0;
     int nparams = (len > 2) ? sscanf(seq + 1, "%d;%d;%d", &p1, &p2, &p3) : 0;
 
     if (final_ch == '~' && nparams == 1 && p1 == 200) { k->kind = OCT_KEY_PASTE_START; return; }
     if (final_ch == '~' && nparams == 1 && p1 == 201) { k->kind = OCT_KEY_PASTE_END; return; }
 
-    if (final_ch == 'u' && nparams >= 1) {
-        ed_decode_modifiers(nparams >= 2 ? p2 : 1, k);
-        if (p1 == 32 && k->ctrl)  { k->kind = OCT_KEY_CTRL_SPACE; return; }
-        if (p1 == 32 && k->shift) { k->kind = OCT_KEY_SHIFT_SPACE; return; }
-        if (p1 == 32 && k->alt)   { k->kind = OCT_KEY_ALT_SPACE; return; }
-        if (p1 == 13)             { k->kind = OCT_KEY_ENTER; return; }
-        if (p1 == 9)              { k->kind = OCT_KEY_TAB; return; }
-        if (p1 == 27)             { k->kind = OCT_KEY_ESC; return; }
-        if (p1 == 127)            { k->kind = OCT_KEY_BACKSPACE; return; }
-        if (k->ctrl && p1 >= 32 && p1 < 127) {
-            k->kind = OCT_KEY_CTRL_CHAR;
-            k->ch = (unsigned char)tolower(p1);
-            return;
-        }
-        if (k->alt && p1 >= 32 && p1 < 127) {
-            k->kind = OCT_KEY_ALT_CHAR;
-            k->ch = (unsigned char)p1;
-            return;
-        }
-        if (p1 >= 32) {
-            k->kind = OCT_KEY_UTF8;
-            k->utf8_len = oct_utf8_encode((uint32_t)p1, k->utf8);
-            return;
-        }
-    }
-
+    /* xterm modifyOtherKeys: CSI 27 ; <mod> ; <cp> ~ */
     if (final_ch == '~' && nparams == 3 && p1 == 27) {
         ed_decode_modifiers(p2, k);
         if (p3 == 32 && k->ctrl)  { k->kind = OCT_KEY_CTRL_SPACE; return; }
@@ -579,14 +845,23 @@ void oct_ed_parse_escape_seq(const char *seq, size_t len, OctEdKey *k) {
         if (p3 == 32 && k->alt)   { k->kind = OCT_KEY_ALT_SPACE; return; }
         if (p3 == 9)  { k->kind = OCT_KEY_TAB; return; }
         if (p3 == 13) { k->kind = OCT_KEY_ENTER; return; }
-        if (k->ctrl && p3 >= 32 && p3 < 127) {
+        if (p3 == 27) { k->kind = OCT_KEY_ESC; return; }
+        if (p3 == 127) { k->kind = OCT_KEY_BACKSPACE; return; }
+        unsigned char sc = (p3 >= 32 && p3 < 127) ? (unsigned char)p3
+                         : (p3 >= 128 ? oct_ed_cp_to_latin_key((uint32_t)p3) : 0);
+        if (k->ctrl && sc >= 32 && sc < 127) {
             k->kind = OCT_KEY_CTRL_CHAR;
-            k->ch = (unsigned char)tolower(p3);
+            k->ch = (unsigned char)tolower(sc);
             return;
         }
-        if (k->alt && p3 >= 32 && p3 < 127) {
+        if (k->alt && sc >= 32 && sc < 127) {
             k->kind = OCT_KEY_ALT_CHAR;
-            k->ch = (unsigned char)p3;
+            k->ch = k->shift ? (unsigned char)toupper(sc) : sc;
+            return;
+        }
+        if (p3 >= 32) {
+            k->kind = OCT_KEY_UTF8;
+            k->utf8_len = oct_utf8_encode((uint32_t)p3, k->utf8);
             return;
         }
     }
@@ -600,6 +875,10 @@ void oct_ed_parse_escape_seq(const char *seq, size_t len, OctEdKey *k) {
         case 'H': k->kind = OCT_KEY_HOME; return;
         case 'F': k->kind = OCT_KEY_END; return;
         case 'Z': k->kind = OCT_KEY_TAB; k->shift = true; return;
+        case 'P': k->kind = OCT_KEY_F1; return;
+        case 'Q': k->kind = OCT_KEY_F2; return;
+        case 'R': k->kind = OCT_KEY_F3; return;
+        case 'S': k->kind = OCT_KEY_F4; return;
         case '~':
             switch (p1) {
                 case 1: case 7:  k->kind = OCT_KEY_HOME; return;
@@ -648,13 +927,48 @@ OctEdKey oct_ed_read_key(int wait_ms) {
             return k;
         }
         seq[slen++] = (char)nb;
-        if (nb == '[' || nb == 'O') {
+        if (nb == 0x1B) {
+            /* Double-ESC prefix (e.g. Alt+Arrow in some terminals/tmux) */
+            unsigned char b2 = 0;
+            if (ed_read_byte_timeout(&b2, 15) > 0) {
+                seq[slen++] = (char)b2;
+                if (b2 == '[' || b2 == 'O') {
+                    while (slen + 1 < sizeof(seq)) {
+                        unsigned char c = 0;
+                        if (ed_read_byte_timeout(&c, 15) <= 0) break;
+                        seq[slen++] = (char)c;
+                        if (b2 == 'O' && c >= 0x40 && c <= 0x7E) break;
+                        if (b2 == '[' && slen == 3 && c == '[') continue;
+                        if (c >= 0x40 && c <= 0x7E) break;
+                    }
+                }
+            }
+        } else if (nb == '[') {
             while (slen + 1 < sizeof(seq)) {
                 unsigned char c = 0;
                 if (ed_read_byte_timeout(&c, 15) <= 0) break;
                 seq[slen++] = (char)c;
-                if (nb == 'O') break;
+                /* Linux TTY F1-F5: ESC [ [ A..E -> keep reading after 2nd '[' */
+                if (slen == 2 && c == '[') continue;
                 if (c >= 0x40 && c <= 0x7E) break;
+            }
+        } else if (nb == 'O') {
+            while (slen + 1 < sizeof(seq)) {
+                unsigned char c = 0;
+                if (ed_read_byte_timeout(&c, 15) <= 0) break;
+                seq[slen++] = (char)c;
+                if (c >= 0x40 && c <= 0x7E) break;
+            }
+        } else if (nb >= 0xC0u) {
+            /* Alt + multi-byte UTF-8 (Persian/Arabic/Russian keyboard layout) */
+            int need = 0;
+            if ((nb & 0xE0u) == 0xC0u) need = 1;
+            else if ((nb & 0xF0u) == 0xE0u) need = 2;
+            else if ((nb & 0xF8u) == 0xF0u) need = 3;
+            for (int i = 0; i < need && slen + 1 < sizeof(seq); i++) {
+                unsigned char cb = 0;
+                if (ed_read_byte_timeout(&cb, 20) <= 0) break;
+                seq[slen++] = (char)cb;
             }
         }
         seq[slen] = '\0';

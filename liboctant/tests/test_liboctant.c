@@ -134,10 +134,50 @@ int main(void) {
     oct_ed_widget_render_native_grid(&url_bar, &grid, 2, 14, 60, 1);
     oct_ed_widget_free(&url_bar);
 
-    /* 4. SGR mouse escape parser */
+    /* 4. SGR mouse escape parser + Linux TTY / CSI-u / Kitty / i18n keyboard tests */
     OctEdKey km = {0};
     oct_ed_parse_escape_seq("[<0;25;10M", 10, &km);
     assert(km.kind == OCT_KEY_MOUSE && km.mouse_col == 25 && km.mouse_row == 10 && !km.mouse_release);
+
+    /* Linux VT /dev/tty F1-F5: ESC [ [ A..E */
+    {
+        OctEdKey kf;
+        memset(&kf, 0, sizeof(kf)); oct_ed_parse_escape_seq("[[A", 3, &kf); assert(kf.kind == OCT_KEY_F1);
+        memset(&kf, 0, sizeof(kf)); oct_ed_parse_escape_seq("[[B", 3, &kf); assert(kf.kind == OCT_KEY_F2);
+        memset(&kf, 0, sizeof(kf)); oct_ed_parse_escape_seq("[[C", 3, &kf); assert(kf.kind == OCT_KEY_F3);
+        memset(&kf, 0, sizeof(kf)); oct_ed_parse_escape_seq("[[D", 3, &kf); assert(kf.kind == OCT_KEY_F4);
+        memset(&kf, 0, sizeof(kf)); oct_ed_parse_escape_seq("[[E", 3, &kf); assert(kf.kind == OCT_KEY_F5);
+        /* xterm/tmux CSI 1;5P (Ctrl+F1) and SS3 1;2Q (Shift+F2) */
+        memset(&kf, 0, sizeof(kf)); oct_ed_parse_escape_seq("[1;5P", 5, &kf); assert(kf.kind == OCT_KEY_F1 && kf.ctrl);
+        memset(&kf, 0, sizeof(kf)); oct_ed_parse_escape_seq("O1;2Q", 5, &kf); assert(kf.kind == OCT_KEY_F2 && kf.shift);
+        /* Kitty CSI-u: Ctrl+Shift+T (116;6u), Ctrl+H (104;5u), Persian Ctrl+ف with base 't' (1601::116;5u), release ignored */
+        memset(&kf, 0, sizeof(kf)); oct_ed_parse_escape_seq("[116;6u", 7, &kf);
+        assert(kf.kind == OCT_KEY_CTRL_CHAR && kf.ch == 't' && kf.ctrl && kf.shift);
+        memset(&kf, 0, sizeof(kf)); oct_ed_parse_escape_seq("[104;5u", 7, &kf);
+        assert(kf.kind == OCT_KEY_CTRL_CHAR && kf.ch == 'h' && kf.ctrl);
+        memset(&kf, 0, sizeof(kf)); oct_ed_parse_escape_seq("[1601::116;5u", 13, &kf);
+        assert(kf.kind == OCT_KEY_CTRL_CHAR && kf.ch == 't' && kf.ctrl);
+        memset(&kf, 0, sizeof(kf)); oct_ed_parse_escape_seq("[116;5:3u", 9, &kf);
+        assert(kf.kind == OCT_KEY_NONE);
+        /* Alt + Persian UTF-8 'ف' (U+0641 = 0xD9 0x81) -> Alt+t */
+        memset(&kf, 0, sizeof(kf)); oct_ed_parse_escape_seq("\xD9\x81", 2, &kf);
+        assert(kf.kind == OCT_KEY_ALT_CHAR && kf.ch == 't' && kf.alt);
+        /* Alt + Russian UTF-8 'й' (U+0439 = 0xD0 0xB9) -> Alt+q */
+        memset(&kf, 0, sizeof(kf)); oct_ed_parse_escape_seq("\xD0\xB9", 2, &kf);
+        assert(kf.kind == OCT_KEY_ALT_CHAR && kf.ch == 'q' && kf.alt);
+        /* Inverse layout normalization for FA / AR / RU page & leader shortcuts */
+        assert(oct_ed_cp_to_latin_key(0x0636u) == 'q'); /* FA/AR ض -> q */
+        assert(oct_ed_cp_to_latin_key(0x061Fu) == '?'); /* FA/AR ؟ -> ? */
+        assert(oct_ed_cp_to_latin_key(0x06F5u) == '5'); /* FA ۵ -> 5 */
+        assert(oct_ed_cp_to_latin_key(0x0663u) == '3'); /* AR ٣ -> 3 */
+        assert(oct_ed_cp_to_latin_key(0x0435u) == 't'); /* RU е -> t */
+        assert(oct_ed_cp_to_latin_key(0x0415u) == 'T'); /* RU Е -> T */
+        OctEdKey ku = {0};
+        ku.kind = OCT_KEY_UTF8;
+        memcpy(ku.utf8, "\xD8\xB6", 2); /* ض */
+        ku.utf8_len = 2;
+        assert(oct_ed_key_latin_char(&ku) == 'q');
+    }
 
     /* 5. Full composited ANSI output */
     OctByteBuf frame = {0};

@@ -5,14 +5,15 @@
  * Features:
  *   - Multi-tab browsing (minimal [1/N] clickable pill + Tab Switcher overlay)
  *   - Private tabs (shell_private), Downloads manager (Ctrl+D), Settings (F12)
- *   - Persistent Bookmarks (Ctrl+K / Ctrl+S) & History (Ctrl+H) via tgs: scheme
+ *   - Persistent Bookmarks (Ctrl+K / Alt+Shift+B) & History (Alt+H / Ctrl+G h)
  *   - Full mouse support: hover URL & pointer cursor, drag/double/triple-click
  *     text selection, middle-click open in new tab, right-click context menu
  *   - Full clipboard: Ctrl+C/X/V/A, OSC 52 system copy, Bracketed Paste
  *   - Tab / Shift+Tab focus cycling across page links and form controls
  *   - Mode-aware selection highlight for both NATIVE and OCT-TTF modes
  *   - Dirty-rect video fast path + differential ANSI rendering (Cell-Diff)
- *   - Safe Alt+Shift+<Key> render toggles & universal standard browser shortcuts
+ *   - Universal TTY-safe shortcuts (Ctrl+G leader + F1 Help/Command Palette)
+ *     and internationalized (EN/FA/AR/RU) keyboard shortcut normalization
  *
  * SPDX-License-Identifier: CC-BY-4.0
  */
@@ -60,8 +61,86 @@ typedef enum {
 	OVERLAY_NONE      = 0,
 	OVERLAY_TABS      = 1,
 	OVERLAY_DOWNLOADS = 2,
-	OVERLAY_CONTEXT   = 3
+	OVERLAY_CONTEXT   = 3,
+	OVERLAY_HELP      = 4
 } TermOverlay;
+
+typedef enum {
+	CMD_NONE = 0,
+	CMD_HELP,
+	CMD_URL_BAR,
+	CMD_NEW_TAB,
+	CMD_CLOSE_TAB,
+	CMD_REOPEN_TAB,
+	CMD_PRIVATE_TAB,
+	CMD_TAB_SWITCHER,
+	CMD_NEXT_TAB,
+	CMD_PREV_TAB,
+	CMD_BACK,
+	CMD_FORWARD,
+	CMD_RELOAD,
+	CMD_FIND,
+	CMD_DOWNLOADS,
+	CMD_HISTORY,
+	CMD_BOOKMARKS,
+	CMD_TOGGLE_BOOKMARK,
+	CMD_SETTINGS,
+	CMD_OPEN_FILE,
+	CMD_SAVE_PAGE,
+	CMD_CONTEXT_MENU,
+	CMD_DROP_FILE,
+	CMD_CYCLE_IME,
+	CMD_TOGGLE_TEXT_MODE,
+	CMD_CYCLE_IMG_SPEC,
+	CMD_CYCLE_UA,
+	CMD_TOGGLE_DARK,
+	CMD_TOGGLE_PINCH,
+	CMD_TOGGLE_SHAPING,
+	CMD_QUIT
+} TgsCmdId;
+
+typedef struct {
+	TgsCmdId      id;
+	unsigned char leader;   /* key after Ctrl+G (works in any TTY/SSH/FA/AR/RU) */
+	const char   *keys;     /* standard terminal/browser shortcut */
+	const char   *tty_key;  /* guaranteed TTY-safe fallback */
+	const char   *desc;
+} TgsCmdEntry;
+
+/* Single Source of Truth for shortcuts, F1 Help/Command Palette, tgs:help & --help */
+static const TgsCmdEntry TGS_COMMANDS[] = {
+	{ CMD_HELP,             '?', "F1 / ?",            "Ctrl+G ?", "Help & Command Palette" },
+	{ CMD_URL_BAR,          'l', "Ctrl+L / F6",       "Ctrl+G l", "Focus Address Bar" },
+	{ CMD_NEW_TAB,          't', "Ctrl+T",            "Ctrl+G t", "New Tab (about:tgs)" },
+	{ CMD_CLOSE_TAB,        'w', "Ctrl+W",            "Ctrl+G w", "Close Current Tab" },
+	{ CMD_REOPEN_TAB,       'u', "Ctrl+Shift+T/Alt+U","Ctrl+G u", "Reopen Last Closed Tab" },
+	{ CMD_PRIVATE_TAB,      'p', "Alt+Shift+N",       "Ctrl+G p", "New Private Tab" },
+	{ CMD_TAB_SWITCHER,     'e', "Ctrl+E / F4",       "Ctrl+G e", "Tab Switcher Overlay" },
+	{ CMD_NEXT_TAB,         ']', "Ctrl+Tab / Alt+Tab","Ctrl+G ]", "Next Tab" },
+	{ CMD_PREV_TAB,         '[', "Ctrl+Shift+Tab",    "Ctrl+G [", "Previous Tab" },
+	{ CMD_BACK,             'b', "Alt+Left / Ctrl+B", "Ctrl+G b", "Navigate Back" },
+	{ CMD_FORWARD,          'n', "Alt+Right / Ctrl+N","Ctrl+G n", "Navigate Forward" },
+	{ CMD_RELOAD,           'r', "Ctrl+R / F5",       "Ctrl+G r", "Reload Page" },
+	{ CMD_FIND,             'f', "Ctrl+F / /",        "Ctrl+G f", "Find in Page (F3: Prev)" },
+	{ CMD_DOWNLOADS,        'd', "Ctrl+D",            "Ctrl+G d", "Downloads Manager" },
+	{ CMD_HISTORY,          'h', "Alt+H / Ctrl+H*",   "Ctrl+G h", "Browsing History (tgs:history)" },
+	{ CMD_BOOKMARKS,        'k', "Ctrl+K",            "Ctrl+G k", "Bookmarks (tgs:bookmarks)" },
+	{ CMD_TOGGLE_BOOKMARK,  'm', "Alt+Shift+B",       "Ctrl+G m", "Toggle Bookmark for Page" },
+	{ CMD_SETTINGS,         's', "F12",               "Ctrl+G s", "Settings (about:settings)" },
+	{ CMD_OPEN_FILE,        'o', "Ctrl+O",            "Ctrl+G o", "Open Local File" },
+	{ CMD_SAVE_PAGE,        'a', "Ctrl+S",            "Ctrl+G a", "Save Page As" },
+	{ CMD_CONTEXT_MENU,     'x', "F7 / Alt+Shift+M",  "Ctrl+G x", "Context Menu" },
+	{ CMD_DROP_FILE,        'v', "Alt+Shift+F",       "Ctrl+G v", "Drop / Upload File Here" },
+	{ CMD_CYCLE_IME,        'i', "F2 / Ctrl+Space",   "Ctrl+G i", "Cycle Built-in IME (EN/FA/AR/RU)" },
+	{ CMD_TOGGLE_TEXT_MODE, 'T', "F9 / Alt+Shift+T",  "Ctrl+G T", "Toggle Text Mode (NATIVE/OCT-TTF)" },
+	{ CMD_CYCLE_IMG_SPEC,   'R', "F8 / Alt+Shift+R",  "Ctrl+G R", "Cycle Image Render Spec" },
+	{ CMD_CYCLE_UA,         'U', "Alt+Shift+U",       "Ctrl+G U", "Cycle User-Agent Mode" },
+	{ CMD_TOGGLE_DARK,      'D', "Alt+Shift+D",       "Ctrl+G D", "Toggle Dark / Light Theme" },
+	{ CMD_TOGGLE_PINCH,     'P', "Alt+Shift+P",       "Ctrl+G P", "Toggle Pinch / Lock-Width Mode" },
+	{ CMD_TOGGLE_SHAPING,   'S', "F10 / Alt+Shift+S", "Ctrl+G S", "Toggle Dumb-TTY Arabic/FA Shaping" },
+	{ CMD_QUIT,             'q', "Ctrl+Q / q",        "Ctrl+G q", "Quit TGS Browser" },
+};
+#define TGS_CMD_COUNT ((int)(sizeof(TGS_COMMANDS) / sizeof(TGS_COMMANDS[0])))
 
 typedef enum {
 	CTX_OPEN_LINK_TAB = 1,
@@ -164,6 +243,8 @@ struct TSoieApp {
 	TermFocus     focus;
 	TermOverlay   overlay;
 	int           overlay_sel;
+	int           help_scroll;
+	bool          leader_active;
 
 	/* Context menu state */
 	CtxItem       ctx_items[MAX_CTX_ITEMS];
@@ -540,7 +621,7 @@ static int tgs_scheme_handler(void *data, const char *url, char **body,
 		".nav{margin-bottom:10px}.nav a{margin-right:10px;color:#ffd180}</style></head><body>"
 		"<div class='nav'><a href='tgs:bookmarks'>Bookmarks</a>"
 		"<a href='tgs:history'>History</a><a href='tgs:settings'>Settings</a>"
-		"<a href='about:tgs'>Home</a></div>",
+		"<a href='tgs:help'>Help</a><a href='about:tgs'>Home</a></div>",
 		strlen("<!DOCTYPE html><html><head><meta charset='utf-8'>"
 		"<style>body{font-family:sans-serif;margin:10px;background:#161920;color:#e6ebf2}"
 		"h2{margin:0 0 8px 0;color:#ffe082;border-bottom:1px solid #384252;padding-bottom:4px}"
@@ -550,12 +631,12 @@ static int tgs_scheme_handler(void *data, const char *url, char **body,
 		".nav{margin-bottom:10px}.nav a{margin-right:10px;color:#ffd180}</style></head><body>"
 		"<div class='nav'><a href='tgs:bookmarks'>Bookmarks</a>"
 		"<a href='tgs:history'>History</a><a href='tgs:settings'>Settings</a>"
-		"<a href='about:tgs'>Home</a></div>"));
+		"<a href='tgs:help'>Help</a><a href='about:tgs'>Home</a></div>"));
 
 	if (!strncasecmp(page, "bookmarks", 9)) {
 		const char *q = strstr(page, "del=");
 		if (q) bookmark_delete_index(atoi(q + 4));
-		oct_buf_append(&b, "<h2>Bookmarks (Ctrl+S to save current page)</h2>", 48);
+		oct_buf_append(&b, "<h2>Bookmarks (Alt+Shift+B or Ctrl+G m to bookmark)</h2>", 56);
 		char path[1200];
 		int count = 0;
 		if (config_file_path("bookmarks.tsv", path, sizeof(path)) == 0) {
@@ -583,7 +664,37 @@ static int tgs_scheme_handler(void *data, const char *url, char **body,
 			}
 		}
 		if (count == 0)
-			oct_buf_append(&b, "<p>No bookmarks yet. Press Ctrl+S on any page to bookmark it.</p>", 65);
+			oct_buf_append(&b, "<p>No bookmarks yet. Press Alt+Shift+B (or Ctrl+G then m) on any page to bookmark it.</p>", 89);
+	} else if (!strncasecmp(page, "help", 4)) {
+		oct_buf_append(&b,
+			"<h2>TGS Shortcuts &amp; Universal TTY Leader (Ctrl+G)</h2>"
+			"<p class='url'>All shortcuts work in Linux TTY, SSH, tmux, Termux, and under EN/FA/AR/RU keyboard layouts. "
+			"Press <b>F1</b> anytime for the interactive Command Palette, or <b>Ctrl+G</b> followed by a key.</p>"
+			"<table style='width:100%;border-collapse:collapse;font-size:13px'>"
+			"<tr style='text-align:left;border-bottom:1px solid #384252;color:#ffd180'>"
+			"<th style='padding:4px'>Action</th><th style='padding:4px'>Standard Key</th>"
+			"<th style='padding:4px'>Universal TTY Key</th></tr>",
+			strlen("<h2>TGS Shortcuts &amp; Universal TTY Leader (Ctrl+G)</h2>"
+			"<p class='url'>All shortcuts work in Linux TTY, SSH, tmux, Termux, and under EN/FA/AR/RU keyboard layouts. "
+			"Press <b>F1</b> anytime for the interactive Command Palette, or <b>Ctrl+G</b> followed by a key.</p>"
+			"<table style='width:100%;border-collapse:collapse;font-size:13px'>"
+			"<tr style='text-align:left;border-bottom:1px solid #384252;color:#ffd180'>"
+			"<th style='padding:4px'>Action</th><th style='padding:4px'>Standard Key</th>"
+			"<th style='padding:4px'>Universal TTY Key</th></tr>"));
+		for (int i = 0; i < TGS_CMD_COUNT; i++) {
+			oct_buf_append(&b, "<tr class='row'><td style='padding:3px 4px'>", 42);
+			html_escape_append(&b, TGS_COMMANDS[i].desc);
+			oct_buf_append(&b, "</td><td style='padding:3px 4px;color:#ffe082'>", 46);
+			html_escape_append(&b, TGS_COMMANDS[i].keys);
+			oct_buf_append(&b, "</td><td style='padding:3px 4px;color:#7cc4ff'>", 46);
+			html_escape_append(&b, TGS_COMMANDS[i].tty_key);
+			oct_buf_append(&b, "</td></tr>", 10);
+		}
+		oct_buf_append(&b,
+			"</table><p class='url'>* In legacy TTYs where Ctrl+H sends Backspace, use Alt+H or Ctrl+G h for History. "
+			"Ctrl+G 1..9 switches tabs directly; + / - / 0 zooms; [ / ] scales font; j/k/Space/PgUp/PgDn scrolls.</p>",
+			strlen("</table><p class='url'>* In legacy TTYs where Ctrl+H sends Backspace, use Alt+H or Ctrl+G h for History. "
+			"Ctrl+G 1..9 switches tabs directly; + / - / 0 zooms; [ / ] scales font; j/k/Space/PgUp/PgDn scrolls.</p>"));
 	} else if (!strncasecmp(page, "history", 7)) {
 		char path[1200];
 		bool have_path = (config_file_path("history.tsv", path, sizeof(path)) == 0);
@@ -798,8 +909,8 @@ static void app_refresh_url_sugs(TSoieApp *app) {
 				if (!u[0] || url_sug_has(app, u)) continue;
 				if (!q[0] || oct_str_contains_ci(u, q) || (t[0] && oct_str_contains_ci(t, q))) {
 					TgsUrlSug *s = &app->url_sugs[app->url_nsug++];
-					snprintf(s->url, sizeof(s->url), "%s", u);
-					snprintf(s->title, sizeof(s->title), "%s", t[0] ? t : u);
+					snprintf(s->url, sizeof(s->url), "%.1023s", u);
+					snprintf(s->title, sizeof(s->title), "%.191s", t[0] ? t : u);
 					s->is_bookmark = true;
 				}
 			}
@@ -834,8 +945,8 @@ static void app_refresh_url_sugs(TSoieApp *app) {
 				if (u[0] && !url_sug_has(app, u) &&
 				    (!q[0] || oct_str_contains_ci(u, q) || (t[0] && oct_str_contains_ci(t, q)))) {
 					TgsUrlSug *s = &app->url_sugs[app->url_nsug++];
-					snprintf(s->url, sizeof(s->url), "%s", u);
-					snprintf(s->title, sizeof(s->title), "%s", t[0] ? t : u);
+					snprintf(s->url, sizeof(s->url), "%.1023s", u);
+					snprintf(s->title, sizeof(s->title), "%.191s", t[0] ? t : u);
 					s->is_bookmark = false;
 				}
 			}
@@ -1598,7 +1709,7 @@ static void app_draw_overlays(TSoieApp *app) {
 		int fy = y + h - 2;
 		oct_grid_fill_rect(&app->grid, x + 1, fy, w - 2, 1, ' ', P_FG, P_HDR, 0);
 		oct_grid_draw_native_text(&app->grid, x + 1, fy, w - 2,
-			" [+New:Ctrl+T] [Reopen:u] [Priv:Alt+Shift+N] [DL:Ctrl+D] [Bmk:Ctrl+K] [Set:F12]",
+			" [+New:Ctrl+T] [Reopen:u] [Priv:Ctrl+G p] [DL:Ctrl+D] [Bmk:Ctrl+K] [Help:F1]",
 			P_FG, P_HDR, 0);
 	} else if (app->overlay == OVERLAY_DOWNLOADS) {
 		int w = cols - 6;
@@ -1663,6 +1774,56 @@ static void app_draw_overlays(TSoieApp *app) {
 			oct_grid_draw_native_text(&app->grid, x + 2, y + 1 + i, w - 4,
 				app->ctx_items[i].label, rfg, rbg, is_sel ? OCT_CELL_BOLD : 0);
 		}
+	} else if (app->overlay == OVERLAY_HELP) {
+		int w = cols - 4;
+		if (w > 86) w = 86;
+		if (w < 36) w = cols - 2;
+		int h = rows - 3;
+		if (h > TGS_CMD_COUNT + 4) h = TGS_CMD_COUNT + 4;
+		if (h < 7) h = 7;
+		int x = (cols - w) / 2;
+		int y = 1;
+		draw_box_border(&app->grid, x, y, w, h, P_FG, P_BG);
+
+		oct_grid_fill_rect(&app->grid, x + 1, y + 1, w - 2, 1, ' ', P_ACT, P_HDR, OCT_CELL_BOLD);
+		oct_grid_draw_native_text(&app->grid, x + 1, y + 1, w - 2,
+			" Help & Command Palette (F1)  [Enter:Run  Up/Down:Move  Esc:Close]",
+			P_ACT, P_HDR, OCT_CELL_BOLD);
+
+		int list_h = h - 4;
+		if (list_h < 1) list_h = 1;
+		if (app->overlay_sel < 0) app->overlay_sel = 0;
+		if (app->overlay_sel >= TGS_CMD_COUNT) app->overlay_sel = TGS_CMD_COUNT - 1;
+		if (app->overlay_sel < app->help_scroll) app->help_scroll = app->overlay_sel;
+		if (app->overlay_sel >= app->help_scroll + list_h)
+			app->help_scroll = app->overlay_sel - list_h + 1;
+		if (app->help_scroll < 0) app->help_scroll = 0;
+
+		for (int i = 0; i < list_h; i++) {
+			int idx = app->help_scroll + i;
+			if (idx >= TGS_CMD_COUNT) break;
+			const TgsCmdEntry *ce = &TGS_COMMANDS[idx];
+			bool is_sel = (idx == app->overlay_sel);
+			const uint8_t *rbg = is_sel ? P_SEL : P_BG;
+			const uint8_t *rfg = is_sel ? P_ACT : P_FG;
+			int ry = y + 2 + i;
+			oct_grid_fill_rect(&app->grid, x + 1, ry, w - 2, 1, ' ', rfg, rbg, 0);
+			char line[256];
+			if (w >= 64) {
+				snprintf(line, sizeof(line), " %-19s | %-9s | %s",
+					ce->keys, ce->tty_key, ce->desc);
+			} else {
+				snprintf(line, sizeof(line), " %-9s %s", ce->tty_key, ce->desc);
+			}
+			oct_grid_draw_native_text(&app->grid, x + 1, ry, w - 2, line, rfg, rbg,
+				is_sel ? OCT_CELL_BOLD : 0);
+		}
+
+		int fy = y + h - 2;
+		oct_grid_fill_rect(&app->grid, x + 1, fy, w - 2, 1, ' ', P_FG, P_HDR, 0);
+		oct_grid_draw_native_text(&app->grid, x + 1, fy, w - 2,
+			" Universal TTY Leader: Ctrl+G + key (1-9:Tab, Works in TTY/SSH/FA/AR/RU)",
+			P_FG, P_HDR, 0);
 	}
 }
 
@@ -1887,14 +2048,18 @@ static void app_draw_chrome(TSoieApp *app) {
 
 		const char *cur_tag = (app->hover_cursor == SHELL_HAND) ? "LINK"
 		                    : (app->hover_cursor == SHELL_TEXT) ? "TEXT" : "";
-		const char *left = app->hover_url[0] ? app->hover_url
+		const char *left = app->leader_active
+		                 ? "CMD [Ctrl+G]: l:URL t:Tab w:Close u:Reopen p:Priv ]:Next [:Prev h:Hist k:Bmk m:Mark s:Set ?:Help (Esc)"
+		                 : app->hover_url[0] ? app->hover_url
 		                 : (loading && load_txt && load_txt[0]) ? load_txt
 		                 : app->status_msg[0] ? app->status_msg
 		                 : (tab && tab->title[0]) ? tab->title
-		                 : "Ctrl+L:URL  Ctrl+T:Tab  Ctrl+E:Tabs  F12:Set  Ctrl+Q:Quit";
+		                 : "F1:Help  Ctrl+G:Cmd  Ctrl+L:URL  Ctrl+T:Tab  Ctrl+E:Tabs  F12:Set";
 
 		char line[640];
-		if (cur_tag[0]) {
+		if (app->leader_active) {
+			snprintf(line, sizeof(line), " %s", left);
+		} else if (cur_tag[0]) {
 			snprintf(line, sizeof(line), " %3d%% [%s][%s] %s",
 				pct, oct_ed_layout_name(app->url_bar.layout), cur_tag, left);
 		} else {
@@ -1902,7 +2067,9 @@ static void app_draw_chrome(TSoieApp *app) {
 				pct, oct_ed_layout_name(app->url_bar.layout), left);
 		}
 		oct_grid_draw_native_text(&app->grid, 0, bot_y, rpill_x, line,
-			status_fg, status_bg, 0);
+			app->leader_active ? pill_fg : status_fg,
+			app->leader_active ? pill_bg : status_bg,
+			app->leader_active ? OCT_CELL_BOLD : 0);
 		if (rpill_w > 0) {
 			oct_grid_draw_native_text(&app->grid, rpill_x, bot_y, rpill_w, rpill,
 				pill_fg, pill_bg, 0);
@@ -1915,7 +2082,6 @@ static long g_last_render_ms = 0;
 static void app_render(TSoieApp *app) {
 	long long rt0 = now_ms();
 	shell *sh = app_cur_sh(app);
-	bool did_full_paint = false;
 	if (app->need_paint && sh) {
 		size_t prows = app_page_rows(app);
 		int pw = 0, ph = 0;
@@ -2554,6 +2720,239 @@ static void app_handle_mouse(TSoieApp *app, const OctEdKey *k) {
 	}
 }
 
+static void app_cycle_ime(TSoieApp *app) {
+	OctEdLayout next = (OctEdLayout)((app->url_bar.layout + 1) % OCT_ED_LAYOUT_COUNT);
+	app->url_bar.layout = next;
+	app->find_bar.layout = next;
+	char msg[64];
+	snprintf(msg, sizeof(msg), "Keyboard IME: %s", oct_ed_layout_name(next));
+	app_status(app, msg);
+}
+
+static void app_exec_cmd(TSoieApp *app, TgsCmdId cmd) {
+	shell *sh = app_cur_sh(app);
+	TSoieTab *tab = app_cur_tab(app);
+
+	switch (cmd) {
+		case CMD_HELP:
+			if (app->overlay == OVERLAY_HELP) {
+				app->overlay = OVERLAY_NONE;
+				app->need_paint = true;
+			} else {
+				app->overlay = OVERLAY_HELP;
+				app->overlay_sel = 0;
+				app->help_scroll = 0;
+				app->need_present = true;
+			}
+			break;
+		case CMD_URL_BAR:
+			app->overlay = OVERLAY_NONE;
+			app->focus = FOCUS_URL;
+			{
+				const char *cur_url = (sh && shell_url(sh) && shell_url(sh)[0])
+					? shell_url(sh) : (tab ? tab->url : "");
+				if (cur_url && cur_url[0]) {
+					oct_ed_doc_set_text(&app->url_bar.doc, cur_url, strlen(cur_url));
+					app->url_bar.doc.sel_anchor.para = 0;
+					app->url_bar.doc.sel_anchor.off = 0;
+					app->url_bar.doc.has_sel = true;
+				}
+			}
+			app_refresh_url_sugs(app);
+			app->need_present = true;
+			break;
+		case CMD_NEW_TAB:
+			app->overlay = OVERLAY_NONE;
+			app_tab_new(app, SHELL_HOME, false, true);
+			app->focus = FOCUS_URL;
+			oct_ed_doc_set_text(&app->url_bar.doc, "", 0);
+			app_refresh_url_sugs(app);
+			break;
+		case CMD_CLOSE_TAB:
+			app->overlay = OVERLAY_NONE;
+			app_tab_close(app, app->active_tab);
+			break;
+		case CMD_REOPEN_TAB:
+			app->overlay = OVERLAY_NONE;
+			app_reopen_closed_tab(app);
+			break;
+		case CMD_PRIVATE_TAB:
+			app->overlay = OVERLAY_NONE;
+			app_tab_new(app, SHELL_HOME, true, true);
+			app->focus = FOCUS_URL;
+			app_status(app, "Opened Private Tab");
+			break;
+		case CMD_TAB_SWITCHER:
+			if (app->overlay == OVERLAY_TABS) {
+				app->overlay = OVERLAY_NONE;
+				app->need_paint = true;
+			} else {
+				app->overlay = OVERLAY_TABS;
+				app->overlay_sel = app->active_tab;
+				app->need_present = true;
+			}
+			break;
+		case CMD_NEXT_TAB:
+			if (app->ntabs > 1)
+				app_tab_switch(app, (app->active_tab + 1) % app->ntabs);
+			break;
+		case CMD_PREV_TAB:
+			if (app->ntabs > 1)
+				app_tab_switch(app, (app->active_tab - 1 + app->ntabs) % app->ntabs);
+			break;
+		case CMD_BACK:
+			if (sh) shell_history(sh, -1);
+			app->need_paint = true;
+			break;
+		case CMD_FORWARD:
+			if (sh) shell_history(sh, 1);
+			app->need_paint = true;
+			break;
+		case CMD_RELOAD:
+			if (sh) shell_reload(sh);
+			app_status(app, "Reloading...");
+			app->need_paint = true;
+			break;
+		case CMD_FIND:
+			app->overlay = OVERLAY_NONE;
+			app->focus = FOCUS_FIND;
+			app->need_present = true;
+			break;
+		case CMD_DOWNLOADS:
+			if (app->overlay == OVERLAY_DOWNLOADS) {
+				app->overlay = OVERLAY_NONE;
+				app->need_paint = true;
+			} else {
+				app->overlay = OVERLAY_DOWNLOADS;
+				app->overlay_sel = 0;
+				app->need_present = true;
+			}
+			break;
+		case CMD_HISTORY:
+			app->overlay = OVERLAY_NONE;
+			if (sh) shell_go(sh, "tgs:history");
+			app->focus = FOCUS_PAGE;
+			app->need_paint = true;
+			break;
+		case CMD_BOOKMARKS:
+			app->overlay = OVERLAY_NONE;
+			if (sh) shell_go(sh, "tgs:bookmarks");
+			app->focus = FOCUS_PAGE;
+			app->need_paint = true;
+			break;
+		case CMD_TOGGLE_BOOKMARK:
+			app_toggle_bookmark_cur(app);
+			break;
+		case CMD_SETTINGS:
+			app->overlay = OVERLAY_NONE;
+			app_open_settings(app);
+			break;
+		case CMD_OPEN_FILE:
+			app->overlay = OVERLAY_NONE;
+			app_open_local_file(app);
+			break;
+		case CMD_SAVE_PAGE:
+			app->overlay = OVERLAY_NONE;
+			app_save_page_as(app);
+			break;
+		case CMD_CONTEXT_MENU: {
+			int c, r, px, py;
+			app_current_target_pos(app, &c, &r, &px, &py);
+			if (sh && shell_context_menu(sh, px, py, 0)) {
+				app->need_paint = true;
+				break;
+			}
+			app_open_context_menu(app, c, r, px, py);
+			break;
+		}
+		case CMD_DROP_FILE: {
+			int px, py;
+			app_current_target_pos(app, NULL, NULL, &px, &py);
+			app_drop_file_at(app, px, py);
+			break;
+		}
+		case CMD_CYCLE_IME:
+			app_cycle_ime(app);
+			break;
+		case CMD_TOGGLE_TEXT_MODE:
+			app_toggle_text_mode(app);
+			break;
+		case CMD_CYCLE_IMG_SPEC:
+			app_cycle_img_preset(app);
+			break;
+		case CMD_CYCLE_UA:
+			app_cycle_ua_mode(app);
+			break;
+		case CMD_TOGGLE_DARK:
+			app->dark_mode = !app->dark_mode;
+			for (int i = 0; i < app->ntabs; i++)
+				if (app->tabs[i].sh) shell_dark(app->tabs[i].sh, app->dark_mode ? 1 : 0);
+			app_status(app, app->dark_mode ? "Theme: Dark" : "Theme: Light");
+			app->need_paint = true;
+			break;
+		case CMD_TOGGLE_PINCH:
+			app->pinch_zoom_mode = !app->pinch_zoom_mode;
+			app->base_cols = app->term_cols;
+			if (sh) shell_zoom(sh, app_effective_zoom(app));
+			app_status(app, app->pinch_zoom_mode ? "Pinch mode: Lock-Width HiDPI" : "Pinch mode: Pinch-Zoom");
+			app->need_paint = true;
+			break;
+		case CMD_TOGGLE_SHAPING:
+			app->tr.shape_dumb_term = !app->tr.shape_dumb_term;
+			app_status(app, app->tr.shape_dumb_term ? "Dumb-TTY Shaping: ON" : "Dumb-TTY Shaping: OFF (Native BiDi)");
+			app->need_paint = true;
+			break;
+		case CMD_QUIT:
+			app->running = false;
+			break;
+		default:
+			break;
+	}
+}
+
+static void app_handle_leader_key(TSoieApp *app, const OctEdKey *k) {
+	app->leader_active = false;
+	app->need_present = true;
+
+	if (k->kind == OCT_KEY_ESC ||
+	    (k->kind == OCT_KEY_CTRL_CHAR && k->ch == 'g')) {
+		app_status(app, "");
+		return;
+	}
+	if (k->kind == OCT_KEY_F1) {
+		app_exec_cmd(app, CMD_HELP);
+		return;
+	}
+	unsigned char ch = oct_ed_key_latin_char(k);
+	if (ch >= '1' && ch <= '9') {
+		int idx = ch - '1';
+		if (idx < app->ntabs) app_tab_switch(app, idx);
+		return;
+	}
+	if (ch == '>') { app_exec_cmd(app, CMD_NEXT_TAB); return; }
+	if (ch == '<') { app_exec_cmd(app, CMD_PREV_TAB); return; }
+	if (ch == 'y') { app_exec_cmd(app, CMD_TOGGLE_TEXT_MODE); return; }
+	if (ch == 'c') { app_exec_cmd(app, CMD_CYCLE_IMG_SPEC); return; }
+	if (ch == '/') { app_exec_cmd(app, CMD_HELP); return; }
+
+	/* Exact match first (distinguishes uppercase render toggles T/R/U/D/P/S) */
+	for (int i = 0; i < TGS_CMD_COUNT; i++) {
+		if (TGS_COMMANDS[i].leader == ch) {
+			app_exec_cmd(app, TGS_COMMANDS[i].id);
+			return;
+		}
+	}
+	/* Case-insensitive fallback for lowercase-only commands */
+	unsigned char lo = (unsigned char)tolower(ch);
+	for (int i = 0; i < TGS_CMD_COUNT; i++) {
+		if (TGS_COMMANDS[i].leader == lo) {
+			app_exec_cmd(app, TGS_COMMANDS[i].id);
+			return;
+		}
+	}
+	app_status(app, "Unknown Ctrl+G command (press F1 or Ctrl+G ? for Help)");
+}
+
 static bool app_handle_overlay_key(TSoieApp *app, const OctEdKey *k) {
 	if (app->overlay == OVERLAY_NONE)
 		return false;
@@ -2561,6 +2960,57 @@ static bool app_handle_overlay_key(TSoieApp *app, const OctEdKey *k) {
 	if (k->kind == OCT_KEY_ESC) {
 		app->overlay = OVERLAY_NONE;
 		app->need_paint = true;
+		return true;
+	}
+
+	unsigned char lc = oct_ed_key_latin_char(k);
+
+	if (app->overlay == OVERLAY_HELP) {
+		if (k->kind == OCT_KEY_F1 || (k->kind == OCT_KEY_UTF8 && (lc == 'q' || lc == '?'))) {
+			app->overlay = OVERLAY_NONE;
+			app->need_paint = true;
+			return true;
+		}
+		if (k->kind == OCT_KEY_UP || (k->kind == OCT_KEY_UTF8 && lc == 'k')) {
+			if (app->overlay_sel > 0) app->overlay_sel--;
+			app->need_present = true;
+			return true;
+		}
+		if (k->kind == OCT_KEY_DOWN || (k->kind == OCT_KEY_UTF8 && lc == 'j')) {
+			if (app->overlay_sel + 1 < TGS_CMD_COUNT) app->overlay_sel++;
+			app->need_present = true;
+			return true;
+		}
+		if (k->kind == OCT_KEY_PGUP) {
+			app->overlay_sel -= 8;
+			if (app->overlay_sel < 0) app->overlay_sel = 0;
+			app->need_present = true;
+			return true;
+		}
+		if (k->kind == OCT_KEY_PGDN) {
+			app->overlay_sel += 8;
+			if (app->overlay_sel >= TGS_CMD_COUNT) app->overlay_sel = TGS_CMD_COUNT - 1;
+			app->need_present = true;
+			return true;
+		}
+		if (k->kind == OCT_KEY_HOME) {
+			app->overlay_sel = 0;
+			app->need_present = true;
+			return true;
+		}
+		if (k->kind == OCT_KEY_END) {
+			app->overlay_sel = TGS_CMD_COUNT - 1;
+			app->need_present = true;
+			return true;
+		}
+		if (k->kind == OCT_KEY_ENTER && app->overlay_sel >= 0 && app->overlay_sel < TGS_CMD_COUNT) {
+			TgsCmdId id = TGS_COMMANDS[app->overlay_sel].id;
+			app->overlay = OVERLAY_NONE;
+			app->need_paint = true;
+			if (id != CMD_HELP)
+				app_exec_cmd(app, id);
+			return true;
+		}
 		return true;
 	}
 
@@ -2581,25 +3031,24 @@ static bool app_handle_overlay_key(TSoieApp *app, const OctEdKey *k) {
 			return true;
 		}
 		if (k->kind == OCT_KEY_DELETE ||
-		    (k->kind == OCT_KEY_UTF8 && k->utf8_len == 1 && (k->utf8[0] == 'x' || k->utf8[0] == 'd'))) {
+		    (k->kind == OCT_KEY_UTF8 && (lc == 'x' || lc == 'd'))) {
 			app_tab_close(app, app->overlay_sel);
 			return true;
 		}
-		if (k->kind == OCT_KEY_UTF8 && k->utf8_len == 1) {
-			char c = k->utf8[0];
-			if (c >= '1' && c <= '9') {
-				int idx = c - '1';
+		if (k->kind == OCT_KEY_UTF8 && lc) {
+			if (lc >= '1' && lc <= '9') {
+				int idx = lc - '1';
 				if (idx < app->ntabs) app_tab_switch(app, idx);
 				return true;
 			}
-			if (c == '+' || c == 'n') {
+			if (lc == '+' || lc == 'n') {
 				app->overlay = OVERLAY_NONE;
 				app_tab_new(app, SHELL_HOME, false, true);
 				app->focus = FOCUS_URL;
 				app_refresh_url_sugs(app);
 				return true;
 			}
-			if (c == 'u' || c == 'U') {
+			if (lc == 'u' || lc == 'U') {
 				app->overlay = OVERLAY_NONE;
 				app_reopen_closed_tab(app);
 				return true;
@@ -2621,7 +3070,7 @@ static bool app_handle_overlay_key(TSoieApp *app, const OctEdKey *k) {
 			app->overlay_sel++; app->need_present = true; return true;
 		}
 		if ((k->kind == OCT_KEY_DELETE ||
-		    (k->kind == OCT_KEY_UTF8 && k->utf8_len == 1 && k->utf8[0] == 'x')) &&
+		    (k->kind == OCT_KEY_UTF8 && lc == 'x')) &&
 		    app->ndls > 0 && app->overlay_sel < app->ndls) {
 			TSoieDownload *d = &app->dls[app->ndls - 1 - app->overlay_sel];
 			if (!d->done && !d->cancelled) {
@@ -2704,6 +3153,7 @@ static void app_handle_key(TSoieApp *app, const OctEdKey *k) {
 	}
 
 	if (k->kind == OCT_KEY_MOUSE) {
+		app->leader_active = false;
 		app_handle_mouse(app, k);
 		return;
 	}
@@ -2711,128 +3161,109 @@ static void app_handle_key(TSoieApp *app, const OctEdKey *k) {
 	/* Hide hover pointer highlight on keyboard activity */
 	app->mouse_visible = false;
 
+	/* Universal TTY-safe Leader Key (Ctrl+G): works in Linux TTY, SSH, tmux, Termux */
+	if (app->leader_active) {
+		app_handle_leader_key(app, k);
+		return;
+	}
+	if (k->kind == OCT_KEY_CTRL_CHAR && k->ch == 'g') {
+		app->leader_active = true;
+		app->need_present = true;
+		return;
+	}
+
 	if (app_handle_overlay_key(app, k))
 		return;
 
 	shell *sh = app_cur_sh(app);
 	TSoieTab *tab = app_cur_tab(app);
 
-	/* --- Safe Special Engine / Render Toggles (Alt+Shift+<Key> + F-key fallbacks) --- */
+	/* --- Universal Help / Command Palette (F1) --- */
+	if (k->kind == OCT_KEY_F1) {
+		app_exec_cmd(app, CMD_HELP);
+		return;
+	}
+
+	/* --- Safe Special Engine / Render Toggles (Alt+Shift+<Key> + F-key + Ctrl+G fallbacks) --- */
 	if ((k->kind == OCT_KEY_ALT_CHAR && k->shift && (k->ch == 'T' || k->ch == 't')) ||
 	    k->kind == OCT_KEY_F9) {
-		app_toggle_text_mode(app);
+		app_exec_cmd(app, CMD_TOGGLE_TEXT_MODE);
 		return;
 	}
 	if ((k->kind == OCT_KEY_ALT_CHAR && k->shift && (k->ch == 'R' || k->ch == 'r')) ||
 	    k->kind == OCT_KEY_F8) {
-		app_cycle_img_preset(app);
+		app_exec_cmd(app, CMD_CYCLE_IMG_SPEC);
 		return;
 	}
 	if (k->kind == OCT_KEY_ALT_CHAR && k->shift && (k->ch == 'U' || k->ch == 'u')) {
-		app_cycle_ua_mode(app);
+		app_exec_cmd(app, CMD_CYCLE_UA);
 		return;
 	}
 	if (k->kind == OCT_KEY_ALT_CHAR && k->shift && (k->ch == 'D' || k->ch == 'd')) {
-		app->dark_mode = !app->dark_mode;
-		for (int i = 0; i < app->ntabs; i++)
-			if (app->tabs[i].sh) shell_dark(app->tabs[i].sh, app->dark_mode ? 1 : 0);
-		app_status(app, app->dark_mode ? "Theme: Dark" : "Theme: Light");
-		app->need_paint = true;
+		app_exec_cmd(app, CMD_TOGGLE_DARK);
 		return;
 	}
 	if (k->kind == OCT_KEY_ALT_CHAR && k->shift && (k->ch == 'P' || k->ch == 'p')) {
-		app->pinch_zoom_mode = !app->pinch_zoom_mode;
-		app->base_cols = app->term_cols;
-		if (sh) shell_zoom(sh, app_effective_zoom(app));
-		app_status(app, app->pinch_zoom_mode ? "Pinch mode: Lock-Width HiDPI" : "Pinch mode: Pinch-Zoom");
-		app->need_paint = true;
+		app_exec_cmd(app, CMD_TOGGLE_PINCH);
 		return;
 	}
 	if ((k->kind == OCT_KEY_ALT_CHAR && k->shift && (k->ch == 'S' || k->ch == 's')) ||
 	    k->kind == OCT_KEY_F10) {
-		app->tr.shape_dumb_term = !app->tr.shape_dumb_term;
-		app_status(app, app->tr.shape_dumb_term ? "Dumb-TTY Shaping: ON" : "Dumb-TTY Shaping: OFF (Native BiDi)");
-		app->need_paint = true;
+		app_exec_cmd(app, CMD_TOGGLE_SHAPING);
 		return;
 	}
 	if (k->kind == OCT_KEY_ALT_CHAR && k->shift && (k->ch == 'N' || k->ch == 'n')) {
-		app_tab_new(app, SHELL_HOME, true, true);
-		app->focus = FOCUS_URL;
-		app_status(app, "Opened Private Tab");
+		app_exec_cmd(app, CMD_PRIVATE_TAB);
 		return;
 	}
 	if ((k->kind == OCT_KEY_ALT_CHAR && k->shift && (k->ch == 'M' || k->ch == 'm')) ||
 	    k->kind == OCT_KEY_F7) {
-		int c, r, px, py;
-		app_current_target_pos(app, &c, &r, &px, &py);
-		if (sh && shell_context_menu(sh, px, py, 0)) {
-			app->need_paint = true;
-			return;
-		}
-		app_open_context_menu(app, c, r, px, py);
+		app_exec_cmd(app, CMD_CONTEXT_MENU);
 		return;
 	}
 	if (k->kind == OCT_KEY_ALT_CHAR && k->shift && (k->ch == 'F' || k->ch == 'f')) {
-		int px, py;
-		app_current_target_pos(app, NULL, NULL, &px, &py);
-		app_drop_file_at(app, px, py);
+		app_exec_cmd(app, CMD_DROP_FILE);
 		return;
 	}
 	if (k->kind == OCT_KEY_ALT_CHAR && k->shift && (k->ch == 'B' || k->ch == 'b')) {
-		app_toggle_bookmark_cur(app);
+		app_exec_cmd(app, CMD_TOGGLE_BOOKMARK);
 		return;
 	}
 
-	/* --- Universal Standard Browser Shortcuts (Ctrl / Function Keys) --- */
+	/* --- Universal Standard Browser Shortcuts (Ctrl / Alt / Function Keys) --- */
 	if (k->kind == OCT_KEY_CTRL_CHAR && k->ch == 'q') {
-		app->running = false;
+		app_exec_cmd(app, CMD_QUIT);
 		return;
 	}
 	if ((k->kind == OCT_KEY_CTRL_CHAR && k->ch == 'l') || k->kind == OCT_KEY_F6) {
-		app->focus = FOCUS_URL;
-		const char *cur_url = (sh && shell_url(sh) && shell_url(sh)[0]) ? shell_url(sh) : (tab ? tab->url : "");
-		if (cur_url && cur_url[0]) {
-			oct_ed_doc_set_text(&app->url_bar.doc, cur_url, strlen(cur_url));
-			app->url_bar.doc.sel_anchor.para = 0;
-			app->url_bar.doc.sel_anchor.off = 0;
-			app->url_bar.doc.has_sel = true;
-		}
-		app_refresh_url_sugs(app);
-		app->need_present = true;
+		app_exec_cmd(app, CMD_URL_BAR);
 		return;
 	}
 	if ((k->kind == OCT_KEY_CTRL_CHAR && k->ch == 't' && k->shift) ||
 	    (k->kind == OCT_KEY_ALT_CHAR && !k->shift && k->ch == 'u')) {
-		app_reopen_closed_tab(app);
+		app_exec_cmd(app, CMD_REOPEN_TAB);
 		return;
 	}
 	if (k->kind == OCT_KEY_CTRL_CHAR && k->ch == 't') {
-		app_tab_new(app, SHELL_HOME, false, true);
-		app->focus = FOCUS_URL;
-		oct_ed_doc_set_text(&app->url_bar.doc, "", 0);
-		app_refresh_url_sugs(app);
+		app_exec_cmd(app, CMD_NEW_TAB);
 		return;
 	}
 	if (k->kind == OCT_KEY_CTRL_CHAR && k->ch == 'w') {
-		app_tab_close(app, app->active_tab);
+		app_exec_cmd(app, CMD_CLOSE_TAB);
 		return;
 	}
 	if ((k->kind == OCT_KEY_CTRL_CHAR && k->ch == 'e') || k->kind == OCT_KEY_F4) {
-		app->overlay = OVERLAY_TABS;
-		app->overlay_sel = app->active_tab;
-		app->need_present = true;
+		app_exec_cmd(app, CMD_TAB_SWITCHER);
 		return;
 	}
 	if (((k->kind == OCT_KEY_TAB && (k->ctrl || k->alt)) && !k->shift) ||
 	    (k->kind == OCT_KEY_PGDN && k->ctrl)) {
-		if (app->ntabs > 1)
-			app_tab_switch(app, (app->active_tab + 1) % app->ntabs);
+		app_exec_cmd(app, CMD_NEXT_TAB);
 		return;
 	}
 	if (((k->kind == OCT_KEY_TAB && (k->ctrl || k->alt)) && k->shift) ||
 	    (k->kind == OCT_KEY_PGUP && k->ctrl)) {
-		if (app->ntabs > 1)
-			app_tab_switch(app, (app->active_tab - 1 + app->ntabs) % app->ntabs);
+		app_exec_cmd(app, CMD_PREV_TAB);
 		return;
 	}
 	if (k->kind == OCT_KEY_ALT_CHAR && !k->shift && k->ch >= '1' && k->ch <= '9') {
@@ -2841,56 +3272,50 @@ static void app_handle_key(TSoieApp *app, const OctEdKey *k) {
 		return;
 	}
 	if (k->kind == OCT_KEY_CTRL_CHAR && k->ch == 'd') {
-		app->overlay = OVERLAY_DOWNLOADS;
-		app->overlay_sel = 0;
-		app->need_present = true;
+		app_exec_cmd(app, CMD_DOWNLOADS);
 		return;
 	}
 	if (k->kind == OCT_KEY_CTRL_CHAR && k->ch == 'f') {
-		app->focus = FOCUS_FIND;
-		app->need_present = true;
+		app_exec_cmd(app, CMD_FIND);
 		return;
 	}
 	if ((k->kind == OCT_KEY_CTRL_CHAR && k->ch == 'r') || k->kind == OCT_KEY_F5) {
-		if (sh) shell_reload(sh);
-		app_status(app, "Reloading...");
-		app->need_paint = true;
+		app_exec_cmd(app, CMD_RELOAD);
 		return;
 	}
 	if (k->kind == OCT_KEY_F12) {
-		app_open_settings(app);
+		app_exec_cmd(app, CMD_SETTINGS);
 		return;
 	}
-	if (k->kind == OCT_KEY_CTRL_CHAR && k->ch == 'h') {
-		if (sh) shell_go(sh, "tgs:history");
-		app->focus = FOCUS_PAGE;
-		app->need_paint = true;
+	if ((k->kind == OCT_KEY_CTRL_CHAR && k->ch == 'h') ||
+	    (k->kind == OCT_KEY_ALT_CHAR && !k->shift && (k->ch == 'h' || k->ch == 'H'))) {
+		app_exec_cmd(app, CMD_HISTORY);
 		return;
 	}
 	if (k->kind == OCT_KEY_CTRL_CHAR && k->ch == 'k') {
-		if (sh) shell_go(sh, "tgs:bookmarks");
-		app->focus = FOCUS_PAGE;
-		app->need_paint = true;
+		app_exec_cmd(app, CMD_BOOKMARKS);
 		return;
 	}
 	if (k->kind == OCT_KEY_CTRL_CHAR && k->ch == 'o') {
-		app_open_local_file(app);
+		app_exec_cmd(app, CMD_OPEN_FILE);
 		return;
 	}
 	if (k->kind == OCT_KEY_CTRL_CHAR && k->ch == 's') {
-		app_save_page_as(app);
+		app_exec_cmd(app, CMD_SAVE_PAGE);
 		return;
 	}
 	if ((k->kind == OCT_KEY_LEFT && k->alt) ||
 	    (app->focus == FOCUS_PAGE && !(sh && shell_field(sh)) && k->kind == OCT_KEY_CTRL_CHAR && k->ch == 'b')) {
-		if (sh) shell_history(sh, -1);
-		app->need_paint = true;
+		app_exec_cmd(app, CMD_BACK);
 		return;
 	}
 	if ((k->kind == OCT_KEY_RIGHT && k->alt) ||
 	    (app->focus == FOCUS_PAGE && !(sh && shell_field(sh)) && k->kind == OCT_KEY_CTRL_CHAR && k->ch == 'n')) {
-		if (sh) shell_history(sh, 1);
-		app->need_paint = true;
+		app_exec_cmd(app, CMD_FORWARD);
+		return;
+	}
+	if (k->kind == OCT_KEY_CTRL_SPACE || k->kind == OCT_KEY_F2) {
+		app_exec_cmd(app, CMD_CYCLE_IME);
 		return;
 	}
 
@@ -2949,6 +3374,10 @@ static void app_handle_key(TSoieApp *app, const OctEdKey *k) {
 				resolve_local_or_url(typed, resolved, sizeof(resolved));
 				if (!strncasecmp(resolved, "about:settings", 14)) {
 					app_open_settings(app);
+				} else if (!strncasecmp(resolved, "about:help", 10)) {
+					shell_go(sh, "tgs:help");
+					app->focus = FOCUS_PAGE;
+					app->need_paint = true;
 				} else {
 					shell_go(sh, resolved);
 					app->focus = FOCUS_PAGE;
@@ -3140,10 +3569,12 @@ static void app_handle_key(TSoieApp *app, const OctEdKey *k) {
 			shell_history(sh, -1);
 			app->need_paint = true;
 			break;
-		case OCT_KEY_UTF8:
-			if (k->utf8_len == 1) {
-				char ch = k->utf8[0];
-				if (ch == '/') { app->focus = FOCUS_FIND; app->need_present = true; }
+		case OCT_KEY_UTF8: {
+			/* Normalize FA/AR/RU physical keys so page shortcuts work under any OS layout */
+			char ch = (char)oct_ed_key_latin_char(k);
+			if (ch) {
+				if (ch == '?') { app_exec_cmd(app, CMD_HELP); }
+				else if (ch == '/') { app->focus = FOCUS_FIND; app->need_present = true; }
 				else if (ch == ' ') {
 					if (!(shell_has_focus(sh) && shell_key(sh, " ", " ", mods) == 1))
 						shell_scroll(sh, +page_step);
@@ -3250,6 +3681,7 @@ static void app_handle_key(TSoieApp *app, const OctEdKey *k) {
 				}
 			}
 			break;
+		}
 		default:
 			break;
 	}
@@ -3274,37 +3706,27 @@ static void print_usage(const char *prog) {
 		"  --no-proxy <list>      Comma-separated hosts/CIDRs to bypass proxy\n"
 		"  --no-scripts           Disable JavaScript & WebAssembly\n"
 		"\n"
-		"Standard Browser Shortcuts (Universal Ctrl / Alt / Function keys):\n"
-		"  Ctrl+L / F6            : Address Bar + History/Bookmark Autocomplete (Up/Down/Enter)\n"
-		"  Ctrl+Space / F2        : Cycle Built-in IME Layout (EN / FA / AR / RU)\n"
-		"  Ctrl+T / Ctrl+W        : New Tab (about:tgs) / Close Tab (Alt+Shift+N: Private Tab)\n"
-		"  Ctrl+Shift+T / Alt+U   : Reopen Last Closed Tab (also 'u' in Tab Switcher)\n"
-		"  Alt+Tab / Ctrl+Tab     : Next Tab | Alt+1..9 : Jump to Tab | Ctrl+E / F4 : Tab Switcher\n"
-		"  Ctrl+B / Ctrl+N        : Back / Forward       (or Alt+Left/Right, Backspace)\n"
-		"  Ctrl+R / F5            : Reload               | Ctrl+F / / : Find (F3: Prev)\n"
-		"  Ctrl+D                 : Downloads Manager    | F12        : Settings (about:settings)\n"
-		"  Ctrl+O / Ctrl+S        : Open Local File / Save Page As (TUI File Browser)\n"
-		"  Alt+Shift+B / [Bookmark it] : Toggle Bookmark | Ctrl+K : Bookmarks | Ctrl+H : History\n"
-		"  F7 / Alt+Shift+M       : Context Menu (Right-Click: Save/Drop/Copy/Bookmark)\n"
-		"  Alt+Shift+F            : Drop / Upload File Here (React/Vue & Forms)\n"
+		"Universal Shortcuts (Standard + TTY-Safe Ctrl+G Leader; works in Linux TTY, SSH,\n"
+		"tmux, Termux & under EN / FA / AR / RU keyboard layouts):\n",
+		prog);
+	for (int i = 0; i < TGS_CMD_COUNT; i++) {
+		printf("  %-19s | %-9s : %s\n",
+			TGS_COMMANDS[i].keys, TGS_COMMANDS[i].tty_key, TGS_COMMANDS[i].desc);
+	}
+	printf(
+		"\n"
+		"Page, Tab & Editing Shortcuts:\n"
+		"  Alt+1..9 / Ctrl+G 1..9 : Jump directly to Tab 1..9\n"
 		"  Ctrl+C / X / V / A     : Copy (OSC 52) / Cut / Paste / Select All\n"
 		"  Tab / Shift+Tab        : Focus link/input/contenteditable/video (Space/Enter: Activate)\n"
+		"  j / k / Arrows / PgUp  : Scroll page (g/Home: Top, G/End: Bottom)\n"
 		"  + / - / 0              : Page Zoom (Reflow)   | [ / ]      : Font Scale (Reflow)\n"
-		"  Ctrl+Q / q             : Quit\n"
+		"  * In legacy TTYs where Ctrl+H sends Backspace, use Alt+H or Ctrl+G h for History.\n"
 		"\n"
-		"Safe Render & Engine Toggles (Alt+Shift+<Key> + F-key fallbacks):\n"
-		"  Alt+Shift+T / F9       : Toggle Text Mode (NATIVE / OCT-TTF)\n"
-		"  Alt+Shift+R / F8       : Cycle Image Render Spec\n"
-		"  Alt+Shift+U            : Cycle User-Agent (mobile / auto / desktop / soie)\n"
-		"  Alt+Shift+D            : Toggle Dark / Light Theme\n"
-		"  Alt+Shift+P            : Toggle Pinch Mode (Pinch-Zoom / Lock-Width)\n"
-		"  Alt+Shift+S / F10      : Toggle Dumb-TTY Arabic/FA Shaping\n"
-		"\n"
-		"Built-in URLs: about:tgs (Home) | about:settings | tgs:bookmarks | tgs:history\n"
+		"Built-in URLs: about:tgs (Home) | about:settings | about:help | tgs:bookmarks | tgs:history\n"
 		"Mouse: Hover=URL+Cursor | Drag=Select | 2x/3x-Click=Word/Line | Mid=New Tab | Right=Menu\n"
 		"Requires a Unicode 16.0 Octant font (font_octant/4x8-octant.ttf or Cascadia Code 2407.24+).\n"
-		"Full manual & env reference: see USERGUIDE.md and README.md (or `make help`).\n",
-		prog);
+		"Full manual & env reference: see USERGUIDE.md and README.md (or `make help`).\n");
 }
 
 int main(int argc, char **argv) {
@@ -3447,7 +3869,7 @@ int main(int argc, char **argv) {
 		if (st) {
 			if (st->zoom >= 10 && st->zoom <= 500)
 				app.user_zoom = (float)st->zoom / 100.0f;
-			if (start_url == SHELL_HOME && st->home[0])
+			if (strcmp(start_url, SHELL_HOME) == 0 && st->home[0])
 				start_url = st->home;
 		}
 	}

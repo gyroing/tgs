@@ -115,4 +115,8 @@ void net_tls_session_deinit(void *tls_session);
 void net_tls_tickets_clear(void);
 int net_tls_resume_selftest(void);
 
+/* In-process DNS TTL cache helpers. */
+void net_dns_cache_clear(void);
+int net_dns_cache_selftest(void);
+
 #endif

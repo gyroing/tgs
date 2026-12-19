@@ -179,56 +179,59 @@ SOIE_AUDIO=none SOIE_DEBUG=2 ./browser/tgs https://example.com 2> ./soie.log
 
 ## 5. Complete Keyboard Shortcuts & Mouse Reference
 
-Shortcuts are cleanly split into **universal standard browser shortcuts** (`Ctrl` / `F`-keys, portable across every terminal) and **safe render/engine toggles** (`Alt+Shift+<Key>` with `F`-key fallbacks).
+Shortcuts are unified in a single command table with **standard browser shortcuts**, **universal TTY-safe fallbacks** (`Ctrl+G <key>` leader + `F1`–`F12`), and **automatic EN/FA/AR/RU keyboard layout normalization** so every command works identically on Linux virtual consoles (`/dev/tty1..6`), SSH, tmux, screen, Termux, macOS, and modern Kitty/CSI-u terminals — even when your OS keyboard is set to Persian, Arabic, or Russian.
 
-### A. Standard Browser Shortcuts
+> **Universal TTY Leader (`Ctrl+G`):** Press `Ctrl+G` followed by a single key to run any command on any terminal (never captured by TTY flow control, Window Managers, or tmux). Press **`F1`** (or `Ctrl+G ?`, or `?` on a page) anytime to open the interactive **Help & Command Palette** (`Up`/`Down` to browse, `Enter` to run).
 
-| Shortcut | Action |
-|---|---|
-| `Ctrl+L` or `F6` | Focus Address Bar (selects current URL) with live **History + Bookmark autocomplete dropdown** (`Up`/`Down` to select, `Enter` to navigate) |
-| `Ctrl+Space` or `F2` | Cycle built-in IME keyboard layout (`EN` / `FA ISIRI-9147` / `AR` / `RU`) in Address Bar, Find Bar, and page text inputs |
-| `Ctrl+T` | Open a new tab (`about:tgs`) |
-| `Alt+Shift+N` | Open a new **Private Tab** (RAM-only private cookie jar, no history saved) |
-| `Ctrl+W` | Close the active tab (saved to closed-tab history stack) |
-| `Ctrl+Shift+T` or `Alt+U` | Reopen the last closed tab (also press `u` inside Tab Switcher; keeps up to 16 closed URLs) |
-| `Ctrl+E` or `F4` or click `[1/N]` | Toggle floating Tab Switcher (`Up`/`Down`/`1..9`/`Enter` switch, `x` close, `u` reopen closed, `+` new tab, `Esc` dismiss) |
-| `Alt+Tab` or `Ctrl+Tab` or `Ctrl+PgDn` | Switch to next tab (syncs URL bar & bookmark button immediately) |
-| `Ctrl+Shift+Tab` or `Ctrl+PgUp` | Switch to previous tab (`Alt+1`..`Alt+9` jump directly to tab) |
-| `Ctrl+B` / `Alt+Left` / `Backspace` / `[<]` | Navigate Back |
-| `Ctrl+N` / `Alt+Right` / `[>]` | Navigate Forward |
-| `Ctrl+R` / `F5` / `[R]` | Reload current page |
-| `Ctrl+F` or `/` | Open Find Bar (`Enter`: next match, `F3` / `Shift+Enter`: previous match, `Esc`: close) |
-| `Ctrl+D` | Toggle Downloads Manager (`Up`/`Down` select, `x` cancel active download, `Esc` close) |
-| `Ctrl+O` | Open Local File using the native TUI File Browser |
-| `Ctrl+S` | Save Page As (serialized HTML) using the native TUI File Browser |
-| `F7` or `Alt+Shift+M` | Open Context Menu at pointer or focused element (same as right-click) |
-| `Alt+Shift+F` | Drop / Upload File Here (fires `dragenter`/`dragover`/`drop` or attaches to `<input type="file">`) |
-| `Alt+Shift+B` or click `[Bookmark it]` / `[Bookmarked]` | Toggle Bookmark for the current page (top-right button updates between `[Bookmark it]` and `[Bookmarked]`) |
-| `Ctrl+K` | Open Bookmarks page (`tgs:bookmarks`) |
-| `Ctrl+H` | Open Browsing History page (`tgs:history`) |
-| `F12` | Open built-in Settings page (`about:settings`) |
-| `Ctrl+C` | Copy selected text to internal clipboard + **system clipboard (OSC 52)** |
-| `Ctrl+X` | Cut selected text from focused input to clipboard + OSC 52 |
-| `Ctrl+V` | Paste from internal clipboard (OS paste also works automatically via **Bracketed Paste**) |
-| `Ctrl+A` | Select all text on the page or in the focused input (`Esc` clears selection) |
-| `Tab` / `Shift+Tab` | Move keyboard focus across links, buttons, inputs, and `<video>`/`<audio>` elements (drawn with a dashed blue `#38BDF8` perimeter ring and auto-scroll) |
-| `Space` / `Enter` | On focused `<video>`/`<audio>`: Play/Pause. On focused link, button, `<summary>`, `role="button"`, or focusable widget: activate. Outside focused elements: `Space` pages down |
-| `Up`/`Down` · `j`/`k` · `PgUp`/`PgDn` · `Home`/`End` · `g`/`G` | Smooth page scrolling |
-| `+` (or `=`) / `-` / `0` | Zoom in / Zoom out (with true layout reflow) / Reset zoom & font scale to `100%` |
-| `[` / `]` | Decrease / Increase font size with **true layout reflow** (adjusts `OCT-TTF` font scale, or zoom in `NATIVE` mode) |
-| `Esc` | Dismiss overlays / leave URL or Find bar / clear selection / dispatch `Escape` to page modals & dialogs before blurring focus |
-| `Ctrl+Q` or `q` (outside inputs) | Quit cleanly and restore terminal state |
+### A. Standard Browser Shortcuts + Universal TTY Fallbacks
 
-### B. Safe Engine & Render Toggles (`Alt+Shift+<Key>` + `F`-key fallbacks)
+| Standard Shortcut | Universal TTY Key | Action |
+|---|---|---|
+| `F1` or `?` (outside inputs) | `Ctrl+G ?` | Open interactive **Help & Command Palette** (`Enter` runs selected command) |
+| `Ctrl+L` or `F6` | `Ctrl+G l` | Focus Address Bar (selects current URL) with live **History + Bookmark autocomplete dropdown** (`Up`/`Down` to select, `Enter` to navigate) |
+| `Ctrl+Space` or `F2` | `Ctrl+G i` | Cycle built-in IME keyboard layout (`EN` / `FA ISIRI-9147` / `AR` / `RU`) synchronized across Address Bar, Find Bar, and page text inputs |
+| `Ctrl+T` | `Ctrl+G t` | Open a new tab (`about:tgs`) |
+| `Alt+Shift+N` | `Ctrl+G p` | Open a new **Private Tab** (RAM-only private cookie jar, no history saved) |
+| `Ctrl+W` | `Ctrl+G w` | Close the active tab (saved to closed-tab history stack) |
+| `Ctrl+Shift+T` or `Alt+U` | `Ctrl+G u` | Reopen the last closed tab (also press `u` inside Tab Switcher; keeps up to 16 closed URLs) |
+| `Ctrl+E` or `F4` or click `[1/N]` | `Ctrl+G e` | Toggle floating Tab Switcher (`Up`/`Down`/`1..9`/`Enter` switch, `x` close, `u` reopen closed, `+` new tab, `Esc` dismiss) |
+| `Alt+Tab` or `Ctrl+Tab` or `Ctrl+PgDn` | `Ctrl+G ]` | Switch to next tab (syncs URL bar & bookmark button immediately) |
+| `Ctrl+Shift+Tab` or `Ctrl+PgUp` | `Ctrl+G [` | Switch to previous tab (`Alt+1..9` or `Ctrl+G 1..9` jump directly to tab) |
+| `Ctrl+B` / `Alt+Left` / `Backspace` / `[<]` | `Ctrl+G b` | Navigate Back |
+| `Ctrl+N` / `Alt+Right` / `[>]` | `Ctrl+G n` | Navigate Forward |
+| `Ctrl+R` / `F5` / `[R]` | `Ctrl+G r` | Reload current page |
+| `Ctrl+F` or `/` | `Ctrl+G f` | Open Find Bar (`Enter`: next match, `F3` / `Shift+Enter`: previous match, `Esc`: close) |
+| `Ctrl+D` | `Ctrl+G d` | Toggle Downloads Manager (`Up`/`Down` select, `x` cancel active download, `Esc` close) |
+| `Ctrl+O` | `Ctrl+G o` | Open Local File using the native TUI File Browser |
+| `Ctrl+S` | `Ctrl+G a` | Save Page As (serialized HTML) using the native TUI File Browser |
+| `F7` or `Alt+Shift+M` | `Ctrl+G x` | Open Context Menu at pointer or focused element (same as right-click) |
+| `Alt+Shift+F` | `Ctrl+G v` | Drop / Upload File Here (fires `dragenter`/`dragover`/`drop` or attaches to `<input type="file">`) |
+| `Alt+Shift+B` or click `[Bookmark it]` / `[Bookmarked]` | `Ctrl+G m` | Toggle Bookmark for the current page (top-right button updates between `[Bookmark it]` and `[Bookmarked]`) |
+| `Ctrl+K` | `Ctrl+G k` | Open Bookmarks page (`tgs:bookmarks`) |
+| `Alt+H` or `Ctrl+H`* | `Ctrl+G h` | Open Browsing History page (`tgs:history`) *(*in legacy TTYs where `Ctrl+H` sends Backspace, use `Alt+H` or `Ctrl+G h`)* |
+| `F12` | `Ctrl+G s` | Open built-in Settings page (`about:settings`) |
+| `Ctrl+C` | — | Copy selected text to internal clipboard + **system clipboard (OSC 52)** |
+| `Ctrl+X` | — | Cut selected text from focused input to clipboard + OSC 52 |
+| `Ctrl+V` | — | Paste from internal clipboard (OS paste also works automatically via **Bracketed Paste**) |
+| `Ctrl+A` | — | Select all text on the page or in the focused input (`Esc` clears selection) |
+| `Tab` / `Shift+Tab` | — | Move keyboard focus across links, buttons, inputs, and `<video>`/`<audio>` elements (drawn with a dashed blue `#38BDF8` perimeter ring and auto-scroll) |
+| `Space` / `Enter` | — | On focused `<video>`/`<audio>`: Play/Pause. On focused link, button, `<summary>`, `role="button"`, or focusable widget: activate. Outside focused elements: `Space` pages down |
+| `Up`/`Down` · `j`/`k` · `PgUp`/`PgDn` · `Home`/`End` · `g`/`G` | — | Smooth page scrolling (also works with FA/AR/RU physical keys) |
+| `+` (or `=`) / `-` / `0` | — | Zoom in / Zoom out (with true layout reflow) / Reset zoom & font scale to `100%` |
+| `[` / `]` | — | Decrease / Increase font size with **true layout reflow** (adjusts `OCT-TTF` font scale, or zoom in `NATIVE` mode) |
+| `Esc` | — | Dismiss overlays / cancel `Ctrl+G` leader / leave URL or Find bar / clear selection / dispatch `Escape` to page modals & dialogs before blurring focus |
+| `Ctrl+Q` or `q` (outside inputs) | `Ctrl+G q` | Quit cleanly and restore terminal state |
 
-| Shortcut | Action |
-|---|---|
-| `Alt+Shift+T` or `F9` | Toggle text rendering mode (`NATIVE` <-> `OCT-TTF`) with full reflow |
-| `Alt+Shift+R` or `F8` | Cycle Octant image pipeline (`rgb2-fast-24c`, `256c`, `fs-err-16c`, `1bit`, `lab-km-24c`, ...) |
-| `Alt+Shift+U` | Cycle User-Agent (`mobile` -> `auto` -> `desktop` -> `soie`) and reload |
-| `Alt+Shift+D` | Toggle Dark / Light theme (`prefers-color-scheme`) across all tabs |
-| `Alt+Shift+P` | Toggle terminal pinch resize mode (`Pinch-Zoom` <-> `Lock-Width HiDPI`) |
-| `Alt+Shift+S` or `F10` | Toggle manual Arabic/Persian shaping for legacy terminals without native BiDi |
+### B. Safe Engine & Render Toggles (`Alt+Shift+<Key>` + `F`-key + `Ctrl+G` fallbacks)
+
+| Standard Shortcut | Universal TTY Key | Action |
+|---|---|---|
+| `Alt+Shift+T` or `F9` | `Ctrl+G T` (or `Ctrl+G y`) | Toggle text rendering mode (`NATIVE` <-> `OCT-TTF`) with full reflow |
+| `Alt+Shift+R` or `F8` | `Ctrl+G R` (or `Ctrl+G c`) | Cycle Octant image pipeline (`rgb2-fast-24c`, `256c`, `fs-err-16c`, `1bit`, `lab-km-24c`, ...) |
+| `Alt+Shift+U` | `Ctrl+G U` | Cycle User-Agent (`mobile` -> `auto` -> `desktop` -> `soie`) and reload |
+| `Alt+Shift+D` | `Ctrl+G D` | Toggle Dark / Light theme (`prefers-color-scheme`) across all tabs |
+| `Alt+Shift+P` | `Ctrl+G P` | Toggle terminal pinch resize mode (`Pinch-Zoom` <-> `Lock-Width HiDPI`) |
+| `Alt+Shift+S` or `F10` | `Ctrl+G S` | Toggle manual Arabic/Persian shaping for legacy terminals without native BiDi |
 
 ### C. Mouse & Touch Controls
 
@@ -272,10 +275,11 @@ TGS includes a lightweight, native-font English TUI modal file browser (`browser
 ## 6. Built-In Pages, Status Badge & Data Files
 
 ### Built-In URLs
-* `about:tgs` — Redesigned TGS start page with search box, quick links (`Bookmarks`, `History`, `Settings`), shortcuts card, and auto dark/light theme (`about:soie` is kept as a compatible alias).
-* `about:settings` (`F12`) — Persistent preferences (home page, search engine, scripts toggle, cookie policy, color scheme, default zoom, content blocking, download folder).
-* `tgs:bookmarks` (`Ctrl+K`) — Manage saved bookmarks with one-click delete (`[x]`).
-* `tgs:history` (`Ctrl+H`) — Last 200 visited URLs with one-click `[Clear]`.
+* `about:tgs` — Redesigned TGS start page with search box, quick links (`Bookmarks`, `History`, `Settings`, `Help`), shortcuts card, and auto dark/light theme (`about:soie` is kept as a compatible alias).
+* `about:settings` (`F12` / `Ctrl+G s`) — Persistent preferences (home page, search engine, proxy/no-proxy, scripts toggle, cookie policy, color scheme, default zoom, content blocking, download folder).
+* `about:help` / `tgs:help` (`F1` / `Ctrl+G ?`) — Complete shortcuts & TTY leader reference page (plus interactive `F1` Command Palette overlay).
+* `tgs:bookmarks` (`Ctrl+K` / `Ctrl+G k`) — Manage saved bookmarks with one-click delete (`[x]`).
+* `tgs:history` (`Alt+H` / `Ctrl+G h`) — Last 200 visited URLs with one-click `[Clear]`.
 * `about:auth` — Automatic HTTP Basic Auth login form.
 * `about:blank` — Blank page.
 

@@ -170,7 +170,7 @@ TGS preserves the core `soie` HTML/CSS engine while extending the shell, QuickJS
 | **Browser UX & Settings** | Minimal Chrome, Startup Settings & GTK-free Dark Mode | GUI/GTK detection | 1-row top chrome + compact bottom status pill (`M 100% NAT 24c`), autoloads `~/.config/soie/settings` (`F12` / `about:settings`), `SOIE_DARK` & live toggle (`Alt+Shift+D`) |
 | **Browser UX & Settings** | Smart hit-testing & keyboard navigation | Basic pointer click | `hit_smart()` click tolerance, `<label>`/overlay input focus fallback, and `Tab`/`Shift+Tab` focus ring |
 | **Browser UX & Settings** | Terminal mouse, clipboard & context menu | GUI toolkit | Hover URL/cursor, drag/2x/3x-click selection highlight, OSC 52 copy, Bracketed Paste, right-click/`F7` menu |
-| **Network & Compatibility** | Pure-C99 HTTP/2 (`h2`) multiplexed client | HTTP/1.1 only | Zero-extra-dependency RFC 9113 + RFC 7541 HPACK/Huffman multiplexed HTTP/2 over GnuTLS ALPN (`SOIE_NO_H2=1` to force HTTP/1.1) |
+| **Network & Compatibility** | Pure-C99 HTTP/2 (`h2`) multiplexed client & DNS TTL cache | HTTP/1.1 only; no DNS cache | Zero-extra-dependency RFC 9113 + RFC 7541 HPACK/Huffman multiplexed HTTP/2 over GnuTLS ALPN (`SOIE_NO_H2=1` to force HTTP/1.1), single-flight per-origin handshake coalescing, `TCP_NODELAY`, and in-process 60s DNS TTL cache |
 | **Network & Compatibility** | GnuTLS TLS Session Resumption & optional `zstd` | Full handshake every reconnect; gzip/br only | Per-host TLS 1.3 post-handshake & TLS 1.2 session ticket cache (isolated from private tabs; `SOIE_NO_TLS_RESUME=1` to disable) + auto-detected `Content-Encoding: zstd` (`libzstd`) |
 | **Network & Compatibility** | Native Proxy (SOCKS5 & HTTP CONNECT) | Not supported | Pure-C99 SOCKS5 (RFC 1928/1929, remote DNS `socks5h://`, auth) & HTTP CONNECT/forward proxy for HTTP/1.1, HTTP/2, and WebSockets (`ALL_PROXY`, `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`, `--proxy`, `about:settings`) |
 | **Network & Compatibility** | Dynamic User-Agent switching (`--ua` / `Alt+Shift+U`) | Static `Soie/0.2` | `mobile` (default), `auto` (desktop, mobile if `<300px`, `Soie/0.2` on YouTube), `desktop`, `mobile-strict`, `soie`, or custom string |
@@ -218,13 +218,16 @@ pulseaudio --start 2>/dev/null || true
 
 ## Essential Shortcuts
 
-| Category | Shortcuts |
-|---|---|
-| **Navigation & Tabs** | `Ctrl+L` / `F6` Address Bar (+ Autocomplete) · `Ctrl+T` New Tab · `Alt+Shift+N` Private Tab · `Ctrl+W` Close Tab · `Ctrl+Shift+T` / `Alt+U` Reopen Closed Tab · `Alt+Tab` / `Ctrl+Tab` Next Tab · `Alt+1..9` Jump Tab · `Ctrl+E` / `F4` / `[1/N]` Tab Switcher · `Ctrl+B`/`Ctrl+N` Back/Forward · `Ctrl+R`/`F5` Reload |
-| **Files, Upload & Save** | `Ctrl+O` Open Local File · `Ctrl+S` Save Page As (File Browser) · `Alt+Shift+F` Drop / Upload File Here · `F7` / `Alt+Shift+M` / Right-Click Context Menu (Save Link/Image, Drop File) |
-| **Tools & Clipboard** | `Ctrl+F` / `/` Find · `Ctrl+D` Downloads · `Ctrl+K` Bookmarks · `Alt+Shift+B` / `[Bookmark it]` Toggle Bookmark · `Ctrl+H` History · `F12` Settings · `Ctrl+C`/`X`/`V`/`A` Copy (OSC 52)/Cut/Paste/Select All · `Ctrl+Space`/`F2` IME (`EN/FA/AR/RU`) |
-| **Focus & Zoom** | `Tab` / `Shift+Tab` Focus Link/Input/Video (`Space`/`Enter` Click/Play/Browse) · `+`/`-`/`0` Zoom (Reflow) · `[`/`]` Font Scale (Reflow) · `Ctrl+Q` / `q` Quit |
-| **Render Toggles (Safe)** | `Alt+Shift+T` / `F9` `NATIVE`↔`OCT-TTF` · `Alt+Shift+R` / `F8` Image Spec · `Alt+Shift+U` Cycle User-Agent · `Alt+Shift+D` Dark/Light · `Alt+Shift+P` Pinch Mode · `Alt+Shift+S` / `F10` Dumb-TTY Shaping |
+> **100% Universal (Linux TTY, SSH, tmux, Termux & EN/FA/AR/RU layouts):** Press **`F1`** (or `?`) anytime for the interactive **Help & Command Palette**, or use the **`Ctrl+G <key>`** universal TTY leader (never captured by Window Managers, tmux, or legacy TTYs). All page/leader/overlay shortcuts automatically recognize Persian, Arabic, and Russian keyboard layouts.
+
+| Category | Standard Shortcuts | Universal TTY (`Ctrl+G`) |
+|---|---|---|
+| **Help & Palette** | `F1` / `?` Interactive Help & Command Palette (`about:help`) | `Ctrl+G ?` |
+| **Navigation & Tabs** | `Ctrl+L` / `F6` Address Bar · `Ctrl+T` New Tab · `Alt+Shift+N` Private · `Ctrl+W` Close · `Ctrl+Shift+T` / `Alt+U` Reopen · `Ctrl+Tab` / `Alt+Tab` Next · `Alt+1..9` Jump · `Ctrl+E` / `F4` Tabs · `Ctrl+B`/`Ctrl+N` Back/Fwd · `Ctrl+R`/`F5` Reload | `Ctrl+G` + `l`/`t`/`p`/`w`/`u`/`]`/`[`/`1..9`/`e`/`b`/`n`/`r` |
+| **Files, Upload & Save** | `Ctrl+O` Open File · `Ctrl+S` Save Page As · `Alt+Shift+F` Drop / Upload File · `F7` / `Alt+Shift+M` / Right-Click Context Menu | `Ctrl+G` + `o`/`a`/`v`/`x` |
+| **Tools & Clipboard** | `Ctrl+F` / `/` Find · `Ctrl+D` Downloads · `Ctrl+K` Bookmarks · `Alt+Shift+B` Toggle Bookmark · `Alt+H` / `Ctrl+H`* History · `F12` Settings · `Ctrl+C`/`X`/`V`/`A` Clipboard · `Ctrl+Space`/`F2` IME (`EN/FA/AR/RU`) | `Ctrl+G` + `f`/`d`/`k`/`m`/`h`/`s`/`i` |
+| **Focus & Zoom** | `Tab` / `Shift+Tab` Focus (`Space`/`Enter` Activate) · `+`/`-`/`0` Zoom · `[`/`]` Font Scale · `Ctrl+Q` / `q` Quit | `Ctrl+G q` (Quit) |
+| **Render Toggles** | `Alt+Shift+T` / `F9` `NATIVE`↔`OCT-TTF` · `Alt+Shift+R` / `F8` Image Spec · `Alt+Shift+U` User-Agent · `Alt+Shift+D` Dark/Light · `Alt+Shift+P` Pinch Mode · `Alt+Shift+S` / `F10` Dumb-TTY Shaping | `Ctrl+G` + `T`/`R`/`U`/`D`/`P`/`S` |
 
 ---
 

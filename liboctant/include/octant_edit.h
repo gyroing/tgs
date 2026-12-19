@@ -23,6 +23,10 @@ const char *oct_ed_layout_name(OctEdLayout l);
 bool        oct_ed_layout_is_rtl(OctEdLayout l);
 OctEdLayout oct_ed_parse_layout(const char *s);
 int         oct_ed_map_ascii_to_layout(OctEdLayout layout, unsigned char ch, char out[16]);
+/* Inverse layout map: normalize a Persian (ISIRI-9147), Arabic (101), or
+ * Russian (JCUKEN) Unicode codepoint back to its physical QWERTY ASCII key
+ * (returns 0 if unmapped). Used so keyboard shortcuts work under any OS layout. */
+unsigned char oct_ed_cp_to_latin_key(uint32_t cp);
 
 /* ---------------------------------------------------------------------------
  * POSIX Raw Terminal & Input Event Decoder (CSI-u, Bracketed Paste, SGR Mouse)
@@ -72,6 +76,9 @@ void     oct_ed_term_get_size(size_t *out_cols, size_t *out_rows);
 bool     oct_ed_term_consume_winch(void);
 void     oct_ed_parse_escape_seq(const char *seq, size_t len, OctEdKey *out_key);
 OctEdKey oct_ed_read_key(int wait_ms);
+/* Extract normalized ASCII key from an OCT_KEY_UTF8 / ALT_CHAR / CTRL_CHAR event
+ * (returns 0 if not a printable/mapped character). */
+unsigned char oct_ed_key_latin_char(const OctEdKey *k);
 void     oct_ed_osc52_copy(const char *utf8, size_t len);
 
 /* ---------------------------------------------------------------------------

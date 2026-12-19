@@ -840,7 +840,8 @@ static int h2_tls_read_exact(struct h2_session *s, uint8_t *buf, size_t n,
 			}
 		}
 		k = gnutls_record_recv(s->tls, buf + got, n - got);
-		if (k == GNUTLS_E_AGAIN || k == GNUTLS_E_INTERRUPTED)
+		if (k == GNUTLS_E_AGAIN || k == GNUTLS_E_INTERRUPTED ||
+		    (k < 0 && !gnutls_error_is_fatal((int)k)))
 			continue;
 		if (k <= 0)
 			return -1;
@@ -1471,7 +1472,8 @@ static struct h2_session *h2_session_create(const char *key, int fd,
 	pthread_mutex_init(&s->write_lock, NULL);
 	hpack_init(&s->dec_hpack, 4096);
 
-	/* Send HTTP/2 client connection preface + initial SETTINGS + conn WINDOW_UPDATE */
+	/* Coalesce HTTP/2 client preface + initial SETTINGS + conn WINDOW_UPDATE
+	 * into a single TLS record write to save syscalls and round-trip overhead. */
 	settings[0] = 0; settings[1] = H2_SET_ENABLE_PUSH;
 	put_u32(settings + 2, 0);
 	settings[6] = 0; settings[7] = H2_SET_INITIAL_WINDOW_SIZE;
@@ -1482,16 +1484,36 @@ static struct h2_session *h2_session_create(const char *key, int fd,
 	put_u32(settings + 20, 100);
 	put_u32(wu, H2_LOCAL_WINDOW - H2_DEFAULT_WINDOW);
 
-	pthread_mutex_lock(&s->write_lock);
-	if (h2_tls_write_all(s, H2_PREFACE, H2_PREFACE_LEN) < 0 ||
-	    h2_send_frame_locked(s, H2_SETTINGS, 0, 0, settings, 24) < 0 ||
-	    h2_send_frame_locked(s, H2_WINDOW_UPDATE, 0, 0, wu, 4) < 0) {
+	{
+		uint8_t init_pkt[H2_PREFACE_LEN + 9 + 24 + 9 + 4];
+		size_t pos = 0;
+
+		memcpy(init_pkt + pos, H2_PREFACE, H2_PREFACE_LEN);
+		pos += H2_PREFACE_LEN;
+		put_u24(init_pkt + pos, 24);
+		init_pkt[pos + 3] = H2_SETTINGS;
+		init_pkt[pos + 4] = 0;
+		put_u32(init_pkt + pos + 5, 0);
+		pos += 9;
+		memcpy(init_pkt + pos, settings, 24);
+		pos += 24;
+		put_u24(init_pkt + pos, 4);
+		init_pkt[pos + 3] = H2_WINDOW_UPDATE;
+		init_pkt[pos + 4] = 0;
+		put_u32(init_pkt + pos + 5, 0);
+		pos += 9;
+		memcpy(init_pkt + pos, wu, 4);
+		pos += 4;
+
+		pthread_mutex_lock(&s->write_lock);
+		if (h2_tls_write_all(s, init_pkt, pos) < 0) {
+			pthread_mutex_unlock(&s->write_lock);
+			s->refcount = 1;
+			h2_session_unref(s);
+			return NULL;
+		}
 		pthread_mutex_unlock(&s->write_lock);
-		s->refcount = 1;
-		h2_session_unref(s);
-		return NULL;
 	}
-	pthread_mutex_unlock(&s->write_lock);
 
 	pthread_attr_init(&attr);
 	pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);

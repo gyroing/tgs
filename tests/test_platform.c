@@ -983,6 +983,12 @@ int main(void)
 			fprintf(stderr, "net_tls_resume_selftest() returned %d\n", trc);
 		CHECK(trc == 0);
 	}
+	{
+		int drc = net_dns_cache_selftest();
+		if (drc != 0)
+			fprintf(stderr, "net_dns_cache_selftest() returned %d\n", drc);
+		CHECK(drc == 0);
+	}
 	test_proxy_support();
 	CHECK(soie_ext_load("./ext/script.so") == 0);
 	test_storage_event_sync();
@@ -996,6 +1002,6 @@ int main(void)
 		fprintf(stderr, "test_platform: %d failure(s)\n", failures);
 		return 1;
 	}
-	printf("test_platform: all checks passed (HTTP/2+HPACK, TLS Resume, Proxy SOCKS5/HTTP CONNECT, StorageEvent, Intl/Persian, ServiceWorker)\n");
+	printf("test_platform: all checks passed (HTTP/2+HPACK, TLS Resume, DNS Cache, Proxy SOCKS5/HTTP CONNECT, StorageEvent, Intl/Persian, ServiceWorker)\n");
 	return 0;
 }

@@ -205,6 +205,7 @@ void term_renderer_free(TermRenderer *tr) {
 	tr->rgba_cap = 0;
 #ifndef OCTANT_NO_TTF
 	oct_canvas_free(&tr->txt_canvas);
+	oct_canvas_free(&tr->span_tmp_canvas);
 	oct_ttf_font_free(&tr->override_font);
 	for (size_t i = 0; i < tr->font_cache_count; i++) {
 		free(tr->font_cache[i].path);
@@ -896,8 +897,12 @@ static void overlay_octant_ttf_spans(
 	static const uint8_t ZERO_RGB[3] = {0, 0, 0};
 	oct_canvas_clear(&tr->txt_canvas, ZERO_RGB, ZERO_RGB);
 
-	OctantCanvas span_tmp;
-	bool has_span_tmp = (oct_canvas_init(&span_tmp, cols, rows) == 0);
+	if (tr->span_tmp_canvas.cols != cols || tr->span_tmp_canvas.rows != rows) {
+		oct_canvas_free(&tr->span_tmp_canvas);
+		(void)oct_canvas_init(&tr->span_tmp_canvas, cols, rows);
+	}
+	OctantCanvas *span_tmp = &tr->span_tmp_canvas;
+	bool has_span_tmp = (span_tmp->bits != NULL && span_tmp->cols == cols && span_tmp->rows == rows);
 
 	double sx = (double)tr->txt_canvas.px_w / (double)tr->buf_w;
 	double sy = (double)tr->txt_canvas.px_h / (double)tr->buf_h;
@@ -1003,22 +1008,22 @@ static void overlay_octant_ttf_spans(
 	int by0 = (int)floor(oy) - 2;
 	int by1 = (int)ceil(oy + (double)fsz * 1.45) + 8;
 	if (by0 < 0) by0 = 0;
-	if (by1 > (int)span_tmp.px_h) by1 = (int)span_tmp.px_h;
+	if (by1 > (int)span_tmp->px_h) by1 = (int)span_tmp->px_h;
 
 	int bx0 = (int)floor(ox) - fsz;
 	int bx1 = (int)ceil(ox + est_w) + fsz;
 	if (bx0 < 0) bx0 = 0;
-	if (bx1 > (int)span_tmp.px_w) bx1 = (int)span_tmp.px_w;
+	if (bx1 > (int)span_tmp->px_w) bx1 = (int)span_tmp->px_w;
 
 	if (by1 > by0 && bx1 > bx0) {
 	size_t span_bw = (size_t)(bx1 - bx0);
 	for (int py = by0; py < by1; py++) {
-	memset(span_tmp.bits + (size_t)py * span_tmp.px_w + (size_t)bx0,
+	memset(span_tmp->bits + (size_t)py * span_tmp->px_w + (size_t)bx0,
 	       0, span_bw);
 	}
 	}
 	oct_draw_single_line_on_octant(
-	&span_tmp, font, sp->utf8, ox, oy, fsz,
+	span_tmp, font, sp->utf8, ox, oy, fsz,
 	bold, italic, uline, strike, fg_blend, NULL
 	);
 	int scx0 = cx0 > bx0 ? cx0 : bx0;
@@ -1026,9 +1031,9 @@ static void overlay_octant_ttf_spans(
 	int py0 = by0 > cy0 ? by0 : cy0;
 	int py1 = by1 < cy1 ? by1 : cy1;
 	for (int py = py0; py < py1; py++) {
-	size_t row_off = (size_t)py * span_tmp.px_w;
+	size_t row_off = (size_t)py * span_tmp->px_w;
 	for (int px = scx0; px < scx1; px++) {
-	if (span_tmp.bits[row_off + (size_t)px]) {
+	if (span_tmp->bits[row_off + (size_t)px]) {
 	oct_canvas_set_pixel(&tr->txt_canvas, px, py, fg_blend);
 	}
 	}
@@ -1041,9 +1046,6 @@ static void overlay_octant_ttf_spans(
 	}
 	any_drawn = true;
 	}
-
-	if (has_span_tmp)
-	oct_canvas_free(&span_tmp);
 
 	if (any_in_rect && !any_drawn && tr->spans.count > 0) {
 	overlay_native_spans(tr, grid, dst_col, dst_row, cols, rows, lim_c0, lim_r0, lim_c1, lim_r1);

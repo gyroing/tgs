@@ -26,6 +26,7 @@
 #include <sys/stat.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #ifndef SOIE_NO_TLS
 #include <gnutls/gnutls.h>
 #include <gnutls/x509.h>
@@ -334,13 +335,196 @@ static int level_max(int flags)
 		flags & SOIE_REQ_NO_LOOPBACK ? NET_LAN : NET_LOOPBACK;
 }
 
+/*
+ * In-process thread-safe DNS TTL cache.
+ * Stores up to DNS_ADDR_MAX resolved socket addresses per (host, port) for
+ * DNS_CACHE_TTL seconds. Private-network guard checks (address_level() <= max)
+ * are always evaluated per dial, and a failed dial against cached entries
+ * evicts the entry and retries once via fresh getaddrinfo().
+ */
+#define DNS_CACHE_MAX  64
+#define DNS_CACHE_TTL  60
+#define DNS_ADDR_MAX   8
+
+struct dns_addr {
+	struct sockaddr_storage sa;
+	socklen_t len;
+	int family;
+	int socktype;
+	int protocol;
+};
+
+struct dns_entry {
+	char key[300];
+	struct dns_addr addrs[DNS_ADDR_MAX];
+	int naddrs;
+	time_t saved;
+};
+
+static struct dns_entry dns_cache[DNS_CACHE_MAX];
+static int n_dns_cache;
+static pthread_mutex_t dns_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void dns_key_fmt(const char *host, const char *port, char *out, size_t sz)
+{
+	size_t i;
+
+	snprintf(out, sz, "%s:%s", host ? host : "", port ? port : "");
+	for (i = 0; out[i]; i++)
+		out[i] = (char)tolower((unsigned char)out[i]);
+}
+
+void net_dns_cache_clear(void)
+{
+	pthread_mutex_lock(&dns_lock);
+	n_dns_cache = 0;
+	pthread_mutex_unlock(&dns_lock);
+}
+
+static int dns_cache_get(const char *key, struct dns_addr *out, int max_out)
+{
+	time_t now = time(NULL);
+	int i, n = 0;
+
+	pthread_mutex_lock(&dns_lock);
+	for (i = n_dns_cache - 1; i >= 0; i--) {
+		if (now - dns_cache[i].saved > DNS_CACHE_TTL) {
+			dns_cache[i] = dns_cache[--n_dns_cache];
+			continue;
+		}
+		if (!strcmp(dns_cache[i].key, key)) {
+			n = dns_cache[i].naddrs;
+			if (n > max_out)
+				n = max_out;
+			memcpy(out, dns_cache[i].addrs, (size_t)n * sizeof(*out));
+			break;
+		}
+	}
+	pthread_mutex_unlock(&dns_lock);
+	return n;
+}
+
+static void dns_cache_put(const char *key, const struct dns_addr *addrs, int naddrs)
+{
+	time_t now = time(NULL);
+	int i, slot = -1;
+
+	if (!key || !*key || naddrs <= 0)
+		return;
+	if (naddrs > DNS_ADDR_MAX)
+		naddrs = DNS_ADDR_MAX;
+	pthread_mutex_lock(&dns_lock);
+	for (i = 0; i < n_dns_cache; i++) {
+		if (!strcmp(dns_cache[i].key, key)) {
+			slot = i;
+			break;
+		}
+	}
+	if (slot < 0) {
+		if (n_dns_cache < DNS_CACHE_MAX) {
+			slot = n_dns_cache++;
+		} else {
+			slot = 0;
+			for (i = 1; i < n_dns_cache; i++)
+				if (dns_cache[i].saved < dns_cache[slot].saved)
+					slot = i;
+		}
+	}
+	snprintf(dns_cache[slot].key, sizeof(dns_cache[slot].key), "%s", key);
+	memcpy(dns_cache[slot].addrs, addrs, (size_t)naddrs * sizeof(*addrs));
+	dns_cache[slot].naddrs = naddrs;
+	dns_cache[slot].saved = now;
+	pthread_mutex_unlock(&dns_lock);
+}
+
+static void dns_cache_drop(const char *key)
+{
+	int i;
+
+	pthread_mutex_lock(&dns_lock);
+	for (i = 0; i < n_dns_cache; i++) {
+		if (!strcmp(dns_cache[i].key, key)) {
+			dns_cache[i] = dns_cache[--n_dns_cache];
+			break;
+		}
+	}
+	pthread_mutex_unlock(&dns_lock);
+}
+
+static int dial_addrs(const struct dns_addr *addrs, int naddrs, int max,
+	int *level, int *refused_out, int *tried_out)
+{
+	int i, fd = -1, refused = 0, tried = 0;
+
+	for (i = 0; i < naddrs; i++) {
+		const struct dns_addr *a = &addrs[i];
+		struct pollfd p;
+		int flags, soerr = 0, l = address_level((const struct sockaddr *)&a->sa);
+		socklen_t len = sizeof(soerr);
+
+		if (l > max) {
+			refused = 1;
+			continue;
+		}
+		tried = 1;
+		fd = socket(a->family, a->socktype, a->protocol);
+		if (fd < 0)
+			continue;
+		flags = fcntl(fd, F_GETFL);
+		fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+		if (connect(fd, (const struct sockaddr *)&a->sa, a->len) &&
+		    errno != EINPROGRESS) {
+			close(fd);
+			fd = -1;
+			continue;
+		}
+		p.fd = fd;
+		p.events = POLLOUT;
+		if (poll(&p, 1, (i + 1 < naddrs) ? NEXT_MS : TIMEOUT_MS) == 1 &&
+		    !getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &len) &&
+		    !soerr) {
+			int one = 1;
+			fcntl(fd, F_SETFL, flags);
+			setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+			*level = l;
+			break;
+		}
+		close(fd);
+		fd = -1;
+	}
+	*refused_out = refused;
+	*tried_out = tried;
+	return fd;
+}
+
 /* Connect with a timeout, to an address no more private than max; the
  * level of the one connected to in *level. */
 static int dial(const char *host, const char *port, int max, int *level,
 	struct response *r)
 {
 	struct addrinfo hints, *res, *a;
-	int fd = -1, err, refused = 0, tried = 0;
+	struct dns_addr addrs[DNS_ADDR_MAX];
+	char dkey[300];
+	int fd = -1, err, refused = 0, tried = 0, naddrs = 0;
+
+	dns_key_fmt(host, port, dkey, sizeof(dkey));
+	naddrs = dns_cache_get(dkey, addrs, DNS_ADDR_MAX);
+	if (naddrs > 0) {
+		fd = dial_addrs(addrs, naddrs, max, level, &refused, &tried);
+		if (fd >= 0) {
+			debug(2, "dns: cache hit for %s", dkey);
+			return fd;
+		}
+		if (refused && !tried) {
+			debug(1, "private network guard: %s refused", host);
+			set_error(r, max == NET_PUBLIC ?
+				N_("a public page may not reach the local network") :
+				N_("a local network page may not reach this machine"));
+			return -1;
+		}
+		/* Cached address failed to connect; drop and re-resolve once */
+		dns_cache_drop(dkey);
+	}
 
 	memset(&hints, 0, sizeof(hints));
 	hints.ai_family = AF_UNSPEC;
@@ -349,44 +533,23 @@ static int dial(const char *host, const char *port, int max, int *level,
 		set_error(r, gai_strerror(err));
 		return -1;
 	}
-	for (a = res; a; a = a->ai_next) {
-		struct pollfd p;
-		int flags, soerr = 0, l = address_level(a->ai_addr);
-		socklen_t len = sizeof(soerr);
-
-		/* checked here, on the address itself: a name that said
-		 * public a minute ago may say 127.0.0.1 now */
-		if (l > max) {
-			refused = 1;
+	naddrs = 0;
+	for (a = res; a && naddrs < DNS_ADDR_MAX; a = a->ai_next) {
+		if (a->ai_addrlen > sizeof(addrs[0].sa))
 			continue;
-		}
-		tried = 1;
-		fd = socket(a->ai_family, a->ai_socktype, a->ai_protocol);
-		if (fd < 0)
-			continue;
-		flags = fcntl(fd, F_GETFL);
-		fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-		if (connect(fd, a->ai_addr, a->ai_addrlen) && errno !=
-		    EINPROGRESS) {
-			close(fd);
-			fd = -1;
-			continue;
-		}
-		p.fd = fd;
-		p.events = POLLOUT;
-		/* an address that does not answer (an IPv6 route that goes
-		 * nowhere): the next one after a few seconds, not 20 */
-		if (poll(&p, 1, a->ai_next ? NEXT_MS : TIMEOUT_MS) == 1 &&
-		    !getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &len) &&
-		    !soerr) {
-			fcntl(fd, F_SETFL, flags);
-			*level = l;
-			break;
-		}
-		close(fd);
-		fd = -1;
+		memset(&addrs[naddrs], 0, sizeof(addrs[naddrs]));
+		memcpy(&addrs[naddrs].sa, a->ai_addr, a->ai_addrlen);
+		addrs[naddrs].len = a->ai_addrlen;
+		addrs[naddrs].family = a->ai_family;
+		addrs[naddrs].socktype = a->ai_socktype;
+		addrs[naddrs].protocol = a->ai_protocol;
+		naddrs++;
 	}
 	freeaddrinfo(res);
+	if (naddrs > 0) {
+		dns_cache_put(dkey, addrs, naddrs);
+		fd = dial_addrs(addrs, naddrs, max, level, &refused, &tried);
+	}
 	if (fd < 0 && refused && !tried) {
 		debug(1, "private network guard: %s refused", host);
 		set_error(r, max == NET_PUBLIC ?
@@ -396,6 +559,51 @@ static int dial(const char *host, const char *port, int max, int *level,
 		set_error(r, N_("could not connect"));
 	}
 	return fd;
+}
+
+int net_dns_cache_selftest(void)
+{
+	struct dns_addr in, out[DNS_ADDR_MAX];
+	struct sockaddr_in *sin;
+	int n;
+
+	net_dns_cache_clear();
+	memset(&in, 0, sizeof(in));
+	sin = (struct sockaddr_in *)&in.sa;
+	sin->sin_family = AF_INET;
+	sin->sin_port = htons(443);
+	inet_pton(AF_INET, "93.184.216.34", &sin->sin_addr);
+	in.len = sizeof(*sin);
+	in.family = AF_INET;
+	in.socktype = SOCK_STREAM;
+	in.protocol = IPPROTO_TCP;
+
+	dns_cache_put("example.com:443", &in, 1);
+	n = dns_cache_get("example.com:443", out, DNS_ADDR_MAX);
+	if (n != 1 || out[0].family != AF_INET ||
+	    address_level((const struct sockaddr *)&out[0].sa) != NET_PUBLIC) {
+		net_dns_cache_clear();
+		return -1;
+	}
+	/* Verify loopback cached entry still gets rejected by NET_PUBLIC guard */
+	inet_pton(AF_INET, "127.0.0.1", &sin->sin_addr);
+	dns_cache_put("rebind.test:80", &in, 1);
+	{
+		int lvl = -1, ref = 0, tr = 0;
+		int fd = dial_addrs(&in, 1, NET_PUBLIC, &lvl, &ref, &tr);
+		if (fd >= 0 || !ref || tr) {
+			if (fd >= 0) close(fd);
+			net_dns_cache_clear();
+			return -2;
+		}
+	}
+	dns_cache_drop("example.com:443");
+	if (dns_cache_get("example.com:443", out, DNS_ADDR_MAX) != 0) {
+		net_dns_cache_clear();
+		return -3;
+	}
+	net_dns_cache_clear();
+	return 0;
 }
 
 /* Privacy level of a destination hostname or IP literal before proxying,
@@ -3447,6 +3655,7 @@ int net_proxy_set(const char *url)
 		return -1;
 	pool_clear();
 	h2_pool_clear();
+	net_dns_cache_clear();
 	return 0;
 }
 
@@ -3455,6 +3664,7 @@ void net_no_proxy_set(const char *list)
 	proxy_set_no_proxy_override(list);
 	pool_clear();
 	h2_pool_clear();
+	net_dns_cache_clear();
 }
 
 void net_proxy_apply_settings(const char *proxy_url, const char *no_proxy)
@@ -3462,6 +3672,7 @@ void net_proxy_apply_settings(const char *proxy_url, const char *no_proxy)
 	proxy_set_settings(proxy_url, no_proxy);
 	pool_clear();
 	h2_pool_clear();
+	net_dns_cache_clear();
 }
 
 void net_tls_session_deinit(void *tls_session)

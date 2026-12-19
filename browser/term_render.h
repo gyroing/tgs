@@ -100,6 +100,7 @@ typedef struct {
 	TermFontCacheEntry font_cache[TERM_FONT_CACHE_MAX];
 	size_t font_cache_count;
 	OctantCanvas txt_canvas;
+	OctantCanvas span_tmp_canvas;
 #endif
 	uint8_t *rgba_buf;
 	size_t rgba_cap;
