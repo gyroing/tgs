@@ -92,6 +92,7 @@ typedef enum {
 	CMD_CYCLE_IME,
 	CMD_TOGGLE_TEXT_MODE,
 	CMD_CYCLE_IMG_SPEC,
+	CMD_CYCLE_GLYPH,
 	CMD_CYCLE_UA,
 	CMD_TOGGLE_DARK,
 	CMD_TOGGLE_PINCH,
@@ -134,6 +135,7 @@ static const TgsCmdEntry TGS_COMMANDS[] = {
 	{ CMD_CYCLE_IME,        'i', "F2 / Ctrl+Space",   "Ctrl+G i", "Cycle Built-in IME (EN/FA/AR/RU)" },
 	{ CMD_TOGGLE_TEXT_MODE, 'T', "F9 / Alt+Shift+T",  "Ctrl+G T", "Toggle Text Mode (NATIVE/OCT-TTF)" },
 	{ CMD_CYCLE_IMG_SPEC,   'R', "F8 / Alt+Shift+R",  "Ctrl+G R", "Cycle Image Render Spec" },
+	{ CMD_CYCLE_GLYPH,      'G', "Alt+Shift+G",       "Ctrl+G G", "Cycle Glyph Mode (OCT/BRL/SEX/HLF)" },
 	{ CMD_CYCLE_UA,         'U', "Alt+Shift+U",       "Ctrl+G U", "Cycle User-Agent Mode" },
 	{ CMD_TOGGLE_DARK,      'D', "Alt+Shift+D",       "Ctrl+G D", "Toggle Dark / Light Theme" },
 	{ CMD_TOGGLE_PINCH,     'P', "Alt+Shift+P",       "Ctrl+G P", "Toggle Pinch / Lock-Width Mode" },
@@ -2033,10 +2035,14 @@ static void app_draw_chrome(TSoieApp *app) {
 			ua_tag = "M";
 		}
 		const char *tmode = (app->tr.text_mode == TERM_TEXT_NATIVE) ? "NAT" : "OCT";
+		const char *gbadge = (app->tr.glyph_mode == OCT_GLYPH_OCTANT)
+			? "" : oct_glyph_mode_short(app->tr.glyph_mode);
 		const char *ispec = short_img_spec_name(app->tr.img_spec.name);
-		char rpill[64];
-		snprintf(rpill, sizeof(rpill), " %s %d%% %s %s%s%s ",
-			ua_tag, zoom_pct, tmode, ispec,
+		char rpill[72];
+		snprintf(rpill, sizeof(rpill), " %s %d%% %s%s%s %s%s%s ",
+			ua_tag, zoom_pct, tmode,
+			gbadge[0] ? "/" : "", gbadge,
+			ispec,
 			has_js ? "" : " !JS",
 			has_med ? "" : " !AV");
 		int rpill_w = (int)strlen(rpill);
@@ -2880,6 +2886,18 @@ static void app_exec_cmd(TSoieApp *app, TgsCmdId cmd) {
 		case CMD_CYCLE_IMG_SPEC:
 			app_cycle_img_preset(app);
 			break;
+		case CMD_CYCLE_GLYPH: {
+			OctGlyphMode gm = term_renderer_cycle_glyph_mode(&app->tr);
+			size_t sw = 2, sh = 4;
+			oct_glyph_subdims(gm, &sw, &sh);
+			char msg[64];
+			snprintf(msg, sizeof(msg), "Glyph mode: %s (%zux%zu)",
+				oct_glyph_mode_name(gm), sw, sh);
+			app_status(app, msg);
+			app->dirty_rect_only = false;
+			app->need_paint = true;
+			break;
+		}
 		case CMD_CYCLE_UA:
 			app_cycle_ua_mode(app);
 			break;
@@ -3193,6 +3211,10 @@ static void app_handle_key(TSoieApp *app, const OctEdKey *k) {
 	if ((k->kind == OCT_KEY_ALT_CHAR && k->shift && (k->ch == 'R' || k->ch == 'r')) ||
 	    k->kind == OCT_KEY_F8) {
 		app_exec_cmd(app, CMD_CYCLE_IMG_SPEC);
+		return;
+	}
+	if (k->kind == OCT_KEY_ALT_CHAR && k->shift && (k->ch == 'G' || k->ch == 'g')) {
+		app_exec_cmd(app, CMD_CYCLE_GLYPH);
 		return;
 	}
 	if (k->kind == OCT_KEY_ALT_CHAR && k->shift && (k->ch == 'U' || k->ch == 'u')) {
@@ -3694,8 +3716,10 @@ static void print_usage(const char *prog) {
 		"  --ua <mode|string>     User-Agent: mobile (default) | auto | desktop |\n"
 		"                         mobile-strict | soie | custom UA string\n"
 		"  --text-mode <m>        native (default) | octant (merged browser TTF)\n"
-		"  --mode <spec>          Octant image spec (rgb2-fast-24c, rgb2-fast-256c, fs-err-16c,\n"
+		"  --mode <spec>          Image filter spec (rgb2-fast-24c, rgb2-fast-256c, fs-err-16c,\n"
 		"                         clahe-stroke-1bit, luma-1bit, lab-km-24c, auto)\n"
+		"  --glyph <mode>         Glyph mode: octant (default, 2x4) | braille (2x4) |\n"
+		"                         sextant (2x3) | halfblock (1x2) [env: TGS_GLYPH]\n"
 		"  --font <path.ttf>      Optional TTF override in OCT-TTF mode\n"
 		"  --font-size <px>       Force fixed Octant-TTF px (default: 0 = follow CSS em)\n"
 		"  --font-scale <mult>    Multiplier on Octant-TTF font size (default: 1.0)\n"
@@ -3733,6 +3757,7 @@ int main(int argc, char **argv) {
 	const char *start_url = SHELL_HOME;
 	const char *font_path = NULL;
 	const char *img_mode = NULL;
+	const char *glyph_opt = NULL;
 	const char *text_mode_s = NULL;
 	const char *ua_opt = NULL;
 	const char *proxy_opt = NULL;
@@ -3750,6 +3775,10 @@ int main(int argc, char **argv) {
 			return 0;
 		} else if (strcmp(argv[i], "--mode") == 0 && i + 1 < argc) {
 			img_mode = argv[++i];
+		} else if (strcmp(argv[i], "--glyph") == 0 && i + 1 < argc) {
+			glyph_opt = argv[++i];
+		} else if (strncmp(argv[i], "--glyph=", 8) == 0) {
+			glyph_opt = argv[i] + 8;
 		} else if (strcmp(argv[i], "--text-mode") == 0 && i + 1 < argc) {
 			text_mode_s = argv[++i];
 		} else if (strcmp(argv[i], "--font") == 0 && i + 1 < argc) {
@@ -3839,6 +3868,16 @@ int main(int argc, char **argv) {
 			if (sp) app.tr.img_spec = *sp;
 		}
 		app.color_mode = app.tr.img_spec.color_mode;
+	}
+	if (glyph_opt) {
+		OctGlyphMode gm = OCT_GLYPH_OCTANT;
+		if (oct_parse_glyph_mode(glyph_opt, &gm) != 0) {
+			fprintf(stderr, "Invalid --glyph mode: %s\n"
+				"Expected: octant, braille, sextant, or halfblock.\n",
+				glyph_opt);
+			return 1;
+		}
+		term_renderer_set_glyph_mode(&app.tr, gm);
 	}
 
 	if (font_path) {

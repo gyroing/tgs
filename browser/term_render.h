@@ -85,6 +85,7 @@ typedef struct {
 
 typedef struct {
 	TermTextMode text_mode;
+	OctGlyphMode glyph_mode; /* OCT_GLYPH_OCTANT (default), BRAILLE, SEXTANT, HALFBLOCK */
 	OctImgSpec img_spec;
 	int cell_px_w;          /* CSS px per terminal column (default 4) */
 	int cell_px_h;          /* CSS px per terminal row (default 8) */
@@ -128,6 +129,8 @@ void term_renderer_set_focus_rect(TermRenderer *tr, bool active, const float rec
 
 const char *term_text_mode_name(const TermRenderer *tr);
 TermTextMode term_renderer_toggle_text_mode(TermRenderer *tr);
+void term_renderer_set_glyph_mode(TermRenderer *tr, OctGlyphMode mode);
+OctGlyphMode term_renderer_cycle_glyph_mode(TermRenderer *tr);
 
 int  term_renderer_prepare(TermRenderer *tr, size_t cols, size_t rows,
                            int *out_px_w, int *out_px_h);

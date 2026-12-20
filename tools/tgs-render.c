@@ -50,7 +50,8 @@ static void usage(const char *prog) {
 		"  --rows N               Terminal rows (default 36; 0 = full page height)\n"
 		"  --cell WxH             CSS px per cell (default 4x8)\n"
 		"  --zoom F               Page zoom factor (default 1.0)\n"
-		"  --mode <spec>          Octant image spec (default rgb2-fast-24c)\n"
+		"  --mode <spec>          Image filter spec (default rgb2-fast-24c)\n"
+		"  --glyph <mode>         Glyph mode: octant (default) | braille | sextant | halfblock [env: TGS_GLYPH]\n"
 		"  --text-mode <m>        octant (merged browser TTF) | native\n"
 		"  --font <path.ttf>      Optional TTF override\n"
 		"  --font-size <px>       Force Octant-TTF size in px (default 0 = CSS em)\n"
@@ -66,6 +67,7 @@ int main(int argc, char **argv) {
 	const char *out_path = NULL;
 	const char *font_path = NULL;
 	const char *mode_s = "rgb2-fast-24c";
+	const char *glyph_s = NULL;
 	const char *tmode_s = NULL;
 	size_t cols = 100, rows = 36;
 	int cell_w = 4, cell_h = 8;
@@ -93,6 +95,10 @@ int main(int argc, char **argv) {
 			if (z >= 0.2f && z <= 6.0f) zoom = z;
 		} else if (strcmp(argv[i], "--mode") == 0 && i + 1 < argc) {
 			mode_s = argv[++i];
+		} else if (strcmp(argv[i], "--glyph") == 0 && i + 1 < argc) {
+			glyph_s = argv[++i];
+		} else if (strncmp(argv[i], "--glyph=", 8) == 0) {
+			glyph_s = argv[i] + 8;
 		} else if (strcmp(argv[i], "--text-mode") == 0 && i + 1 < argc) {
 			tmode_s = argv[++i];
 		} else if (strcmp(argv[i], "--font") == 0 && i + 1 < argc) {
@@ -156,6 +162,16 @@ int main(int argc, char **argv) {
 	} else {
 		const OctImgSpec *sp = oct_img_find_spec(mode_s);
 		if (sp) tr.img_spec = *sp;
+	}
+	if (glyph_s) {
+		OctGlyphMode gm = OCT_GLYPH_OCTANT;
+		if (oct_parse_glyph_mode(glyph_s, &gm) != 0) {
+			fprintf(stderr, "Invalid --glyph mode: %s (expected octant|braille|sextant|halfblock)\n", glyph_s);
+			term_renderer_free(&tr);
+			soie_node_free(doc);
+			return 1;
+		}
+		term_renderer_set_glyph_mode(&tr, gm);
 	}
 	if (font_path)
 		term_renderer_load_font(&tr, font_path);

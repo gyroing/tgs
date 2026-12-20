@@ -41,11 +41,30 @@ int  oct_buf_to_cstr(const OctByteBuf *b, char **out_str);
 int  oct_read_entire_file(const char *path, OctByteBuf *out);
 
 /* ---------------------------------------------------------------------------
- * Unicode 16 Octant LUT (2x4 sub-pixel bitmask -> Unicode codepoint)
+ * Glyph Rendering Modes & Unicode LUTs
+ *   - OCT_GLYPH_OCTANT    : Unicode 16.0 Octants (2x4 sub-pixels, default)
+ *   - OCT_GLYPH_BRAILLE   : Unicode Braille Patterns (2x4 sub-pixels)
+ *   - OCT_GLYPH_SEXTANT   : Unicode 13.0 Sextants (2x3 sub-pixels)
+ *   - OCT_GLYPH_HALFBLOCK : Unicode Half Blocks (1x2 sub-pixels)
  * --------------------------------------------------------------------------- */
 
-void     oct_build_octant_lut(uint32_t table[256]);
-uint32_t oct_octant_codepoint(uint8_t mask);
+typedef enum {
+    OCT_GLYPH_OCTANT    = 0,
+    OCT_GLYPH_BRAILLE   = 1,
+    OCT_GLYPH_SEXTANT   = 2,
+    OCT_GLYPH_HALFBLOCK = 3
+} OctGlyphMode;
+
+void         oct_build_octant_lut(uint32_t table[256]);
+uint32_t     oct_octant_codepoint(uint8_t mask);
+void         oct_glyph_subdims(OctGlyphMode mode, size_t *out_sub_w, size_t *out_sub_h);
+uint8_t      oct_glyph_full_mask(OctGlyphMode mode);
+void         oct_build_glyph_lut(OctGlyphMode mode, uint32_t table[256]);
+uint32_t     oct_glyph_codepoint(OctGlyphMode mode, uint8_t mask);
+const char  *oct_glyph_mode_name(OctGlyphMode mode);
+const char  *oct_glyph_mode_short(OctGlyphMode mode);
+int          oct_parse_glyph_mode(const char *s, OctGlyphMode *out_mode);
+OctGlyphMode oct_resolve_glyph_mode_env(void);
 
 /* ---------------------------------------------------------------------------
  * UTF-8 & String Utilities

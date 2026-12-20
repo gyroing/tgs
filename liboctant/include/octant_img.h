@@ -30,11 +30,12 @@ typedef struct {
 } OctImgSpec;
 
 typedef struct {
-    OctImgSpec spec;
-    size_t     cols;             /* target width in terminal columns (px_w = cols * 2) */
-    size_t     rows;             /* 0 = auto preserve aspect ratio; >0 = exact cell rows (px_h = rows * 4) */
-    bool       trailing_newline; /* for ANSI buffer output */
-    bool       debug;
+    OctImgSpec   spec;
+    OctGlyphMode glyph_mode;     /* OCT_GLYPH_OCTANT (default), BRAILLE, SEXTANT, HALFBLOCK */
+    size_t       cols;           /* target width in terminal columns */
+    size_t       rows;           /* 0 = auto preserve aspect ratio; >0 = exact cell rows */
+    bool         trailing_newline; /* for ANSI buffer output */
+    bool         debug;
 } OctImgOptions;
 
 /* Lifecycle & image buffers */

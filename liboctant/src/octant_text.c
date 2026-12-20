@@ -607,13 +607,15 @@ int oct_text_draw_native_box(
  * Layer B: OctantCanvas (Always Available)
  * --------------------------------------------------------------------------- */
 
-int oct_canvas_init(OctantCanvas *c, size_t cols, size_t rows) {
+int oct_canvas_init_mode(OctantCanvas *c, size_t cols, size_t rows, OctGlyphMode mode) {
     if (!c) return -1;
     memset(c, 0, sizeof(*c));
     if (cols == 0 || rows == 0) return -1;
-    if (cols > SIZE_MAX / 2 || rows > SIZE_MAX / 4) return -1;
-    size_t px_w = cols * 2;
-    size_t px_h = rows * 4;
+    size_t sub_w = 2u, sub_h = 4u;
+    oct_glyph_subdims(mode, &sub_w, &sub_h);
+    if (cols > SIZE_MAX / sub_w || rows > SIZE_MAX / sub_h) return -1;
+    size_t px_w = cols * sub_w;
+    size_t px_h = rows * sub_h;
     if (px_w > SIZE_MAX / px_h) return -1;
     size_t n_px = px_w * px_h;
     size_t n_cells = cols * rows;
@@ -623,6 +625,9 @@ int oct_canvas_init(OctantCanvas *c, size_t cols, size_t rows) {
     c->rows = rows;
     c->px_w = px_w;
     c->px_h = px_h;
+    c->glyph_mode = mode;
+    c->sub_w = sub_w;
+    c->sub_h = sub_h;
 
     c->bits = (uint8_t *)calloc(n_px, 1);
     c->bg_rgb = (uint8_t *)calloc(n_cells * 3, 1);
@@ -636,8 +641,12 @@ int oct_canvas_init(OctantCanvas *c, size_t cols, size_t rows) {
     static const uint8_t DEF_FG[3] = {255, 241, 204};
     static const uint8_t DEF_BG[3] = {7, 59, 99};
     oct_canvas_clear(c, DEF_FG, DEF_BG);
-    oct_build_octant_lut(c->octant_lut);
+    oct_build_glyph_lut(mode, c->octant_lut);
     return 0;
+}
+
+int oct_canvas_init(OctantCanvas *c, size_t cols, size_t rows) {
+    return oct_canvas_init_mode(c, cols, rows, OCT_GLYPH_OCTANT);
 }
 
 void oct_canvas_free(OctantCanvas *c) {
@@ -667,7 +676,9 @@ void oct_canvas_set_pixel(OctantCanvas *c, int x, int y, const uint8_t fg_rgb[3]
     if (ux >= c->px_w || uy >= c->px_h) return;
     c->bits[uy * c->px_w + ux] = 1u;
     if (fg_rgb && c->fg_rgb) {
-        size_t cell = (uy / 4) * c->cols + (ux / 2);
+        size_t sw = c->sub_w ? c->sub_w : 2u;
+        size_t sh = c->sub_h ? c->sub_h : 4u;
+        size_t cell = (uy / sh) * c->cols + (ux / sw);
         c->fg_rgb[cell * 3 + 0] = fg_rgb[0];
         c->fg_rgb[cell * 3 + 1] = fg_rgb[1];
         c->fg_rgb[cell * 3 + 2] = fg_rgb[2];
@@ -685,10 +696,9 @@ void oct_canvas_set_cell_bg(OctantCanvas *c, size_t col, size_t row, const uint8
 void oct_canvas_blit_to_grid(const OctantCanvas *canvas, OctCellGrid *dst_grid,
                              int dst_col, int dst_row) {
     if (!canvas || !canvas->bits || !dst_grid || !dst_grid->cells) return;
-    static const size_t POSITIONS[8][3] = {
-        {0, 0, 0}, {1, 0, 1}, {0, 1, 2}, {1, 1, 3},
-        {0, 2, 4}, {1, 2, 5}, {0, 3, 6}, {1, 3, 7}
-    };
+    size_t sw = canvas->sub_w ? canvas->sub_w : 2u;
+    size_t sh = canvas->sub_h ? canvas->sub_h : 4u;
+    uint8_t full_mask = oct_glyph_full_mask(canvas->glyph_mode);
     for (size_t r = 0; r < canvas->rows; r++) {
         int gr = dst_row + (int)r;
         if (gr < 0 || (size_t)gr >= dst_grid->rows) continue;
@@ -696,10 +706,12 @@ void oct_canvas_blit_to_grid(const OctantCanvas *canvas, OctCellGrid *dst_grid,
             int gc = dst_col + (int)c;
             if (gc < 0 || (size_t)gc >= dst_grid->cols) continue;
             uint8_t mask = 0;
-            size_t x = c * 2, y = r * 4;
-            for (size_t p = 0; p < 8; p++) {
-                if (canvas->bits[(y + POSITIONS[p][1]) * canvas->px_w + x + POSITIONS[p][0]] != 0)
-                    mask |= (uint8_t)(1u << POSITIONS[p][2]);
+            size_t x = c * sw, y = r * sh;
+            for (size_t dy = 0; dy < sh; dy++) {
+                for (size_t dx = 0; dx < sw; dx++) {
+                    if (canvas->bits[(y + dy) * canvas->px_w + x + dx] != 0)
+                        mask |= (uint8_t)(1u << (dy * sw + dx));
+                }
             }
             size_t idx = r * canvas->cols + c;
             OctCell cell;
@@ -709,7 +721,7 @@ void oct_canvas_blit_to_grid(const OctantCanvas *canvas, OctCellGrid *dst_grid,
                 memcpy(cell.fg, &canvas->fg_rgb[idx * 3], 3);
                 cell.flags |= OCT_CELL_HAS_FG;
             }
-            if (mask != 0xFFu) {
+            if (mask != full_mask || canvas->glyph_mode == OCT_GLYPH_BRAILLE) {
                 memcpy(cell.bg, &canvas->bg_rgb[idx * 3], 3);
                 cell.flags |= OCT_CELL_HAS_BG;
             }

@@ -2630,6 +2630,8 @@ static int cell_colors_lab(
     size_t width,
     size_t cols,
     size_t rows,
+    size_t sub_w,
+    size_t sub_h,
     float (**out_fg)[3],
     float (**out_bg)[3]
 ) {
@@ -2649,9 +2651,9 @@ static int cell_colors_lab(
             float n_on = 0.0f;
             float n_off = 0.0f;
 
-            for (size_t dy = 0; dy < 4; dy++) {
-                for (size_t dx = 0; dx < 2; dx++) {
-                    size_t i = (r * 4 + dy) * width + c * 2 + dx;
+            for (size_t dy = 0; dy < sub_h; dy++) {
+                for (size_t dx = 0; dx < sub_w; dx++) {
+                    size_t i = (r * sub_h + dy) * width + c * sub_w + dx;
                     float px[3] = {
                         (float)rgb[i * 3] / 255.0f,
                         (float)rgb[i * 3 + 1] / 255.0f,
@@ -2984,19 +2986,16 @@ static float lab_d2w(const float a[3], const float b[3]) {
 }
 
 static void ansi16_pick(const Styler *st, const uint8_t *pixels, const uint8_t *rgb,
-                        size_t w, size_t r, size_t c,
+                        size_t w, size_t r, size_t c, size_t sub_w, size_t sub_h,
                         uint8_t *mask, uint32_t *fg_code, uint32_t *bg_code) {
-    /* coverage order of the 8 octant positions (bit indices) for k/8 fill */
-    static const size_t OCT_POS[8][3] = {
-        {0, 0, 0}, {1, 0, 1}, {0, 1, 2}, {1, 1, 3},
-        {0, 2, 4}, {1, 2, 5}, {0, 3, 6}, {1, 3, 7}
-    };
+    size_t n_sub = sub_w * sub_h;
+    uint8_t full_mask = (uint8_t)((1u << n_sub) - 1u);
     float on[3] = {0, 0, 0}, off[3] = {0, 0, 0};
     int n_on = 0, n_off = 0;
 
-    for (size_t dy = 0; dy < 4; dy++) {
-        for (size_t dx = 0; dx < 2; dx++) {
-            size_t i = (r * 4 + dy) * w + c * 2 + dx;
+    for (size_t dy = 0; dy < sub_h; dy++) {
+        for (size_t dx = 0; dx < sub_w; dx++) {
+            size_t i = (r * sub_h + dy) * w + c * sub_w + dx;
             float *dst = pixels[i] ? on : off;
             for (int k = 0; k < 3; k++) dst[k] += st->lin_lut[rgb[i * 3 + k]];
             if (pixels[i]) n_on++; else n_off++;
@@ -3004,7 +3003,7 @@ static void ansi16_pick(const Styler *st, const uint8_t *pixels, const uint8_t *
     }
 
     float mean_lin[3], mean_lab[3], on_lab[3] = {0, 0, 0}, off_lab[3] = {0, 0, 0};
-    for (int k = 0; k < 3; k++) mean_lin[k] = (on[k] + off[k]) / 8.0f;
+    for (int k = 0; k < 3; k++) mean_lin[k] = (on[k] + off[k]) / (float)n_sub;
     lin_to_lab(mean_lin, mean_lab);
     mean_lab[1] *= ANSI16_CHROMA_BOOST; mean_lab[2] *= ANSI16_CHROMA_BOOST;
     if (n_on > 0) {
@@ -3022,7 +3021,7 @@ static void ansi16_pick(const Styler *st, const uint8_t *pixels, const uint8_t *
     float best = FLT_MAX;
     size_t bf = 0, bb = 0, bk = 0;
 
-    if (*mask == 0x00 || *mask == 0xFF) {
+    if (*mask == 0x00 || *mask == full_mask) {
         /* flat cell: pick the pair and a fine coverage (1/32 steps), then let the
          * global 8x8 Bayer matrix decide per pixel -> smooth tones, dark hues
          * (e.g. 1/32 blue over black) and no per-cell stripes */
@@ -3051,23 +3050,27 @@ static void ansi16_pick(const Styler *st, const uint8_t *pixels, const uint8_t *
         }
         float alpha = (float)bk / 32.0f;
         uint8_t m = 0;
-        for (size_t p = 0; p < 8; p++) {
-            size_t px = c * 2 + OCT_POS[p][0];
-            size_t py = r * 4 + OCT_POS[p][1];
-            float thr = ((float)BAYER8[py & 7][px & 7] + 0.5f) / 64.0f;
-            if (alpha > thr) m |= (uint8_t)(1u << OCT_POS[p][2]);
+        for (size_t dy = 0; dy < sub_h; dy++) {
+            for (size_t dx = 0; dx < sub_w; dx++) {
+                size_t px = c * sub_w + dx;
+                size_t py = r * sub_h + dy;
+                float thr = ((float)BAYER8[py & 7][px & 7] + 0.5f) / 64.0f;
+                if (alpha > thr) m |= (uint8_t)(1u << (dy * sub_w + dx));
+            }
         }
         *mask = m;
     } else {
         float d_on[16], d_off[16];
+        size_t cov = (size_t)((n_on * 32 + (int)(n_sub / 2)) / (int)n_sub);
+        if (cov > 32u) cov = 32u;
         for (size_t i = 0; i < 16; i++) {
             d_on[i]  = lab_d2(on_lab,  st->palette16[i].lab);
             d_off[i] = lab_d2(off_lab, st->palette16[i].lab);
         }
         for (size_t f = 0; f < 16; f++) {
             for (size_t b = 0; b < bmax; b++) {
-                float cost = lab_d2w(mean_lab, st->mix16[f][b][n_on * 4]) +
-                             ANSI16_FIDELITY * ((float)n_on * d_on[f] + (float)n_off * d_off[b]) / 8.0f;
+                float cost = lab_d2w(mean_lab, st->mix16[f][b][cov]) +
+                             ANSI16_FIDELITY * ((float)n_on * d_on[f] + (float)n_off * d_off[b]) / (float)n_sub;
                 if (cost < best) { best = cost; bf = f; bb = b; }
             }
         }
@@ -3091,32 +3094,41 @@ static void ansi16_pick(const Styler *st, const uint8_t *pixels, const uint8_t *
 #define ANSI16_D_SAT 1.30f      /* >1 pushes colours slightly more saturated before matching (fights grey) */
 #define ANSI16_D_LW 0.8f       /* lightness weight in the pair search (colour weight is 1) */
 
-static int ansi16_diffuse_frame(const Styler *st, const uint8_t *rgb, size_t w, size_t cols, size_t rows,
+static uint32_t GLYPH_TABLES[4][256];
+
+static inline const uint32_t *glyph_lut_for(OctGlyphMode mode) {
+    int idx = (int)mode;
+    if (idx < 0 || idx >= 4) idx = 0;
+    return GLYPH_TABLES[idx];
+}
+
+static int ansi16_diffuse_frame(const Styler *st, const uint8_t *rgb, size_t w,
+                                size_t cols, size_t rows, size_t sub_w, size_t sub_h,
                                 uint8_t *cmask, uint8_t *cfg, uint8_t *cbg) {
-    size_t h = rows * 4;
+    size_t h = rows * sub_h;
+    size_t n_sub = sub_w * sub_h;
     float *E = (float *)calloc(w * h * 3, sizeof(float));
     if (!E) return -1;
-    static const size_t OP[8][3] = {
-        {0, 0, 0}, {1, 0, 1}, {0, 1, 2}, {1, 1, 3},
-        {0, 2, 4}, {1, 2, 5}, {0, 3, 6}, {1, 3, 7}
-    };
     const size_t bmax = ANSI16_BRIGHT_BG ? 16 : 8;
     for (size_t r = 0; r < rows; r++) {
         for (size_t c = 0; c < cols; c++) {
             float dist[8][16];
-            for (size_t p = 0; p < 8; p++) {
-                size_t x = c * 2 + OP[p][0], y = r * 4 + OP[p][1];
-                size_t i = y * w + x;
-                float lin[3], lab[3];
-                for (int k = 0; k < 3; k++) {
-                    float v = st->lin_lut[rgb[i * 3 + k]] + E[i * 3 + k];
-                    lin[k] = v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
-                }
-                lin_to_lab(lin, lab); lab[1] *= ANSI16_D_SAT; lab[2] *= ANSI16_D_SAT;
-                for (size_t q = 0; q < 16; q++) {
-                    const float *pl = st->palette16[q].lab;
-                    float dl = lab[0] - pl[0], da = lab[1] - pl[1], db = lab[2] - pl[2];
-                    dist[p][q] = ANSI16_D_LW * dl * dl + da * da + db * db;
+            for (size_t dy = 0; dy < sub_h; dy++) {
+                for (size_t dx = 0; dx < sub_w; dx++) {
+                    size_t p = dy * sub_w + dx;
+                    size_t x = c * sub_w + dx, y = r * sub_h + dy;
+                    size_t i = y * w + x;
+                    float lin[3], lab[3];
+                    for (int k = 0; k < 3; k++) {
+                        float v = st->lin_lut[rgb[i * 3 + k]] + E[i * 3 + k];
+                        lin[k] = v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+                    }
+                    lin_to_lab(lin, lab); lab[1] *= ANSI16_D_SAT; lab[2] *= ANSI16_D_SAT;
+                    for (size_t q = 0; q < 16; q++) {
+                        const float *pl = st->palette16[q].lab;
+                        float dl = lab[0] - pl[0], da = lab[1] - pl[1], db = lab[2] - pl[2];
+                        dist[p][q] = ANSI16_D_LW * dl * dl + da * da + db * db;
+                    }
                 }
             }
             float best = FLT_MAX; size_t bf = 0, bb = 0;
@@ -3124,7 +3136,7 @@ static int ansi16_diffuse_frame(const Styler *st, const uint8_t *rgb, size_t w, 
                 for (size_t b = 0; b < bmax; b++) {
                     if (ANSI16_BRIGHT_BG && f > b) continue;
                     float sum = 0.0f;
-                    for (size_t p = 0; p < 8; p++) sum += dist[p][f] < dist[p][b] ? dist[p][f] : dist[p][b];
+                    for (size_t p = 0; p < n_sub; p++) sum += dist[p][f] < dist[p][b] ? dist[p][f] : dist[p][b];
                     if ((c > 0 && f == cfg[r * cols + c - 1] && b == cbg[r * cols + c - 1]) ||
                         (r > 0 && f == cfg[(r - 1) * cols + c] && b == cbg[(r - 1) * cols + c]))
                         sum *= ANSI16_D_STICK;
@@ -3133,53 +3145,51 @@ static int ansi16_diffuse_frame(const Styler *st, const uint8_t *rgb, size_t w, 
             }
             /* assign pixels in raster order inside the cell, diffusing as we go */
             uint8_t m = 0;
-            for (size_t p = 0; p < 8; p++) {
-                size_t x = c * 2 + OP[p][0], y = r * 4 + OP[p][1];
-                size_t i = y * w + x;
-                /* the error from earlier pixels of this cell is already added into E */
-                float lin[3], lab[3];
-                for (int k = 0; k < 3; k++) {
-                    float v = st->lin_lut[rgb[i * 3 + k]] + E[i * 3 + k];
-                    lin[k] = v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
-                }
-                lin_to_lab(lin, lab); lab[1] *= ANSI16_D_SAT; lab[2] *= ANSI16_D_SAT;
-                float df, dbk;
-                {
-                    const float *pl = st->palette16[bf].lab;
-                    float dl = lab[0] - pl[0], da = lab[1] - pl[1], db = lab[2] - pl[2];
-                    df = ANSI16_D_LW * dl * dl + da * da + db * db;
-                    pl = st->palette16[bb].lab;
-                    dl = lab[0] - pl[0]; da = lab[1] - pl[1]; db = lab[2] - pl[2];
-                    dbk = ANSI16_D_LW * dl * dl + da * da + db * db;
-                }
-                size_t pick = (df <= dbk) ? bf : bb;
-                if (df <= dbk) m |= (uint8_t)(1u << OP[p][2]);
-                float res[3];
-                for (int k = 0; k < 3; k++) {
-                    float want = st->lin_lut[rgb[i * 3 + k]] + E[i * 3 + k];
-                    float r_ = (want - st->pal16_lin[pick][k]) * ANSI16_DIFFUSE;
-                    if (r_ > 0.5f) r_ = 0.5f; else if (r_ < -0.5f) r_ = -0.5f;
-                    res[k] = r_;
-                }
-                /* FS: right 7/16, below-left 3/16, below 5/16, below-right 1/16.
-                 * Targets that lie in an already finished cell get redirected below. */
-                bool has_r = x + 1 < w, has_d = y + 1 < h;
-                size_t cell_x0 = c * 2;
-                bool bl_done = (x == cell_x0) ? true : false;           /* x-1 is the previous cell */
-                bool right_in_cell = (x + 1 == cell_x0 + 1);
-                (void)right_in_cell;
-                float wr = 7.0f / 16.0f, wbl = 3.0f / 16.0f, wb = 5.0f / 16.0f, wbr = 1.0f / 16.0f;
-                if (!has_r) { wb += wr; wr = 0; }
-                if (!has_d) { wr += wbl + wb + wbr; wbl = wb = wbr = 0; if (!has_r) wr = 0; }
-                else {
-                    if (x == 0 || bl_done) { wb += wbl; wbl = 0; }
-                    if (!has_r) { wb += wbr; wbr = 0; }
-                }
-                for (int k = 0; k < 3; k++) {
-                    if (wr  > 0) E[(y * w + x + 1) * 3 + k] += res[k] * wr;
-                    if (wbl > 0) E[((y + 1) * w + x - 1) * 3 + k] += res[k] * wbl;
-                    if (wb  > 0) E[((y + 1) * w + x) * 3 + k] += res[k] * wb;
-                    if (wbr > 0) E[((y + 1) * w + x + 1) * 3 + k] += res[k] * wbr;
+            for (size_t dy = 0; dy < sub_h; dy++) {
+                for (size_t dx = 0; dx < sub_w; dx++) {
+                    size_t p = dy * sub_w + dx;
+                    size_t x = c * sub_w + dx, y = r * sub_h + dy;
+                    size_t i = y * w + x;
+                    float lin[3], lab[3];
+                    for (int k = 0; k < 3; k++) {
+                        float v = st->lin_lut[rgb[i * 3 + k]] + E[i * 3 + k];
+                        lin[k] = v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+                    }
+                    lin_to_lab(lin, lab); lab[1] *= ANSI16_D_SAT; lab[2] *= ANSI16_D_SAT;
+                    float df, dbk;
+                    {
+                        const float *pl = st->palette16[bf].lab;
+                        float dl = lab[0] - pl[0], da = lab[1] - pl[1], db = lab[2] - pl[2];
+                        df = ANSI16_D_LW * dl * dl + da * da + db * db;
+                        pl = st->palette16[bb].lab;
+                        dl = lab[0] - pl[0]; da = lab[1] - pl[1]; db = lab[2] - pl[2];
+                        dbk = ANSI16_D_LW * dl * dl + da * da + db * db;
+                    }
+                    size_t pick = (df <= dbk) ? bf : bb;
+                    if (df <= dbk) m |= (uint8_t)(1u << p);
+                    float res[3];
+                    for (int k = 0; k < 3; k++) {
+                        float want = st->lin_lut[rgb[i * 3 + k]] + E[i * 3 + k];
+                        float r_ = (want - st->pal16_lin[pick][k]) * ANSI16_DIFFUSE;
+                        if (r_ > 0.5f) r_ = 0.5f; else if (r_ < -0.5f) r_ = -0.5f;
+                        res[k] = r_;
+                    }
+                    bool has_r = x + 1 < w, has_d = y + 1 < h;
+                    size_t cell_x0 = c * sub_w;
+                    bool bl_done = (x == cell_x0);
+                    float wr = 7.0f / 16.0f, wbl = 3.0f / 16.0f, wb = 5.0f / 16.0f, wbr = 1.0f / 16.0f;
+                    if (!has_r) { wb += wr; wr = 0; }
+                    if (!has_d) { wr += wbl + wb + wbr; wbl = wb = wbr = 0; if (!has_r) wr = 0; }
+                    else {
+                        if (x == 0 || bl_done) { wb += wbl; wbl = 0; }
+                        if (!has_r) { wb += wbr; wbr = 0; }
+                    }
+                    for (int k = 0; k < 3; k++) {
+                        if (wr  > 0) E[(y * w + x + 1) * 3 + k] += res[k] * wr;
+                        if (wbl > 0) E[((y + 1) * w + x - 1) * 3 + k] += res[k] * wbl;
+                        if (wb  > 0) E[((y + 1) * w + x) * 3 + k] += res[k] * wb;
+                        if (wbr > 0) E[((y + 1) * w + x + 1) * 3 + k] += res[k] * wbr;
+                    }
                 }
             }
             size_t cell = r * cols + c;
@@ -3202,8 +3212,13 @@ static int render_frame_into(
     const Styler *styler,
     bool want_color,
     int ansi16_algo,
-    bool trailing_newline
+    bool trailing_newline,
+    OctGlyphMode glyph_mode
 ) {
+    size_t sub_w = 2u, sub_h = 4u;
+    oct_glyph_subdims(glyph_mode, &sub_w, &sub_h);
+    uint8_t full_mask = oct_glyph_full_mask(glyph_mode);
+    const uint32_t *lut = glyph_lut_for(glyph_mode);
     float (*cell_fg)[3] = NULL;
     float (*cell_bg)[3] = NULL;
     bool ansi16 = (styler->mode == COLOR_ANSI16);
@@ -3213,20 +3228,16 @@ static int render_frame_into(
         d_mask = (uint8_t *)malloc(nc * 3);
         if (!d_mask) return -1;
         d_fg = d_mask + nc; d_bg = d_mask + 2 * nc;
-        if (ansi16_diffuse_frame(styler, rgb, w, cols, rows, d_mask, d_fg, d_bg) != 0) { free(d_mask); return -1; }
+        if (ansi16_diffuse_frame(styler, rgb, w, cols, rows, sub_w, sub_h, d_mask, d_fg, d_bg) != 0) { free(d_mask); return -1; }
     }
     if (want_color && !ansi16) {
-        if (cell_colors_lab(pixels, rgb, w, cols, rows, &cell_fg, &cell_bg) != 0) {
+        if (cell_colors_lab(pixels, rgb, w, cols, rows, sub_w, sub_h, &cell_fg, &cell_bg) != 0) {
             return -1;
         }
     }
 
     static const uint8_t MONO_PREFIX[] = "\x1b[38;2;255;241;204;48;2;7;59;99m";
     static const uint8_t RESET_SEQ[] = "\x1b[0m";
-    static const size_t POSITIONS[8][3] = {
-        {0, 0, 0}, {1, 0, 1}, {0, 1, 2}, {1, 1, 3},
-        {0, 2, 4}, {1, 2, 5}, {0, 3, 6}, {1, 3, 7}
-    };
 
     for (size_t r = 0; r < rows; r++) {
         if (!want_color) {
@@ -3242,16 +3253,15 @@ static int render_frame_into(
         uint32_t cur_bg = 0;
 
         for (size_t c = 0; c < cols; c++) {
-            size_t x = c * 2;
-            size_t y = r * 4;
+            size_t x = c * sub_w;
+            size_t y = r * sub_h;
 
             uint8_t mask = 0;
-            for (size_t p = 0; p < 8; p++) {
-                size_t dx = POSITIONS[p][0];
-                size_t dy = POSITIONS[p][1];
-                size_t bit = POSITIONS[p][2];
-                if (pixels[(y + dy) * w + x + dx] != 0) {
-                    mask |= (uint8_t)(1u << bit);
+            for (size_t dy = 0; dy < sub_h; dy++) {
+                for (size_t dx = 0; dx < sub_w; dx++) {
+                    if (pixels[(y + dy) * w + x + dx] != 0) {
+                        mask |= (uint8_t)(1u << (dy * sub_w + dx));
+                    }
                 }
             }
 
@@ -3265,7 +3275,7 @@ static int render_frame_into(
                     p_fg = styler->palette16[d_fg[cell]].fg_code;
                     p_bg = styler->palette16[d_bg[cell]].bg_code;
                 } else if (ansi16) {
-                    ansi16_pick(styler, pixels, rgb, w, r, c, &mask, &p_fg, &p_bg);
+                    ansi16_pick(styler, pixels, rgb, w, r, c, sub_w, sub_h, &mask, &p_fg, &p_bg);
                 }
 
                 if (mask != 0) {
@@ -3280,7 +3290,7 @@ static int render_frame_into(
                         has_fg = true;
                     }
                 }
-                if (mask != 0xFFu) {
+                if (mask != full_mask || glyph_mode == OCT_GLYPH_BRAILLE) {
                     uint32_t code = ansi16 ? p_bg : styler_bg(styler, cell_bg[cell]);
                     if (!has_bg || cur_bg != code) {
                         if (!any_param) {
@@ -3298,7 +3308,7 @@ static int render_frame_into(
             }
 
             char utf8_ch[5];
-            int ulen = utf8_encode(OCTANT_TABLE[mask], utf8_ch);
+            int ulen = utf8_encode(lut[mask], utf8_ch);
             if (bytebuf_append(out, utf8_ch, (size_t)ulen) != 0) {
                 free(cell_fg); free(cell_bg); free(d_mask);
                 return -1;
@@ -3332,8 +3342,10 @@ static inline bool ui_is_inverted_octant(uint8_t mask) {
            mask == 0x28u || mask == 0x40u || mask == 0x80u;
 }
 
-static void ui_cluster_octant_fast(
-    const uint8_t px[8][3],
+static void ui_cluster_cell_fast(
+    const uint8_t px[][3],
+    size_t n_sub,
+    OctGlyphMode glyph_mode,
     uint8_t *out_mask,
     uint8_t out_fg[3],
     uint8_t out_bg[3]
@@ -3342,11 +3354,32 @@ static void ui_cluster_octant_fast(
         0u, 65536u, 32768u, 21846u, 16384u, 13108u, 10923u, 9363u, 8192u
     };
 
+    if (n_sub == 2u) {
+        int dr = (int)px[0][0] - (int)px[1][0];
+        int dg = (int)px[0][1] - (int)px[1][1];
+        int db = (int)px[0][2] - (int)px[1][2];
+        if (dr >= -2 && dr <= 2 && dg >= -2 && dg <= 2 && db >= -2 && db <= 2) {
+            uint8_t c[3] = {
+                (uint8_t)(((uint16_t)px[0][0] + px[1][0] + 1u) >> 1),
+                (uint8_t)(((uint16_t)px[0][1] + px[1][1] + 1u) >> 1),
+                (uint8_t)(((uint16_t)px[0][2] + px[1][2] + 1u) >> 1)
+            };
+            *out_mask = 0u;
+            memcpy(out_fg, c, 3);
+            memcpy(out_bg, c, 3);
+        } else {
+            *out_mask = 1u; /* upper half block ▀: fg = top (px[0]), bg = bottom (px[1]) */
+            memcpy(out_fg, px[0], 3);
+            memcpy(out_bg, px[1], 3);
+        }
+        return;
+    }
+
     uint8_t min_r = px[0][0], max_r = px[0][0];
     uint8_t min_g = px[0][1], max_g = px[0][1];
     uint8_t min_b = px[0][2], max_b = px[0][2];
 
-    for (int i = 1; i < 8; i++) {
+    for (size_t i = 1; i < n_sub; i++) {
         uint8_t r = px[i][0], g = px[i][1], b = px[i][2];
         if (r < min_r) min_r = r; else if (r > max_r) max_r = r;
         if (g < min_g) min_g = g; else if (g > max_g) max_g = g;
@@ -3359,15 +3392,16 @@ static void ui_cluster_octant_fast(
 
     if (dr <= 6u && dg <= 6u && db <= 6u) {
         uint32_t sr = 0, sg = 0, sb = 0;
-        for (int i = 0; i < 8; i++) {
+        for (size_t i = 0; i < n_sub; i++) {
             sr += px[i][0];
             sg += px[i][1];
             sb += px[i][2];
         }
+        uint32_t rc = RECIP[n_sub], h = (uint32_t)(n_sub >> 1);
         uint8_t c[3] = {
-            (uint8_t)(((sr + 4u) * RECIP[8]) >> 16),
-            (uint8_t)(((sg + 4u) * RECIP[8]) >> 16),
-            (uint8_t)(((sb + 4u) * RECIP[8]) >> 16)
+            (uint8_t)(((sr + h) * rc) >> 16),
+            (uint8_t)(((sg + h) * rc) >> 16),
+            (uint8_t)(((sb + h) * rc) >> 16)
         };
         *out_mask = 0u;
         memcpy(out_fg, c, 3);
@@ -3385,7 +3419,7 @@ static void ui_cluster_octant_fast(
     size_t n1 = 0, n2 = 0;
     uint8_t mask = 0u;
 
-    for (int k = 0; k < 8; k++) {
+    for (size_t k = 0; k < n_sub; k++) {
         if (px[k][axis] > mid) {
             mask |= (uint8_t)(1u << k);
             r1 += px[k][0]; g1 += px[k][1]; b1 += px[k][2];
@@ -3423,7 +3457,7 @@ static void ui_cluster_octant_fast(
         return;
     }
 
-    if (ui_is_inverted_octant(mask)) {
+    if (glyph_mode == OCT_GLYPH_OCTANT && ui_is_inverted_octant(mask)) {
         *out_mask = (uint8_t)(~mask);
         memcpy(out_fg, bg, 3);
         memcpy(out_bg, fg, 3);
@@ -3434,17 +3468,24 @@ static void ui_cluster_octant_fast(
     }
 }
 
-static void ui_cluster_octant_exact(
-    const uint8_t px[8][3],
+static void ui_cluster_cell_exact(
+    const uint8_t px[][3],
+    size_t n_sub,
+    OctGlyphMode glyph_mode,
     uint8_t *out_mask,
     uint8_t out_fg[3],
     uint8_t out_bg[3]
 ) {
     static const uint64_t INV420[8] = { 0, 420, 210, 140, 105, 84, 70, 60 };
 
+    if (n_sub == 2u) {
+        ui_cluster_cell_fast(px, 2u, glyph_mode, out_mask, out_fg, out_bg);
+        return;
+    }
+
     bool flat = true;
     uint64_t tot_r = 0, tot_g = 0, tot_b = 0;
-    for (int i = 0; i < 8; i++) {
+    for (size_t i = 0; i < n_sub; i++) {
         if (px[i][0] != px[0][0] || px[i][1] != px[0][1] || px[i][2] != px[0][2]) {
             flat = false;
         }
@@ -3460,11 +3501,12 @@ static void ui_cluster_octant_exact(
         return;
     }
 
+    uint8_t max_half = (uint8_t)((1u << (n_sub - 1u)) - 1u);
     uint8_t best_mask = 0u;
     uint64_t best_score = 0;
     uint64_t best_r1 = 0, best_g1 = 0, best_b1 = 0, best_n1 = 1;
 
-    for (uint8_t mask = 1u; mask <= 127u; mask++) {
+    for (uint8_t mask = 1u; mask <= max_half; mask++) {
         uint64_t r1 = 0, g1 = 0, b1 = 0;
         size_t n1 = 0;
         uint8_t m = mask;
@@ -3477,7 +3519,7 @@ static void ui_cluster_octant_exact(
             n1++;
             m &= (uint8_t)(m - 1u);
         }
-        size_t n2 = 8u - n1;
+        size_t n2 = n_sub - n1;
         uint64_t r2 = tot_r - r1;
         uint64_t g2 = tot_g - g1;
         uint64_t b2 = tot_b - b1;
@@ -3493,7 +3535,7 @@ static void ui_cluster_octant_exact(
         }
     }
 
-    uint64_t n2 = 8u - best_n1;
+    uint64_t n2 = (uint64_t)n_sub - best_n1;
     uint8_t fg[3] = {
         (uint8_t)((best_r1 + best_n1 / 2u) / best_n1),
         (uint8_t)((best_g1 + best_n1 / 2u) / best_n1),
@@ -3512,7 +3554,7 @@ static void ui_cluster_octant_exact(
         return;
     }
 
-    if (ui_is_inverted_octant(best_mask)) {
+    if (glyph_mode == OCT_GLYPH_OCTANT && ui_is_inverted_octant(best_mask)) {
         *out_mask = (uint8_t)(~best_mask);
         memcpy(out_fg, bg, 3);
         memcpy(out_bg, fg, 3);
@@ -3634,11 +3676,17 @@ static int render_ui_frame_into(
     size_t rows,
     ColorMode mode,
     bool exact,
-    bool trailing_newline
+    bool trailing_newline,
+    OctGlyphMode glyph_mode
 ) {
     static const uint8_t MONO_PREFIX[] = "\x1b[38;2;255;241;204;48;2;7;59;99m";
     static const uint8_t RESET_SEQ[] = "\x1b[0m";
 
+    size_t sub_w = 2u, sub_h = 4u;
+    oct_glyph_subdims(glyph_mode, &sub_w, &sub_h);
+    size_t n_sub = sub_w * sub_h;
+    uint8_t full_mask = oct_glyph_full_mask(glyph_mode);
+    const uint32_t *lut = glyph_lut_for(glyph_mode);
     bool want_color = (mode != COLOR_MONO);
 
     for (size_t r = 0; r < rows; r++) {
@@ -3650,14 +3698,15 @@ static int render_ui_frame_into(
         uint32_t cur_fg = 0, cur_bg = 0;
 
         for (size_t c = 0; c < cols; c++) {
-            size_t x0 = c * 2;
-            size_t y0 = r * 4;
+            size_t x0 = c * sub_w;
+            size_t y0 = r * sub_h;
             uint8_t px8[8][3];
 
-            for (size_t dy = 0; dy < 4; dy++) {
+            for (size_t dy = 0; dy < sub_h; dy++) {
                 size_t row_off = (y0 + dy) * w + x0;
-                memcpy(px8[dy * 2 + 0], rgb + row_off * 3, 3);
-                memcpy(px8[dy * 2 + 1], rgb + (row_off + 1) * 3, 3);
+                for (size_t dx = 0; dx < sub_w; dx++) {
+                    memcpy(px8[dy * sub_w + dx], rgb + (row_off + dx) * 3, 3);
+                }
             }
 
             uint8_t mask = 0u;
@@ -3665,15 +3714,15 @@ static int render_ui_frame_into(
             uint8_t bg[3] = {0, 0, 0};
 
             if (!want_color) {
-                for (int k = 0; k < 8; k++) {
+                for (size_t k = 0; k < n_sub; k++) {
                     uint32_t luma = 77u * px8[k][0] + 150u * px8[k][1] + 29u * px8[k][2];
                     if (luma >= 32768u) mask |= (uint8_t)(1u << k);
                 }
             } else {
                 if (exact) {
-                    ui_cluster_octant_exact((const uint8_t (*)[3])px8, &mask, fg, bg);
+                    ui_cluster_cell_exact((const uint8_t (*)[3])px8, n_sub, glyph_mode, &mask, fg, bg);
                 } else {
-                    ui_cluster_octant_fast((const uint8_t (*)[3])px8, &mask, fg, bg);
+                    ui_cluster_cell_fast((const uint8_t (*)[3])px8, n_sub, glyph_mode, &mask, fg, bg);
                 }
 
                 uint32_t fcode = 0, bcode = 0;
@@ -3683,7 +3732,7 @@ static int render_ui_frame_into(
                 } else if (mode == COLOR_ANSI256) {
                     uint8_t fi = ui_rgb_to_ansi256(fg[0], fg[1], fg[2]);
                     uint8_t bi = ui_rgb_to_ansi256(bg[0], bg[1], bg[2]);
-                    if (mask != 0u && mask != 0xFFu) {
+                    if (mask != 0u && mask != full_mask) {
                         ui_pair_guard(COLOR_ANSI256, fg, bg, &fi, &bi);
                     }
                     fcode = fi;
@@ -3691,7 +3740,7 @@ static int render_ui_frame_into(
                 } else {
                     uint8_t fi = ui_rgb_to_ansi16(fg[0], fg[1], fg[2]);
                     uint8_t bi = ui_rgb_to_ansi16(bg[0], bg[1], bg[2]);
-                    if (mask != 0u && mask != 0xFFu) {
+                    if (mask != 0u && mask != full_mask) {
                         ui_pair_guard(COLOR_ANSI16, fg, bg, &fi, &bi);
                     }
                     fcode = (fi < 8u) ? (30u + fi) : (90u + (fi - 8u));
@@ -3699,7 +3748,8 @@ static int render_ui_frame_into(
                 }
 
                 bool need_fg = (mask != 0u) && (!has_fg || cur_fg != fcode);
-                bool need_bg = (mask != 0xFFu) && (!has_bg || cur_bg != bcode);
+                bool need_bg = (mask != full_mask || glyph_mode == OCT_GLYPH_BRAILLE) &&
+                               (!has_bg || cur_bg != bcode);
                 if (need_fg || need_bg) {
                     if (bytebuf_append(out, "\x1b[", 2) != 0) return -1;
                     if (need_fg) {
@@ -3732,7 +3782,7 @@ static int render_ui_frame_into(
             }
 
             char utf8_ch[5];
-            int ulen = utf8_encode(OCTANT_TABLE[mask], utf8_ch);
+            int ulen = utf8_encode(lut[mask], utf8_ch);
             if (bytebuf_append(out, utf8_ch, (size_t)ulen) != 0) return -1;
         }
 
@@ -4024,7 +4074,7 @@ static int play_video(const char *path, size_t cols, RenderSpec spec) {
         frame_buf.len = 0;
         bytebuf_append(&frame_buf, "\x1b[?2026h\x1b[H", 11);
         if (direct_cell) {
-            if (render_ui_frame_into(&frame_buf, work_rgb, px_w, use_cols, rows, spec.color_mode, exact_mode, false) != 0) {
+            if (render_ui_frame_into(&frame_buf, work_rgb, px_w, use_cols, rows, spec.color_mode, exact_mode, false, OCT_GLYPH_OCTANT) != 0) {
                 result = -1;
                 break;
             }
@@ -4036,7 +4086,7 @@ static int play_video(const char *path, size_t cols, RenderSpec spec) {
                 result = -1;
                 break;
             }
-            if (render_frame_into(&frame_buf, pixels, rgb.data, px_w, use_cols, rows, &styler, want_color, ansi16_algo, false) != 0) {
+            if (render_frame_into(&frame_buf, pixels, rgb.data, px_w, use_cols, rows, &styler, want_color, ansi16_algo, false, OCT_GLYPH_OCTANT) != 0) {
                 free(pixels);
                 rgb_image_free(&rgb);
                 result = -1;
@@ -4092,6 +4142,9 @@ static bool g_oct_img_tables_ready = false;
 static void oct_img_ensure_tables(void) {
     if (!g_oct_img_tables_ready) {
         build_octant_lut(OCTANT_TABLE);
+        for (int m = 0; m < 4; m++) {
+            oct_build_glyph_lut((OctGlyphMode)m, GLYPH_TABLES[m]);
+        }
         build_bayer8(BAYER8);
         g_oct_img_tables_ready = true;
     }
@@ -4190,6 +4243,7 @@ OctImgSpec oct_img_resolve_auto_spec(void) {
 void oct_img_default_options(OctImgOptions *opt) {
     if (!opt) return;
     opt->spec = oct_img_resolve_auto_spec();
+    opt->glyph_mode = OCT_GLYPH_OCTANT;
     opt->cols = 80;
     opt->rows = 0;
     opt->trailing_newline = true;
@@ -4337,8 +4391,11 @@ int oct_img_render_rgb_ansi(const OctImgRgb *src, const OctImgOptions *opt, OctB
 
     size_t cols = 0, rows = 0;
     oct_img_compute_grid_dims(src, opt, &cols, &rows);
-    size_t px_w = cols * 2;
-    size_t px_h = rows * 4;
+    OctGlyphMode gmode = opt->glyph_mode;
+    size_t sub_w = 2u, sub_h = 4u;
+    oct_glyph_subdims(gmode, &sub_w, &sub_h);
+    size_t px_w = cols * sub_w;
+    size_t px_h = rows * sub_h;
     RenderSpec spec = oct_spec_to_internal(opt->spec);
 
     ByteBuf tmp = {0};
@@ -4350,7 +4407,7 @@ int oct_img_render_rgb_ansi(const OctImgRgb *src, const OctImgOptions *opt, OctB
         if (resize_area_rgb(src->data, src->w, src->h, px_w, px_h, &cell_rgb) != 0) return -1;
         bool exact_mode = (spec.pipeline == PIPELINE_RGB2_EXACT);
         rc = render_ui_frame_into(&tmp, cell_rgb.data, px_w, cols, rows,
-                                  spec.color_mode, exact_mode, opt->trailing_newline);
+                                  spec.color_mode, exact_mode, opt->trailing_newline, gmode);
         rgb_image_free(&cell_rgb);
     } else {
         size_t work_w = px_w * STILL_WORK_SCALE;
@@ -4371,7 +4428,7 @@ int oct_img_render_rgb_ansi(const OctImgRgb *src, const OctImgOptions *opt, OctB
             styler_init(&styler, spec.color_mode);
             int ansi16_algo = (spec.pipeline == PIPELINE_BAYER_LIN) ? 1 : 2;
             rc = render_frame_into(&tmp, pixels, out_rgb.data, px_w, cols, rows,
-                                   &styler, want_color, ansi16_algo, opt->trailing_newline);
+                                   &styler, want_color, ansi16_algo, opt->trailing_newline, gmode);
         }
         free(pixels);
         rgb_image_free(&out_rgb);
@@ -4429,8 +4486,14 @@ int oct_img_render_rgb_to_grid(
 
     size_t cols = 0, rows = 0;
     oct_img_compute_grid_dims(src, opt, &cols, &rows);
-    size_t px_w = cols * 2;
-    size_t px_h = rows * 4;
+    OctGlyphMode gmode = opt->glyph_mode;
+    size_t sub_w = 2u, sub_h = 4u;
+    oct_glyph_subdims(gmode, &sub_w, &sub_h);
+    size_t n_sub = sub_w * sub_h;
+    uint8_t full_mask = oct_glyph_full_mask(gmode);
+    const uint32_t *lut = glyph_lut_for(gmode);
+    size_t px_w = cols * sub_w;
+    size_t px_h = rows * sub_h;
     RenderSpec spec = oct_spec_to_internal(opt->spec);
     bool want_color = (spec.color_mode != COLOR_MONO);
 
@@ -4450,12 +4513,13 @@ int oct_img_render_rgb_to_grid(
                 int gc = dst_col + (int)c;
                 if (gc < 0 || (size_t)gc >= dst_grid->cols) continue;
 
-                size_t x0 = c * 2, y0 = r * 4;
+                size_t x0 = c * sub_w, y0 = r * sub_h;
                 uint8_t px8[8][3];
-                for (size_t dy = 0; dy < 4; dy++) {
+                for (size_t dy = 0; dy < sub_h; dy++) {
                     size_t row_off = (y0 + dy) * px_w + x0;
-                    memcpy(px8[dy * 2 + 0], cell_rgb.data + row_off * 3, 3);
-                    memcpy(px8[dy * 2 + 1], cell_rgb.data + (row_off + 1) * 3, 3);
+                    for (size_t dx = 0; dx < sub_w; dx++) {
+                        memcpy(px8[dy * sub_w + dx], cell_rgb.data + (row_off + dx) * 3, 3);
+                    }
                 }
 
                 uint8_t mask = 0u;
@@ -4463,22 +4527,25 @@ int oct_img_render_rgb_to_grid(
                 uint8_t bg[3] = {MONO_BG[0], MONO_BG[1], MONO_BG[2]};
 
                 if (!want_color) {
-                    for (int k = 0; k < 8; k++) {
+                    for (size_t k = 0; k < n_sub; k++) {
                         uint32_t luma = 77u * px8[k][0] + 150u * px8[k][1] + 29u * px8[k][2];
                         if (luma >= 32768u) mask |= (uint8_t)(1u << k);
                     }
                 } else if (exact_mode) {
-                    ui_cluster_octant_exact((const uint8_t (*)[3])px8, &mask, fg, bg);
+                    ui_cluster_cell_exact((const uint8_t (*)[3])px8, n_sub, gmode, &mask, fg, bg);
                 } else {
-                    ui_cluster_octant_fast((const uint8_t (*)[3])px8, &mask, fg, bg);
+                    ui_cluster_cell_fast((const uint8_t (*)[3])px8, n_sub, gmode, &mask, fg, bg);
                 }
 
                 OctCell cell;
                 memset(&cell, 0, sizeof(cell));
-                cell.cp = OCTANT_TABLE[mask];
+                cell.cp = lut[mask];
                 if (want_color) {
                     if (mask != 0x00u) { memcpy(cell.fg, fg, 3); cell.flags |= OCT_CELL_HAS_FG; }
-                    if (mask != 0xFFu) { memcpy(cell.bg, bg, 3); cell.flags |= OCT_CELL_HAS_BG; }
+                    if (mask != full_mask || gmode == OCT_GLYPH_BRAILLE) {
+                        memcpy(cell.bg, bg, 3);
+                        cell.flags |= OCT_CELL_HAS_BG;
+                    }
                 } else {
                     memcpy(cell.fg, MONO_FG, 3);
                     memcpy(cell.bg, MONO_BG, 3);
@@ -4520,19 +4587,14 @@ int oct_img_render_rgb_to_grid(
             if (!d_mask) { free(pixels); rgb_image_free(&out_rgb); return -1; }
             d_fg = d_mask + nc;
             d_bg = d_mask + 2 * nc;
-            if (ansi16_diffuse_frame(&styler, out_rgb.data, px_w, cols, rows, d_mask, d_fg, d_bg) != 0) {
+            if (ansi16_diffuse_frame(&styler, out_rgb.data, px_w, cols, rows, sub_w, sub_h, d_mask, d_fg, d_bg) != 0) {
                 free(d_mask); free(pixels); rgb_image_free(&out_rgb); return -1;
             }
         } else if (want_color && !ansi16) {
-            if (cell_colors_lab(pixels, out_rgb.data, px_w, cols, rows, &cell_fg, &cell_bg) != 0) {
+            if (cell_colors_lab(pixels, out_rgb.data, px_w, cols, rows, sub_w, sub_h, &cell_fg, &cell_bg) != 0) {
                 free(pixels); rgb_image_free(&out_rgb); return -1;
             }
         }
-
-        static const size_t POSITIONS[8][3] = {
-            {0, 0, 0}, {1, 0, 1}, {0, 1, 2}, {1, 1, 3},
-            {0, 2, 4}, {1, 2, 5}, {0, 3, 6}, {1, 3, 7}
-        };
 
         for (size_t r = 0; r < rows; r++) {
             int gr = dst_row + (int)r;
@@ -4541,11 +4603,13 @@ int oct_img_render_rgb_to_grid(
                 int gc = dst_col + (int)c;
                 if (gc < 0 || (size_t)gc >= dst_grid->cols) continue;
 
-                size_t x = c * 2, y = r * 4;
+                size_t x = c * sub_w, y = r * sub_h;
                 uint8_t mask = 0u;
-                for (size_t p = 0; p < 8; p++) {
-                    if (pixels[(y + POSITIONS[p][1]) * px_w + x + POSITIONS[p][0]] != 0) {
-                        mask |= (uint8_t)(1u << POSITIONS[p][2]);
+                for (size_t dy = 0; dy < sub_h; dy++) {
+                    for (size_t dx = 0; dx < sub_w; dx++) {
+                        if (pixels[(y + dy) * px_w + x + dx] != 0) {
+                            mask |= (uint8_t)(1u << (dy * sub_w + dx));
+                        }
                     }
                 }
 
@@ -4560,7 +4624,7 @@ int oct_img_render_rgb_to_grid(
                         oct_img_ansi16_index_to_rgb(d_bg[idx_cell], bg);
                     } else if (ansi16) {
                         uint32_t p_fg = 0, p_bg = 0;
-                        ansi16_pick(&styler, pixels, out_rgb.data, px_w, r, c, &mask, &p_fg, &p_bg);
+                        ansi16_pick(&styler, pixels, out_rgb.data, px_w, r, c, sub_w, sub_h, &mask, &p_fg, &p_bg);
                         oct_img_sgr16_to_rgb(p_fg, true, fg);
                         oct_img_sgr16_to_rgb(p_bg, false, bg);
                     } else {
@@ -4575,13 +4639,16 @@ int oct_img_render_rgb_to_grid(
                         bg[2] = (uint8_t)clamp_f32(roundf(bc[2] * 255.0f), 0.0f, 255.0f);
                     }
                     if (mask != 0x00u) { memcpy(cell.fg, fg, 3); cell.flags |= OCT_CELL_HAS_FG; }
-                    if (mask != 0xFFu) { memcpy(cell.bg, bg, 3); cell.flags |= OCT_CELL_HAS_BG; }
+                    if (mask != full_mask || gmode == OCT_GLYPH_BRAILLE) {
+                        memcpy(cell.bg, bg, 3);
+                        cell.flags |= OCT_CELL_HAS_BG;
+                    }
                 } else {
                     memcpy(cell.fg, MONO_FG, 3);
                     memcpy(cell.bg, MONO_BG, 3);
                     cell.flags = OCT_CELL_HAS_FG | OCT_CELL_HAS_BG;
                 }
-                cell.cp = OCTANT_TABLE[mask];
+                cell.cp = lut[mask];
                 oct_grid_put_cell(dst_grid, (size_t)gc, (size_t)gr, &cell);
             }
         }
@@ -4646,11 +4713,18 @@ int oct_img_render_rgba_rect_to_grid(
     if (c0 >= c1 || r0 >= r1) return 0;
 
     RenderSpec spec = oct_spec_to_internal(opt->spec);
-    size_t px_w = cols * 2u;
-    size_t px_h = rows * 4u;
+    OctGlyphMode gmode = opt->glyph_mode;
+    size_t sub_w = 2u, sub_h = 4u;
+    oct_glyph_subdims(gmode, &sub_w, &sub_h);
+    size_t n_sub = sub_w * sub_h;
+    uint8_t full_mask = oct_glyph_full_mask(gmode);
+    const uint32_t *lut = glyph_lut_for(gmode);
+    size_t px_w = cols * sub_w;
+    size_t px_h = rows * sub_h;
 
     /* Fast zero-alloc integer path when direct cell pipeline & exact integer scale
-     * (e.g. default 4x8 cell => 2x2 RGBA pixels per octant subpixel). */
+     * (e.g. default 4x8 cell => 2x2 RGBA pixels per octant/braille subpixel,
+     *  or 4x4 RGBA pixels per halfblock subpixel). */
     if (spec_uses_direct_cell_pipeline(spec.pipeline) &&
         (w % px_w == 0) && (h % px_h == 0)) {
         size_t bx = w / px_w;
@@ -4669,15 +4743,15 @@ int oct_img_render_rgba_rect_to_grid(
         for (size_t r = r0; r < r1; r++) {
             int gr = dst_row + (int)r;
             if (gr < 0 || (size_t)gr >= dst_grid->rows) continue;
-            size_t base_y = r * 4u * by;
+            size_t base_y = r * sub_h * by;
 
             for (size_t c = c0; c < c1; c++) {
                 int gc = dst_col + (int)c;
                 if (gc < 0 || (size_t)gc >= dst_grid->cols) continue;
-                size_t base_x = c * 2u * bx;
+                size_t base_x = c * sub_w * bx;
 
                 uint8_t px8[8][3];
-                if (bx == 2u && by == 2u) {
+                if (sub_w == 2u && sub_h == 4u && bx == 2u && by == 2u) {
                     /* Ultra-fast exact solid 4x8 opaque cell check */
                     const uint8_t *first_row = rgba + base_y * stride + base_x * 4u;
                     if (first_row[3] == 255u) {
@@ -4700,14 +4774,14 @@ int oct_img_render_rgba_rect_to_grid(
                             OctCell cell;
                             memset(&cell, 0, sizeof(cell));
                             if (want_color) {
-                                cell.cp = OCTANT_TABLE[0x00u];
+                                cell.cp = lut[0x00u];
                                 cell.bg[0] = first_row[0];
                                 cell.bg[1] = first_row[1];
                                 cell.bg[2] = first_row[2];
                                 cell.flags = OCT_CELL_HAS_BG;
                             } else {
                                 uint32_t luma = 77u * first_row[0] + 150u * first_row[1] + 29u * first_row[2];
-                                cell.cp = (luma >= 32768u) ? OCTANT_TABLE[0xFFu] : OCTANT_TABLE[0x00u];
+                                cell.cp = (luma >= 32768u) ? lut[full_mask] : lut[0x00u];
                                 memcpy(cell.fg, MONO_FG, 3);
                                 memcpy(cell.bg, MONO_BG, 3);
                                 cell.flags = OCT_CELL_HAS_FG | OCT_CELL_HAS_BG;
@@ -4747,8 +4821,8 @@ int oct_img_render_rgba_rect_to_grid(
                         }
                     }
                 } else {
-                    for (size_t dy = 0; dy < 4u; dy++) {
-                        for (size_t dx = 0; dx < 2u; dx++) {
+                    for (size_t dy = 0; dy < sub_h; dy++) {
+                        for (size_t dx = 0; dx < sub_w; dx++) {
                             uint32_t sr = 0, sg = 0, sb = 0;
                             size_t sy0 = base_y + dy * by;
                             size_t sx0 = base_x + dx * bx;
@@ -4765,7 +4839,7 @@ int oct_img_render_rgba_rect_to_grid(
                                     }
                                 }
                             }
-                            size_t k = dy * 2u + dx;
+                            size_t k = dy * sub_w + dx;
                             px8[k][0] = (uint8_t)((sr + half) / area);
                             px8[k][1] = (uint8_t)((sg + half) / area);
                             px8[k][2] = (uint8_t)((sb + half) / area);
@@ -4778,7 +4852,7 @@ int oct_img_render_rgba_rect_to_grid(
                 uint8_t bg_c[3] = {MONO_BG[0], MONO_BG[1], MONO_BG[2]};
 
                 if (!want_color) {
-                    for (int k = 0; k < 8; k++) {
+                    for (size_t k = 0; k < n_sub; k++) {
                         uint32_t luma = 77u * px8[k][0] + 150u * px8[k][1] + 29u * px8[k][2];
                         if (luma >= 32768u) mask |= (uint8_t)(1u << k);
                     }
@@ -4788,7 +4862,7 @@ int oct_img_render_rgba_rect_to_grid(
                     uint8_t gmin = px8[0][1], gmax = gmin;
                     uint8_t bmin = px8[0][2], bmax = bmin;
                     uint32_t sr = rmin, sg = gmin, sb = bmin;
-                    for (int k = 1; k < 8; k++) {
+                    for (size_t k = 1; k < n_sub; k++) {
                         uint8_t r8 = px8[k][0], g8 = px8[k][1], b8 = px8[k][2];
                         sr += r8; sg += g8; sb += b8;
                         if (r8 < rmin) rmin = r8; else if (r8 > rmax) rmax = r8;
@@ -4799,22 +4873,25 @@ int oct_img_render_rgba_rect_to_grid(
                         (unsigned)(gmax - gmin) <= 2u &&
                         (unsigned)(bmax - bmin) <= 2u) {
                         mask = 0x00u;
-                        bg_c[0] = (uint8_t)((sr + 4u) >> 3);
-                        bg_c[1] = (uint8_t)((sg + 4u) >> 3);
-                        bg_c[2] = (uint8_t)((sb + 4u) >> 3);
+                        bg_c[0] = (uint8_t)((sr + (n_sub >> 1)) / n_sub);
+                        bg_c[1] = (uint8_t)((sg + (n_sub >> 1)) / n_sub);
+                        bg_c[2] = (uint8_t)((sb + (n_sub >> 1)) / n_sub);
                     } else if (exact_mode) {
-                        ui_cluster_octant_exact((const uint8_t (*)[3])px8, &mask, fg_c, bg_c);
+                        ui_cluster_cell_exact((const uint8_t (*)[3])px8, n_sub, gmode, &mask, fg_c, bg_c);
                     } else {
-                        ui_cluster_octant_fast((const uint8_t (*)[3])px8, &mask, fg_c, bg_c);
+                        ui_cluster_cell_fast((const uint8_t (*)[3])px8, n_sub, gmode, &mask, fg_c, bg_c);
                     }
                 }
 
                 OctCell cell;
                 memset(&cell, 0, sizeof(cell));
-                cell.cp = OCTANT_TABLE[mask];
+                cell.cp = lut[mask];
                 if (want_color) {
                     if (mask != 0x00u) { memcpy(cell.fg, fg_c, 3); cell.flags |= OCT_CELL_HAS_FG; }
-                    if (mask != 0xFFu) { memcpy(cell.bg, bg_c, 3); cell.flags |= OCT_CELL_HAS_BG; }
+                    if (mask != full_mask || gmode == OCT_GLYPH_BRAILLE) {
+                        memcpy(cell.bg, bg_c, 3);
+                        cell.flags |= OCT_CELL_HAS_BG;
+                    }
                 } else {
                     memcpy(cell.fg, MONO_FG, 3);
                     memcpy(cell.bg, MONO_BG, 3);

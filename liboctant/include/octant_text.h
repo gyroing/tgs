@@ -98,17 +98,21 @@ int oct_text_draw_native_box(
  * --------------------------------------------------------------------------- */
 
 typedef struct {
-    size_t   cols;
-    size_t   rows;
-    size_t   px_w;
-    size_t   px_h;
-    uint8_t *bits;
-    uint8_t *bg_rgb;
-    uint8_t *fg_rgb;
-    uint32_t octant_lut[256];
+    size_t       cols;
+    size_t       rows;
+    size_t       px_w;
+    size_t       px_h;
+    OctGlyphMode glyph_mode;
+    size_t       sub_w;
+    size_t       sub_h;
+    uint8_t     *bits;
+    uint8_t     *bg_rgb;
+    uint8_t     *fg_rgb;
+    uint32_t     octant_lut[256];
 } OctantCanvas;
 
 int  oct_canvas_init(OctantCanvas *c, size_t cols, size_t rows);
+int  oct_canvas_init_mode(OctantCanvas *c, size_t cols, size_t rows, OctGlyphMode mode);
 void oct_canvas_free(OctantCanvas *c);
 void oct_canvas_clear(OctantCanvas *c, const uint8_t fg[3], const uint8_t bg[3]);
 void oct_canvas_set_pixel(OctantCanvas *c, int x, int y, const uint8_t fg_rgb[3]);

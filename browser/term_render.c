@@ -178,6 +178,7 @@ void term_renderer_init(TermRenderer *tr) {
 		return;
 	memset(tr, 0, sizeof(*tr));
 	tr->text_mode = TERM_TEXT_NATIVE;  /* Default startup: crisp Native terminal font */
+	tr->glyph_mode = oct_resolve_glyph_mode_env(); /* Default: OCT_GLYPH_OCTANT; override via TGS_GLYPH */
 	tr->img_spec = oct_img_resolve_auto_spec();
 	tr->cell_px_w = 4;                 /* Base CSS cell unit: 4x8 */
 	tr->cell_px_h = 8;
@@ -366,6 +367,19 @@ TermTextMode term_renderer_toggle_text_mode(TermRenderer *tr) {
 		? TERM_TEXT_NATIVE : TERM_TEXT_OCTANT;
 	term_renderer_sync_soie_metrics(tr);
 	return tr->text_mode;
+}
+
+void term_renderer_set_glyph_mode(TermRenderer *tr, OctGlyphMode mode) {
+	if (!tr) return;
+	if ((int)mode < 0 || (int)mode > (int)OCT_GLYPH_HALFBLOCK)
+		mode = OCT_GLYPH_OCTANT;
+	tr->glyph_mode = mode;
+}
+
+OctGlyphMode term_renderer_cycle_glyph_mode(TermRenderer *tr) {
+	if (!tr) return OCT_GLYPH_OCTANT;
+	tr->glyph_mode = (OctGlyphMode)(((int)tr->glyph_mode + 1) % 4);
+	return tr->glyph_mode;
 }
 
 int term_renderer_prepare(TermRenderer *tr, size_t cols, size_t rows,
@@ -886,9 +900,10 @@ static void overlay_octant_ttf_spans(
 	size_t rows,
 	int lim_c0, int lim_r0, int lim_c1, int lim_r1
 ) {
-	if (tr->txt_canvas.cols != cols || tr->txt_canvas.rows != rows) {
+	if (tr->txt_canvas.cols != cols || tr->txt_canvas.rows != rows ||
+	    tr->txt_canvas.glyph_mode != tr->glyph_mode) {
 		oct_canvas_free(&tr->txt_canvas);
-		if (oct_canvas_init(&tr->txt_canvas, cols, rows) != 0) {
+		if (oct_canvas_init_mode(&tr->txt_canvas, cols, rows, tr->glyph_mode) != 0) {
 			overlay_native_spans(tr, grid, dst_col, dst_row, cols, rows, lim_c0, lim_r0, lim_c1, lim_r1);
 			return;
 		}
@@ -897,9 +912,10 @@ static void overlay_octant_ttf_spans(
 	static const uint8_t ZERO_RGB[3] = {0, 0, 0};
 	oct_canvas_clear(&tr->txt_canvas, ZERO_RGB, ZERO_RGB);
 
-	if (tr->span_tmp_canvas.cols != cols || tr->span_tmp_canvas.rows != rows) {
+	if (tr->span_tmp_canvas.cols != cols || tr->span_tmp_canvas.rows != rows ||
+	    tr->span_tmp_canvas.glyph_mode != tr->glyph_mode) {
 		oct_canvas_free(&tr->span_tmp_canvas);
-		(void)oct_canvas_init(&tr->span_tmp_canvas, cols, rows);
+		(void)oct_canvas_init_mode(&tr->span_tmp_canvas, cols, rows, tr->glyph_mode);
 	}
 	OctantCanvas *span_tmp = &tr->span_tmp_canvas;
 	bool has_span_tmp = (span_tmp->bits != NULL && span_tmp->cols == cols && span_tmp->rows == rows);
@@ -1052,10 +1068,9 @@ static void overlay_octant_ttf_spans(
 	return;
 	}
 
-	static const size_t POSITIONS[8][3] = {
-		{0, 0, 0}, {1, 0, 1}, {0, 1, 2}, {1, 1, 3},
-		{0, 2, 4}, {1, 2, 5}, {0, 3, 6}, {1, 3, 7}
-	};
+	size_t sw = tr->txt_canvas.sub_w ? tr->txt_canvas.sub_w : 2u;
+	size_t sh = tr->txt_canvas.sub_h ? tr->txt_canvas.sub_h : 4u;
+	uint8_t full_mask = oct_glyph_full_mask(tr->glyph_mode);
 	if (lim_r0 < 0) lim_r0 = 0;
 	if (lim_c0 < 0) lim_c0 = 0;
 	for (size_t r = (size_t)lim_r0; r < (size_t)lim_r1 && r < rows; r++) {
@@ -1068,11 +1083,13 @@ static void overlay_octant_ttf_spans(
 				continue;
 
 			uint8_t mask = 0;
-			size_t x0 = c * 2, y0 = r * 4;
-			for (size_t p = 0; p < 8; p++) {
-				if (tr->txt_canvas.bits[(y0 + POSITIONS[p][1]) * tr->txt_canvas.px_w +
-				                        x0 + POSITIONS[p][0]] != 0) {
-					mask |= (uint8_t)(1u << POSITIONS[p][2]);
+			size_t x0 = c * sw, y0 = r * sh;
+			for (size_t dy = 0; dy < sh; dy++) {
+				for (size_t dx = 0; dx < sw; dx++) {
+					if (tr->txt_canvas.bits[(y0 + dy) * tr->txt_canvas.px_w +
+					                        x0 + dx] != 0) {
+						mask |= (uint8_t)(1u << (dy * sw + dx));
+					}
 				}
 			}
 			if (mask == 0)
@@ -1095,7 +1112,7 @@ static void overlay_octant_ttf_spans(
 				memcpy(cell.fg, &tr->txt_canvas.fg_rgb[idx * 3], 3);
 				memcpy(cell.bg, bg, 3);
 				cell.flags = OCT_CELL_HAS_FG;
-				if (mask != 0xFFu)
+				if (mask != full_mask || tr->glyph_mode == OCT_GLYPH_BRAILLE)
 					cell.flags |= OCT_CELL_HAS_BG;
 			}
 			oct_grid_put_cell(grid, (size_t)gc, (size_t)gr, &cell);
@@ -1131,6 +1148,7 @@ int term_renderer_composite_rect(
 	OctImgOptions iopt;
 	oct_img_default_options(&iopt);
 	iopt.spec = tr->img_spec;
+	iopt.glyph_mode = tr->glyph_mode;
 	iopt.cols = cols;
 	iopt.rows = rows;
 	iopt.trailing_newline = false;

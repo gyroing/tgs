@@ -185,6 +185,104 @@ int main(void) {
     assert(frame.len > 100);
     assert(memcmp(frame.data, "\x1b[?2026h\x1b[H", 11) == 0);
 
+    /* 6. Multi-glyph modes (Octant, Braille 2x4, Sextant 2x3, Halfblock 1x2) + all filters */
+    {
+        OctGlyphMode gm = OCT_GLYPH_OCTANT;
+        size_t sw = 0, sh = 0;
+
+        assert(oct_parse_glyph_mode("octant", &gm) == 0 && gm == OCT_GLYPH_OCTANT);
+        assert(oct_parse_glyph_mode("braille", &gm) == 0 && gm == OCT_GLYPH_BRAILLE);
+        assert(oct_parse_glyph_mode("sextant", &gm) == 0 && gm == OCT_GLYPH_SEXTANT);
+        assert(oct_parse_glyph_mode("halfblock", &gm) == 0 && gm == OCT_GLYPH_HALFBLOCK);
+        assert(oct_parse_glyph_mode("half", &gm) == 0 && gm == OCT_GLYPH_HALFBLOCK);
+        assert(oct_parse_glyph_mode("invalid-mode", &gm) != 0);
+
+        oct_glyph_subdims(OCT_GLYPH_OCTANT, &sw, &sh);    assert(sw == 2 && sh == 4);
+        oct_glyph_subdims(OCT_GLYPH_BRAILLE, &sw, &sh);   assert(sw == 2 && sh == 4);
+        oct_glyph_subdims(OCT_GLYPH_SEXTANT, &sw, &sh);   assert(sw == 2 && sh == 3);
+        oct_glyph_subdims(OCT_GLYPH_HALFBLOCK, &sw, &sh); assert(sw == 1 && sh == 2);
+
+        /* Braille LUT spot checks */
+        assert(oct_glyph_codepoint(OCT_GLYPH_BRAILLE, 0x00) == 0x0020u);
+        assert(oct_glyph_codepoint(OCT_GLYPH_BRAILLE, 0x01) == 0x2801u); /* dot 1 */
+        assert(oct_glyph_codepoint(OCT_GLYPH_BRAILLE, 0x02) == 0x2808u); /* dot 4 */
+        assert(oct_glyph_codepoint(OCT_GLYPH_BRAILLE, 0x04) == 0x2802u); /* dot 2 */
+        assert(oct_glyph_codepoint(OCT_GLYPH_BRAILLE, 0xFF) == 0x28FFu); /* all 8 dots */
+
+        /* Sextant LUT spot checks (Unicode 13.0) */
+        assert(oct_glyph_codepoint(OCT_GLYPH_SEXTANT, 0x00) == 0x0020u);
+        assert(oct_glyph_codepoint(OCT_GLYPH_SEXTANT, 0x01) == 0x1FB00u);
+        assert(oct_glyph_codepoint(OCT_GLYPH_SEXTANT, 0x15) == 0x258Cu); /* ▌ */
+        assert(oct_glyph_codepoint(OCT_GLYPH_SEXTANT, 0x2A) == 0x2590u); /* ▐ */
+        assert(oct_glyph_codepoint(OCT_GLYPH_SEXTANT, 0x3E) == 0x1FB3Bu);
+        assert(oct_glyph_codepoint(OCT_GLYPH_SEXTANT, 0x3F) == 0x2588u); /* █ */
+
+        /* Halfblock LUT spot checks */
+        assert(oct_glyph_codepoint(OCT_GLYPH_HALFBLOCK, 0x00) == 0x0020u);
+        assert(oct_glyph_codepoint(OCT_GLYPH_HALFBLOCK, 0x01) == 0x2580u); /* ▀ */
+        assert(oct_glyph_codepoint(OCT_GLYPH_HALFBLOCK, 0x02) == 0x2584u); /* ▄ */
+        assert(oct_glyph_codepoint(OCT_GLYPH_HALFBLOCK, 0x03) == 0x2588u); /* █ */
+
+        /* Synthetic 32x32 RGBA & RGB pattern across all 4 glyph modes x all filter pipelines */
+        OctImgRgb pat;
+        oct_img_init(&pat);
+        assert(oct_img_alloc(&pat, 32, 32, false) == 0);
+        uint8_t rgba32[32 * 32 * 4];
+        for (size_t y = 0; y < 32; y++) {
+            for (size_t x = 0; x < 32; x++) {
+                uint8_t r = (uint8_t)(x * 8);
+                uint8_t g = (uint8_t)(y * 8);
+                uint8_t b = (uint8_t)(((x ^ y) & 15) * 16);
+                size_t i = y * 32 + x;
+                pat.data[i * 3 + 0] = r;
+                pat.data[i * 3 + 1] = g;
+                pat.data[i * 3 + 2] = b;
+                rgba32[i * 4 + 0] = r;
+                rgba32[i * 4 + 1] = g;
+                rgba32[i * 4 + 2] = b;
+                rgba32[i * 4 + 3] = 255;
+            }
+        }
+        static const char *SPECS[] = {
+            "rgb2-fast-24c", "rgb2-exact-24c", "lab-km-24c",
+            "rgb2-fast-256c", "fs-err-16c", "bayer-lin-16c",
+            "luma-1bit", "clahe-stroke-1bit"
+        };
+        static const uint8_t WHITE[3] = {255, 255, 255};
+        for (int m = 0; m < 4; m++) {
+            OctGlyphMode mode = (OctGlyphMode)m;
+            OctCellGrid tg;
+            assert(oct_grid_init(&tg, 8, 4) == 0);
+            for (size_t s = 0; s < sizeof(SPECS) / sizeof(SPECS[0]); s++) {
+                OctImgOptions opt;
+                oct_img_default_options(&opt);
+                const OctImgSpec *sp = oct_img_find_spec(SPECS[s]);
+                assert(sp != NULL);
+                opt.spec = *sp;
+                opt.glyph_mode = mode;
+                opt.cols = 8;
+                opt.rows = 4;
+                assert(oct_img_render_rgb_to_grid(&pat, &opt, &tg, 0, 0, NULL, NULL) == 0);
+                assert(oct_img_render_rgba_rect_to_grid(rgba32, 32, 32, WHITE, &opt, &tg, 0, 0, 1, 1, 7, 3) == 0);
+                OctByteBuf ansi_out = {0};
+                assert(oct_img_render_rgb_ansi(&pat, &opt, &ansi_out) == 0);
+                assert(ansi_out.len > 16);
+                oct_buf_free(&ansi_out);
+            }
+            /* OctantCanvas mode init & blit */
+            OctantCanvas cv;
+            assert(oct_canvas_init_mode(&cv, 6, 3, mode) == 0);
+            oct_glyph_subdims(mode, &sw, &sh);
+            assert(cv.px_w == 6 * sw && cv.px_h == 3 * sh);
+            oct_canvas_set_pixel(&cv, 0, 0, WHITE);
+            oct_canvas_blit_to_grid(&cv, &tg, 0, 0);
+            assert(tg.cells[0].cp == oct_glyph_codepoint(mode, 0x01));
+            oct_canvas_free(&cv);
+            oct_grid_free(&tg);
+        }
+        oct_img_free(&pat);
+    }
+
     printf("ALL LIBOCTANT TESTS PASSED! (composited frame = %zu bytes)\n", frame.len);
 
     oct_buf_free(&frame);

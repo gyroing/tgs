@@ -198,6 +198,154 @@ uint32_t oct_octant_codepoint(uint8_t mask) {
     return lut[mask];
 }
 
+void oct_glyph_subdims(OctGlyphMode mode, size_t *out_sub_w, size_t *out_sub_h) {
+    size_t sw = 2u, sh = 4u;
+    switch (mode) {
+        case OCT_GLYPH_BRAILLE:   sw = 2u; sh = 4u; break;
+        case OCT_GLYPH_SEXTANT:   sw = 2u; sh = 3u; break;
+        case OCT_GLYPH_HALFBLOCK: sw = 1u; sh = 2u; break;
+        case OCT_GLYPH_OCTANT:
+        default:                  sw = 2u; sh = 4u; break;
+    }
+    if (out_sub_w) *out_sub_w = sw;
+    if (out_sub_h) *out_sub_h = sh;
+}
+
+uint8_t oct_glyph_full_mask(OctGlyphMode mode) {
+    switch (mode) {
+        case OCT_GLYPH_SEXTANT:   return 0x3Fu;
+        case OCT_GLYPH_HALFBLOCK: return 0x03u;
+        case OCT_GLYPH_BRAILLE:
+        case OCT_GLYPH_OCTANT:
+        default:                  return 0xFFu;
+    }
+}
+
+static void oct_build_braille_lut(uint32_t table[256]) {
+    /* Row-major 2x4 mask bit (dy*2+dx) -> Unicode Braille dot bit:
+     *   (0,0)=0 -> dot1 0x01, (1,0)=1 -> dot4 0x08
+     *   (0,1)=2 -> dot2 0x02, (1,1)=3 -> dot5 0x10
+     *   (0,2)=4 -> dot3 0x04, (1,2)=5 -> dot6 0x20
+     *   (0,3)=6 -> dot7 0x40, (1,3)=7 -> dot8 0x80 */
+    static const uint8_t BIT_TO_DOT[8] = {
+        0x01u, 0x08u, 0x02u, 0x10u, 0x04u, 0x20u, 0x40u, 0x80u
+    };
+    table[0] = 0x0020u; /* space for empty/solid-bg cells */
+    for (size_t mask = 1; mask < 256; mask++) {
+        uint8_t dots = 0u;
+        for (int b = 0; b < 8; b++) {
+            if (mask & (1u << b)) dots |= BIT_TO_DOT[b];
+        }
+        table[mask] = 0x2800u + (uint32_t)dots;
+    }
+}
+
+static void oct_build_sextant_lut(uint32_t table[256]) {
+    /* Row-major 2x3 mask (0..63) -> Unicode 13.0 Symbols for Legacy Computing:
+     *   0x00 -> SPACE, 0x15 -> ▌ (U+258C), 0x2A -> ▐ (U+2590), 0x3F -> █ (U+2588)
+     *   all other 1..62 map sequentially to U+1FB00..U+1FB3B */
+    for (size_t i = 0; i < 256; i++) {
+        uint8_t m = (uint8_t)(i & 0x3Fu);
+        uint32_t cp;
+        if (m == 0x00u)      cp = 0x0020u;
+        else if (m == 0x15u) cp = 0x258Cu;
+        else if (m == 0x2Au) cp = 0x2590u;
+        else if (m == 0x3Fu) cp = 0x2588u;
+        else {
+            uint32_t skip = 1u; /* 0x00 */
+            if (m > 0x15u) skip++;
+            if (m > 0x2Au) skip++;
+            cp = 0x1FB00u + ((uint32_t)m - skip);
+        }
+        table[i] = cp;
+    }
+}
+
+static void oct_build_halfblock_lut(uint32_t table[256]) {
+    /* 1x2 mask (bit 0 = top, bit 1 = bottom) */
+    for (size_t i = 0; i < 256; i++) {
+        switch (i & 0x03u) {
+            case 0u: table[i] = 0x0020u; break; /* space */
+            case 1u: table[i] = 0x2580u; break; /* ▀ upper half block */
+            case 2u: table[i] = 0x2584u; break; /* ▄ lower half block */
+            default: table[i] = 0x2588u; break; /* █ full block */
+        }
+    }
+}
+
+void oct_build_glyph_lut(OctGlyphMode mode, uint32_t table[256]) {
+    switch (mode) {
+        case OCT_GLYPH_BRAILLE:   oct_build_braille_lut(table); break;
+        case OCT_GLYPH_SEXTANT:   oct_build_sextant_lut(table); break;
+        case OCT_GLYPH_HALFBLOCK: oct_build_halfblock_lut(table); break;
+        case OCT_GLYPH_OCTANT:
+        default:                  oct_build_octant_lut(table); break;
+    }
+}
+
+uint32_t oct_glyph_codepoint(OctGlyphMode mode, uint8_t mask) {
+    static bool init[4] = { false, false, false, false };
+    static uint32_t luts[4][256];
+    int idx = (int)mode;
+    if (idx < 0 || idx >= 4) idx = 0;
+    if (!init[idx]) {
+        oct_build_glyph_lut((OctGlyphMode)idx, luts[idx]);
+        init[idx] = true;
+    }
+    return luts[idx][mask];
+}
+
+const char *oct_glyph_mode_name(OctGlyphMode mode) {
+    switch (mode) {
+        case OCT_GLYPH_BRAILLE:   return "braille";
+        case OCT_GLYPH_SEXTANT:   return "sextant";
+        case OCT_GLYPH_HALFBLOCK: return "halfblock";
+        case OCT_GLYPH_OCTANT:
+        default:                  return "octant";
+    }
+}
+
+const char *oct_glyph_mode_short(OctGlyphMode mode) {
+    switch (mode) {
+        case OCT_GLYPH_BRAILLE:   return "BRL";
+        case OCT_GLYPH_SEXTANT:   return "SEX";
+        case OCT_GLYPH_HALFBLOCK: return "HLF";
+        case OCT_GLYPH_OCTANT:
+        default:                  return "OCT";
+    }
+}
+
+int oct_parse_glyph_mode(const char *s, OctGlyphMode *out_mode) {
+    if (!s || !*s || !out_mode) return -1;
+    if (oct_str_eq_ci(s, "octant") || oct_str_eq_ci(s, "oct") || oct_str_eq_ci(s, "2x4")) {
+        *out_mode = OCT_GLYPH_OCTANT;
+        return 0;
+    }
+    if (oct_str_eq_ci(s, "braille") || oct_str_eq_ci(s, "brl")) {
+        *out_mode = OCT_GLYPH_BRAILLE;
+        return 0;
+    }
+    if (oct_str_eq_ci(s, "sextant") || oct_str_eq_ci(s, "sex") || oct_str_eq_ci(s, "2x3")) {
+        *out_mode = OCT_GLYPH_SEXTANT;
+        return 0;
+    }
+    if (oct_str_eq_ci(s, "halfblock") || oct_str_eq_ci(s, "half") ||
+        oct_str_eq_ci(s, "hlf") || oct_str_eq_ci(s, "1x2")) {
+        *out_mode = OCT_GLYPH_HALFBLOCK;
+        return 0;
+    }
+    return -1;
+}
+
+OctGlyphMode oct_resolve_glyph_mode_env(void) {
+    const char *env = getenv("TGS_GLYPH");
+    if (!env || !*env) env = getenv("OCTANT_GLYPH");
+    OctGlyphMode m = OCT_GLYPH_OCTANT;
+    if (env && *env && oct_parse_glyph_mode(env, &m) == 0)
+        return m;
+    return OCT_GLYPH_OCTANT;
+}
+
 /* ---------------------------------------------------------------------------
  * UTF-8 & String Helpers
  * --------------------------------------------------------------------------- */
