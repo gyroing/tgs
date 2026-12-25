@@ -5,13 +5,16 @@
 
 static void print_usage(void) {
     fprintf(stderr,
-        "Usage: octant_img <image|video> [cols] [--mode <spec>] [--video]\n"
+        "Usage: octant_img <image|video> [cols] [--mode <spec>] [--glyph <mode>] [--video]\n"
         "\n"
         "Render specifications:\n"
         "  rgb2-fast-24c, rgb2-exact-24c, lab-km-24c,\n"
         "  rgb2-fast-256c, rgb2-exact-256c, lab-km-256c,\n"
         "  rgb2-fast-16c, rgb2-exact-16c, fs-err-16c, bayer-lin-16c,\n"
-        "  luma-1bit, clahe-stroke-1bit (default), auto\n");
+        "  luma-1bit, clahe-stroke-1bit (default), auto\n"
+        "\n"
+        "Glyph modes (--glyph / TGS_GLYPH):\n"
+        "  octant (default, 2x4), braille (2x4), sextant (2x3), quadrant (2x2), halfblock (1x2)\n");
 }
 
 int main(int argc, char **argv) {
@@ -20,6 +23,7 @@ int main(int argc, char **argv) {
     oct_img_default_options(&opt);
     const OctImgSpec *def_spec = oct_img_find_spec("clahe-stroke-1bit");
     if (def_spec) opt.spec = *def_spec;
+    opt.glyph_mode = oct_resolve_glyph_mode_env();
     opt.cols = 80;
     opt.rows = 0;
     opt.trailing_newline = true;
@@ -34,6 +38,21 @@ int main(int argc, char **argv) {
         }
         if (strcmp(a, "--video") == 0) {
             force_video = true;
+            continue;
+        }
+        const char *gval = NULL;
+        if ((strcmp(a, "--glyph") == 0 || strcmp(a, "-g") == 0) && i + 1 < argc) {
+            gval = argv[++i];
+        } else if (strncmp(a, "--glyph=", 8) == 0) {
+            gval = a + 8;
+        }
+        if (gval) {
+            OctGlyphMode gm = OCT_GLYPH_OCTANT;
+            if (oct_parse_glyph_mode(gval, &gm) != 0) {
+                fprintf(stderr, "Unknown glyph mode: %s (expected octant|braille|sextant|quadrant|halfblock)\n", gval);
+                return 1;
+            }
+            opt.glyph_mode = gm;
             continue;
         }
         const char *val = NULL;

@@ -185,7 +185,7 @@ int main(void) {
     assert(frame.len > 100);
     assert(memcmp(frame.data, "\x1b[?2026h\x1b[H", 11) == 0);
 
-    /* 6. Multi-glyph modes (Octant, Braille 2x4, Sextant 2x3, Halfblock 1x2) + all filters */
+    /* 6. Multi-glyph modes (Octant, Braille 2x4, Sextant 2x3, Quadrant 2x2, Halfblock 1x2) + all filters */
     {
         OctGlyphMode gm = OCT_GLYPH_OCTANT;
         size_t sw = 0, sh = 0;
@@ -193,13 +193,22 @@ int main(void) {
         assert(oct_parse_glyph_mode("octant", &gm) == 0 && gm == OCT_GLYPH_OCTANT);
         assert(oct_parse_glyph_mode("braille", &gm) == 0 && gm == OCT_GLYPH_BRAILLE);
         assert(oct_parse_glyph_mode("sextant", &gm) == 0 && gm == OCT_GLYPH_SEXTANT);
+        assert(oct_parse_glyph_mode("quadrant", &gm) == 0 && gm == OCT_GLYPH_QUADRANT);
+        assert(oct_parse_glyph_mode("quad", &gm) == 0 && gm == OCT_GLYPH_QUADRANT);
+        assert(oct_parse_glyph_mode("qua", &gm) == 0 && gm == OCT_GLYPH_QUADRANT);
+        assert(oct_parse_glyph_mode("2x2", &gm) == 0 && gm == OCT_GLYPH_QUADRANT);
         assert(oct_parse_glyph_mode("halfblock", &gm) == 0 && gm == OCT_GLYPH_HALFBLOCK);
         assert(oct_parse_glyph_mode("half", &gm) == 0 && gm == OCT_GLYPH_HALFBLOCK);
         assert(oct_parse_glyph_mode("invalid-mode", &gm) != 0);
 
+        assert(strcmp(oct_glyph_mode_name(OCT_GLYPH_QUADRANT), "quadrant") == 0);
+        assert(strcmp(oct_glyph_mode_short(OCT_GLYPH_QUADRANT), "QUA") == 0);
+        assert(oct_glyph_full_mask(OCT_GLYPH_QUADRANT) == 0x0Fu);
+
         oct_glyph_subdims(OCT_GLYPH_OCTANT, &sw, &sh);    assert(sw == 2 && sh == 4);
         oct_glyph_subdims(OCT_GLYPH_BRAILLE, &sw, &sh);   assert(sw == 2 && sh == 4);
         oct_glyph_subdims(OCT_GLYPH_SEXTANT, &sw, &sh);   assert(sw == 2 && sh == 3);
+        oct_glyph_subdims(OCT_GLYPH_QUADRANT, &sw, &sh);  assert(sw == 2 && sh == 2);
         oct_glyph_subdims(OCT_GLYPH_HALFBLOCK, &sw, &sh); assert(sw == 1 && sh == 2);
 
         /* Braille LUT spot checks */
@@ -217,13 +226,24 @@ int main(void) {
         assert(oct_glyph_codepoint(OCT_GLYPH_SEXTANT, 0x3E) == 0x1FB3Bu);
         assert(oct_glyph_codepoint(OCT_GLYPH_SEXTANT, 0x3F) == 0x2588u); /* █ */
 
+        /* Complete 16-entry Quadrant LUT verification (Unicode Block Elements U+2580..U+259F) */
+        static const uint32_t EXP_QUAD[16] = {
+            0x0020u, 0x2598u, 0x259Du, 0x2580u,
+            0x2596u, 0x258Cu, 0x259Eu, 0x259Bu,
+            0x2597u, 0x259Au, 0x2590u, 0x259Cu,
+            0x2584u, 0x2599u, 0x259Fu, 0x2588u
+        };
+        for (uint8_t qm = 0; qm < 16u; qm++) {
+            assert(oct_glyph_codepoint(OCT_GLYPH_QUADRANT, qm) == EXP_QUAD[qm]);
+        }
+
         /* Halfblock LUT spot checks */
         assert(oct_glyph_codepoint(OCT_GLYPH_HALFBLOCK, 0x00) == 0x0020u);
         assert(oct_glyph_codepoint(OCT_GLYPH_HALFBLOCK, 0x01) == 0x2580u); /* ▀ */
         assert(oct_glyph_codepoint(OCT_GLYPH_HALFBLOCK, 0x02) == 0x2584u); /* ▄ */
         assert(oct_glyph_codepoint(OCT_GLYPH_HALFBLOCK, 0x03) == 0x2588u); /* █ */
 
-        /* Synthetic 32x32 RGBA & RGB pattern across all 4 glyph modes x all filter pipelines */
+        /* Synthetic 32x32 RGBA & RGB pattern across all 5 glyph modes x all filter pipelines */
         OctImgRgb pat;
         oct_img_init(&pat);
         assert(oct_img_alloc(&pat, 32, 32, false) == 0);
@@ -249,7 +269,7 @@ int main(void) {
             "luma-1bit", "clahe-stroke-1bit"
         };
         static const uint8_t WHITE[3] = {255, 255, 255};
-        for (int m = 0; m < 4; m++) {
+        for (int m = 0; m < (int)OCT_GLYPH_COUNT; m++) {
             OctGlyphMode mode = (OctGlyphMode)m;
             OctCellGrid tg;
             assert(oct_grid_init(&tg, 8, 4) == 0);
@@ -281,6 +301,98 @@ int main(void) {
             oct_grid_free(&tg);
         }
         oct_img_free(&pat);
+
+        /* 7. Rich related-character selection checks for Quadrant (U+2580..U+259F)
+         *    and Sextant (Block Elements + Thin 1/8 Bars + Smooth Mosaic Diagonals) */
+        {
+            OctCellGrid rg;
+            assert(oct_grid_init(&rg, 1, 1) == 0);
+            OctImgOptions ropt;
+            oct_img_default_options(&ropt);
+            ropt.spec = *oct_img_find_spec("rgb2-fast-24c");
+            ropt.cols = 1;
+            ropt.rows = 1;
+
+            /* 7a. Quadrant: bottom 1/8 horizontal bar -> ▁ (U+2581) */
+            OctImgRgb qh;
+            oct_img_init(&qh);
+            assert(oct_img_alloc(&qh, 8, 8, false) == 0);
+            memset(qh.data, 250, 8 * 8 * 3);
+            for (size_t x = 0; x < 8; x++) {
+                size_t i = (7 * 8 + x) * 3;
+                qh.data[i] = 10; qh.data[i + 1] = 20; qh.data[i + 2] = 30;
+            }
+            ropt.glyph_mode = OCT_GLYPH_QUADRANT;
+            assert(oct_img_render_rgb_to_grid(&qh, &ropt, &rg, 0, 0, NULL, NULL) == 0);
+            assert(rg.cells[0].cp == 0x2581u); /* ▁ */
+            oct_img_free(&qh);
+
+            /* 7b. Quadrant: left 1/8 vertical bar -> ▏ (U+258F) */
+            OctImgRgb qv;
+            oct_img_init(&qv);
+            assert(oct_img_alloc(&qv, 8, 8, false) == 0);
+            memset(qv.data, 250, 8 * 8 * 3);
+            for (size_t y = 0; y < 8; y++) {
+                size_t i = (y * 8 + 0) * 3;
+                qv.data[i] = 200; qv.data[i + 1] = 20; qv.data[i + 2] = 20;
+            }
+            assert(oct_img_render_rgb_to_grid(&qv, &ropt, &rg, 0, 0, NULL, NULL) == 0);
+            assert(rg.cells[0].cp == 0x258Fu); /* ▏ */
+            oct_img_free(&qv);
+
+            /* 7c. Sextant: 50% horizontal split -> ▀ (U+2580) from Block Elements */
+            OctImgRgb shalf;
+            oct_img_init(&shalf);
+            assert(oct_img_alloc(&shalf, 8, 12, false) == 0);
+            for (size_t y = 0; y < 12; y++) {
+                for (size_t x = 0; x < 8; x++) {
+                    size_t i = (y * 8 + x) * 3;
+                    uint8_t v = (y < 6) ? 240u : 20u;
+                    shalf.data[i] = shalf.data[i + 1] = shalf.data[i + 2] = v;
+                }
+            }
+            ropt.glyph_mode = OCT_GLYPH_SEXTANT;
+            assert(oct_img_render_rgb_to_grid(&shalf, &ropt, &rg, 0, 0, NULL, NULL) == 0);
+            assert(rg.cells[0].cp == 0x2580u); /* ▀ */
+            oct_img_free(&shalf);
+
+            /* 7d. Sextant: interior 1/8 vertical bar at col 3 -> U+1FB72 */
+            OctImgRgb sbar;
+            oct_img_init(&sbar);
+            assert(oct_img_alloc(&sbar, 8, 12, false) == 0);
+            memset(sbar.data, 245, 8 * 12 * 3);
+            for (size_t y = 0; y < 12; y++) {
+                size_t i = (y * 8 + 3) * 3;
+                sbar.data[i] = 20; sbar.data[i + 1] = 20; sbar.data[i + 2] = 20;
+            }
+            assert(oct_img_render_rgb_to_grid(&sbar, &ropt, &rg, 0, 0, NULL, NULL) == 0);
+            assert(rg.cells[0].cp == 0x1FB72u);
+            oct_img_free(&sbar);
+
+            /* 7e. Sextant: Smooth Mosaic Diagonal (UL (0,0) to LMR (1, 2/3) -> U+1FB4F) */
+            OctImgRgb sdiag;
+            oct_img_init(&sdiag);
+            assert(oct_img_alloc(&sdiag, 8, 12, false) == 0);
+            for (size_t y = 0; y < 12; y++) {
+                for (size_t x = 0; x < 8; x++) {
+                    size_t i = (y * 8 + x) * 3;
+                    /* below line (0,0)->(8,8): y >= x */
+                    bool below = (2 * (int)y + 1) >= (2 * (int)x + 1);
+                    sdiag.data[i + 0] = below ? 20u : 240u;
+                    sdiag.data[i + 1] = below ? 90u : 240u;
+                    sdiag.data[i + 2] = below ? 220u : 240u;
+                }
+            }
+            assert(oct_img_render_rgb_to_grid(&sdiag, &ropt, &rg, 0, 0, NULL, NULL) == 0);
+            assert(rg.cells[0].cp == 0x1FB4Fu);
+            /* Also verify luma-1bit mono mode emits a valid non-zero codepoint */
+            ropt.spec = *oct_img_find_spec("luma-1bit");
+            assert(oct_img_render_rgb_to_grid(&sdiag, &ropt, &rg, 0, 0, NULL, NULL) == 0);
+            assert(rg.cells[0].cp >= 0x1FB3Cu && rg.cells[0].cp <= 0x1FB67u);
+            oct_img_free(&sdiag);
+
+            oct_grid_free(&rg);
+        }
     }
 
     printf("ALL LIBOCTANT TESTS PASSED! (composited frame = %zu bytes)\n", frame.len);

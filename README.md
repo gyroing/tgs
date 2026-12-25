@@ -2,9 +2,9 @@
 
 [![Multi-Platform Build & Test](https://github.com/gyroing/tgs/actions/workflows/build.yml/badge.svg)](https://github.com/gyroing/tgs/actions/workflows/build.yml) [![Release](https://img.shields.io/github/v/release/gyroing/tgs)](https://github.com/gyroing/tgs/releases) [![License: CC BY 4.0](https://img.shields.io/badge/License-CC%20BY%204.0-lightgrey.svg)](https://creativecommons.org/licenses/by/4.0/) ![C99](https://img.shields.io/badge/Standard-Pure%20C99-blue.svg)
 
-**TGS (Text Graphic Soie)** is a native, pure-C99 terminal web browser built on the lightweight **Soie 0.2.1** HTML5/CSS3 engine (SliTazOS), directly integrated with **liboctant** (Unicode 16.0 Octant, Braille, Sextant, and Half-Block terminal graphics, proportional FreeType/HarfBuzz/FriBidi text, and an embeddable multilingual editor), **QuickJS** (ES2023 JavaScript), **WAMR** (WebAssembly + SIMD + SharedArrayBuffer), **Web Audio**, and **FFmpeg + PulseAudio/ALSA** (video and audio playback).
+**TGS (Text Graphic Soie)** is a native, pure-C99 terminal web browser built on the lightweight **Soie 0.2.1** HTML5/CSS3 engine (SliTazOS), directly integrated with **liboctant** (Unicode 16.0 Octant, Braille, Sextant + Smooth Mosaics, Quadrant + Eighths, and Half-Block terminal graphics, proportional FreeType/HarfBuzz/FriBidi text, and an embeddable multilingual editor), **QuickJS** (ES2023 JavaScript), **WAMR** (WebAssembly + SIMD + SharedArrayBuffer), **Web Audio**, and **FFmpeg + PulseAudio/ALSA** (video and audio playback).
 
-> **Zero GUI / Zero Compositor Architecture:** TGS requires **no X11, no Xvfb, no Wayland, no GTK, no Qt, no SDL, no OpenGL, no Cairo, no Chromium, and no WebKit**. Everything—layout, CSS styling, images, SVG, Canvas 2D, forms, and live video frames—is rasterized in memory and rendered directly inside any POSIX terminal (Termux, Linux console/`fbterm`, SSH, `tmux`/`screen`, WSL/WSL2, macOS, FreeBSD) using **Unicode 16.0 Octant (`2×4`, default)**, **Braille (`2×4`)**, **Sextant (`2×3`)**, or **Half-Block (`1×2`)** characters, native terminal fonts, and differential ANSI updates (**Cell-Diff**).
+> **Zero GUI / Zero Compositor Architecture:** TGS requires **no X11, no Xvfb, no Wayland, no GTK, no Qt, no SDL, no OpenGL, no Cairo, no Chromium, and no WebKit**. Everything—layout, CSS styling, images, SVG, Canvas 2D, forms, and live video frames—is rasterized in memory and rendered directly inside any POSIX terminal (Termux, Linux console/`fbterm`, SSH, `tmux`/`screen`, WSL/WSL2, macOS, FreeBSD) using **Unicode 16.0 Octant (`2×4`, default)**, **Braille (`2×4`)**, **Sextant (`2×3` + smooth mosaics)**, **Quadrant (`2×2` + eighths)**, or **Half-Block (`1×2`)** characters, native terminal fonts, and differential ANSI updates (**Cell-Diff**).
 
 ---
 
@@ -60,18 +60,19 @@ Captured live inside **Termux** on Android using `font_octant/4x8-octant.ttf` ac
 
 ---
 
-## Terminal Font & Glyph Modes (Octant, Braille, Sextant & Half-Block)
+## Terminal Font & Glyph Modes (Octant, Braille, Sextant, Quadrant & Half-Block)
 
 By default, TGS renders graphics, video frames, and `OCT-TTF` text using **Unicode 16.0 Octants (`2×4`)**, which provide the sharpest solid sub-pixel detail when paired with an Octant-capable terminal font (`U+1CD00`–`U+1CDE5`).
 
-**Don't have a Unicode 16.0 Octant font installed yet?** TGS also includes built-in **Braille (`2×4`)**, **Sextant (`2×3`)**, and **Half-Block (`1×2`)** glyph modes that work out of the box on standard terminals — switch anytime via `--glyph <mode>`, the `TGS_GLYPH` environment variable, or live inside the browser with **`Alt+Shift+G`** (`Ctrl+G G`):
+**Don't have a Unicode 16.0 Octant font installed yet?** TGS also includes built-in **Braille (`2×4`)**, **Sextant (`2×3` + Smooth Mosaics & Eighths)**, **Quadrant (`2×2` + Fractional Eighths)**, and **Half-Block (`1×2`)** glyph modes that work out of the box on standard terminals (including PCF/bitmap fonts) — switch anytime via `--glyph <mode>`, the `TGS_GLYPH` environment variable, or live inside the browser with **`Alt+Shift+G`** (`Ctrl+G G`):
 
 | Glyph Mode (`--glyph` / `TGS_GLYPH`) | Cell Grid | Unicode Block | Status Pill | Best For |
 | :--- | :---: | :--- | :---: | :--- |
 | **`octant`** *(default)* | `2×4` (8 solid sub-pixels) | Unicode 16.0 Octants (`U+1CD00`–`U+1CDE5`) | `NAT` / `OCT` | Maximum solid detail (with an Octant font below) |
 | **`braille`** (`brl`) | `2×4` (8 dots) | Braille Patterns (`U+2800`–`U+28FF`) | `/BRL` | High resolution on almost any existing terminal font |
-| **`sextant`** (`sex`, `2x3`) | `2×3` (6 solid sub-pixels) | Unicode 13.0 Legacy Computing (`U+1FB00`–`U+1FB3B`) | `/SEX` | Solid blocks on terminals with Unicode 13.0 fonts |
-| **`halfblock`** (`half`, `1x2`) | `1×2` (2 solid sub-pixels) | Legacy Block Elements (`▀` `▄` `█`) | `/HLF` | Universal fallback on every terminal, SSH, or console |
+| **`sextant`** (`sex`, `2x3`) | `2×3` + `8×12` rich shapes | Legacy Computing (`U+1FB00`–`U+1FB9B`) + Block Elements (`U+2580`–`U+259F`) | `/SEX` | Crisp solid blocks, thin 1/8 borders & smooth diagonals on Unicode 13.0 terminals |
+| **`quadrant`** (`quad`, `qua`, `2x2`) | `2×2` + `1/8` H/V blocks | Standard Block Elements (`U+2580`–`U+259F`: quadrants + `▁..▇`, `▏..▉`) | `/QUA` | High-quality solid blocks & sharp edges on virtually any font (including PCF/console) |
+| **`halfblock`** (`half`, `1x2`) | `1×2` (2 solid sub-pixels) | Legacy Block Elements (`▀` `▄` `█`) | `/HLF` | Minimal universal fallback on every terminal, SSH, or console |
 
 ### Why Unicode 16.0 Octants?
 Introduced in **Unicode 16.0 (2024)**, Octants divide every single monospace character cell into a solid **`2×4` sub-pixel grid** (all 256 possible patterns). This delivers **8 contiguous sub-pixels per cell** — twice the vertical resolution of quadrants and solid/filled unlike sparse Braille dots — using standard UTF-8 over any terminal or SSH connection without Sixel, Kitty, or any graphical compositor.
@@ -113,7 +114,7 @@ See **[font_octant/README.md](font_octant/README.md)** for full installation ste
 
 * **Dual Text Rendering Modes (`Alt+Shift+T` / `F9`):**
   * **`NATIVE` (default):** Crisp text in your terminal's native font with paragraph-level RTL/LTR BiDi alignment, preserved even inside transformed containers and `background-clip: text` headings.
-  * **`OCT-TTF`:** Renders pages with the browser's own `@font-face` and system TTF/OTF fonts via `FreeType + HarfBuzz + FriBidi` onto a 1-bit Octant canvas (`FT_LOAD_TARGET_MONO` for sharp small glyphs `<= 11px`; `--font` accepts absolute, relative `./...`, and `~/...` paths).
+  * **`OCT-RAST` / `OCT-TTF*` (`--text-mode octant`):** By default (`OCT-RAST`), Soie rasterizes anti-aliased `@font-face` and system fonts directly onto the full `4×8` px/cell RGBA buffer so text inherits full anti-aliasing, shadows/gradients, and the active glyph mode (including Octant, Rich Sextant smooth diagonals/eighths, and Rich Quadrant eighths). Passing an external `--font <path.ttf>` override (`OCT-TTF*`, supporting absolute, relative `./...`, and `~/...` paths) routes text through the separate `liboctant_text` FreeType+HarfBuzz+FriBidi engine onto the sub-pixel canvas.
   * **True Layout Reflow & Flicker-Free Rendering:** Changing font scale (`[` / `]`), zoom (`+` / `-` / `0`), or terminal size recalculates layout without clipping; full paints overwrite every row cleanly (`\x1b[r;1H`, no `\x1b[2J` black flashes) and default to each website's own color scheme (toggle dark mode anytime with `--dark`, `SOIE_DARK=1`, `Alt+Shift+D`, or `F12`).
 * **Fast Video & Audio Playback (`ext/media.so`):**
   * Multi-threaded FFmpeg decoding (`2..4` threads, `FRAME + SLICE`) with **Media Source Extensions (MSE)** and SIMD-safe `SWS_BILINEAR` scaling across arbitrary zoom levels.
@@ -166,8 +167,8 @@ TGS preserves the core `soie` HTML/CSS engine while extending the shell, QuickJS
 | **File Upload & Drop** | Drag-and-drop file upload (`Alt+Shift+F` / context menu) | Not supported | `DataTransfer`, `DragEvent`, `ClipboardEvent` + `shell_drop_file()` (works with React/Vue dropzones) |
 | **File Upload & Drop** | Built-in TUI File Browser (`browser/file_browser.c`) | OS/GTK dialog only | Native-font terminal modal for Open (`Ctrl+O`), Upload, Drop, and Save As (`Ctrl+S`) with rename & overwrite prompts |
 | **Terminal Renderer (`liboctant`)** | Zero-GUI pure POSIX TTY frontend | GTK / X11 / Wayland fronts | Zero compositor deps, differential ANSI (**Cell-Diff**), and flicker-free row-by-row painting |
-| **Terminal Renderer (`liboctant`)** | Dual text modes (`Alt+Shift+T` / `F9`) | Raster only | `NATIVE` (terminal font, cell-aligned, zero clip) & `OCT-TTF` (merged 2×4 Octant + site `@font-face` TTFs) |
-| **Terminal Renderer (`liboctant`)** | Multi-glyph rendering modes (`Alt+Shift+G` / `--glyph`) | N/A | `octant` (`2×4`, default), `braille` (`2×4`), `sextant` (`2×3`), and `halfblock` (`1×2`) across images, video, and `OCT-TTF` text (`TGS_GLYPH` env var supported) |
+| **Terminal Renderer (`liboctant`)** | Dual text modes (`Alt+Shift+T` / `F9`) | Raster only | `NATIVE` (terminal font, cell-aligned, zero clip) & `OCT-RAST` / `OCT-TTF*` (engine anti-aliased RGBA text + separate `--font` TTF override engine) |
+| **Terminal Renderer (`liboctant`)** | Multi-glyph rendering modes (`Alt+Shift+G` / `--glyph`) | N/A | `octant` (`2×4`, default), `braille` (`2×4`), `sextant` (`2×3` + smooth mosaics/eighths), `quadrant` (`2×2` + eighths), and `halfblock` (`1×2`) across images, video, and `OCT-TTF` text (`TGS_GLYPH` env var supported) |
 | **Terminal Renderer (`liboctant`)** | Image quantization presets (`Alt+Shift+R` / `F8`) | N/A | `rgb2-fast-24c`, `rgb2-fast-256c`, `fs-err-16c`, `clahe-stroke-1bit`, `luma-1bit`, `lab-km-24c`, `auto` |
 | **Terminal Renderer (`liboctant`)** | Video fast path & Media Source Extensions | Basic GUI blit | Multi-threaded FFmpeg + zero-alloc `2×2` dirty-rect video compositor + PulseAudio/ALSA/`none` |
 | **Terminal Renderer (`liboctant`)** | Terminal viewport fit & Pinch-Zoom (`Alt+Shift+P`) | Fixed window zoom | `SOIE_TERM_FIT` overflow CSS, Pinch-Zoom / Lock-Width mode, and live `resize` events |
@@ -216,9 +217,10 @@ pulseaudio --start 2>/dev/null || true
 ./browser/tgs https://www.youtube.com
 ./browser/tgs https://example.com
 
-# Or run on any terminal without an Octant font using Braille, Sextant, or Half-Block
+# Or run on any terminal without an Octant font using Braille, Sextant, Quadrant, or Half-Block
 ./browser/tgs --glyph braille https://example.com
 ./browser/tgs --glyph sextant https://example.com
+./browser/tgs --glyph quadrant https://example.com
 ./browser/tgs --glyph halfblock https://example.com
 
 # Open local HTML or play local video directly (relative paths supported)
@@ -243,7 +245,7 @@ pulseaudio --start 2>/dev/null || true
 | **Files, Upload & Save** | `Ctrl+O` Open File · `Ctrl+S` Save Page As · `Alt+Shift+F` Drop / Upload File · `F7` / `Alt+Shift+M` / Right-Click Context Menu | `Ctrl+G` + `o`/`a`/`v`/`x` |
 | **Tools & Clipboard** | `Ctrl+F` / `/` Find · `Ctrl+D` Downloads · `Ctrl+K` Bookmarks · `Alt+Shift+B` Toggle Bookmark · `Alt+H` / `Ctrl+H`* History · `F12` Settings · `Ctrl+C`/`X`/`V`/`A` Clipboard · `Ctrl+Space`/`F2` IME (`EN/FA/AR/RU`) | `Ctrl+G` + `f`/`d`/`k`/`m`/`h`/`s`/`i` |
 | **Focus & Zoom** | `Tab` / `Shift+Tab` Focus (`Space`/`Enter` Activate) · `+`/`-`/`0` Zoom · `[`/`]` Font Scale · `Ctrl+Q` / `q` Quit | `Ctrl+G q` (Quit) |
-| **Render Toggles** | `Alt+Shift+T` / `F9` `NATIVE`↔`OCT-TTF` · `Alt+Shift+R` / `F8` Image Spec · `Alt+Shift+G` Glyph Mode (`OCT`/`BRL`/`SEX`/`HLF`) · `Alt+Shift+U` User-Agent · `Alt+Shift+D` Dark/Light · `Alt+Shift+P` Pinch Mode · `Alt+Shift+S` / `F10` Dumb-TTY Shaping | `Ctrl+G` + `T`/`R`/`G`/`U`/`D`/`P`/`S` |
+| **Render Toggles** | `Alt+Shift+T` / `F9` `NATIVE`↔`OCT` · `Alt+Shift+R` / `F8` Image Spec · `Alt+Shift+G` Glyph Mode (`OCT`/`BRL`/`SEX`/`QUA`/`HLF`) · `Alt+Shift+U` User-Agent · `Alt+Shift+D` Dark/Light · `Alt+Shift+P` Pinch Mode · `Alt+Shift+S` / `F10` Dumb-TTY Shaping | `Ctrl+G` + `T`/`R`/`G`/`U`/`D`/`P`/`S` |
 
 ---
 

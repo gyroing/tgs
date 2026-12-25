@@ -203,6 +203,7 @@ void oct_glyph_subdims(OctGlyphMode mode, size_t *out_sub_w, size_t *out_sub_h) 
     switch (mode) {
         case OCT_GLYPH_BRAILLE:   sw = 2u; sh = 4u; break;
         case OCT_GLYPH_SEXTANT:   sw = 2u; sh = 3u; break;
+        case OCT_GLYPH_QUADRANT:  sw = 2u; sh = 2u; break;
         case OCT_GLYPH_HALFBLOCK: sw = 1u; sh = 2u; break;
         case OCT_GLYPH_OCTANT:
         default:                  sw = 2u; sh = 4u; break;
@@ -214,6 +215,7 @@ void oct_glyph_subdims(OctGlyphMode mode, size_t *out_sub_w, size_t *out_sub_h) 
 uint8_t oct_glyph_full_mask(OctGlyphMode mode) {
     switch (mode) {
         case OCT_GLYPH_SEXTANT:   return 0x3Fu;
+        case OCT_GLYPH_QUADRANT:  return 0x0Fu;
         case OCT_GLYPH_HALFBLOCK: return 0x03u;
         case OCT_GLYPH_BRAILLE:
         case OCT_GLYPH_OCTANT:
@@ -261,6 +263,31 @@ static void oct_build_sextant_lut(uint32_t table[256]) {
     }
 }
 
+static void oct_build_quadrant_lut(uint32_t table[256]) {
+    /* Row-major 2x2 mask (bit 0=TL, 1=TR, 2=BL, 3=BR) -> Block Elements U+2580..U+259F */
+    static const uint32_t QUAD_CP[16] = {
+        0x0020u, /* 0000: space */
+        0x2598u, /* 0001: ▘ TL */
+        0x259Du, /* 0010: ▝ TR */
+        0x2580u, /* 0011: ▀ TL+TR */
+        0x2596u, /* 0100: ▖ BL */
+        0x258Cu, /* 0101: ▌ TL+BL */
+        0x259Eu, /* 0110: ▞ TR+BL */
+        0x259Bu, /* 0111: ▛ TL+TR+BL */
+        0x2597u, /* 1000: ▗ BR */
+        0x259Au, /* 1001: ▚ TL+BR */
+        0x2590u, /* 1010: ▐ TR+BR */
+        0x259Cu, /* 1011: ▜ TL+TR+BR */
+        0x2584u, /* 1100: ▄ BL+BR */
+        0x2599u, /* 1101: ▙ TL+BL+BR */
+        0x259Fu, /* 1110: ▟ TR+BL+BR */
+        0x2588u  /* 1111: █ full */
+    };
+    for (size_t i = 0; i < 256; i++) {
+        table[i] = QUAD_CP[i & 0x0Fu];
+    }
+}
+
 static void oct_build_halfblock_lut(uint32_t table[256]) {
     /* 1x2 mask (bit 0 = top, bit 1 = bottom) */
     for (size_t i = 0; i < 256; i++) {
@@ -277,6 +304,7 @@ void oct_build_glyph_lut(OctGlyphMode mode, uint32_t table[256]) {
     switch (mode) {
         case OCT_GLYPH_BRAILLE:   oct_build_braille_lut(table); break;
         case OCT_GLYPH_SEXTANT:   oct_build_sextant_lut(table); break;
+        case OCT_GLYPH_QUADRANT:  oct_build_quadrant_lut(table); break;
         case OCT_GLYPH_HALFBLOCK: oct_build_halfblock_lut(table); break;
         case OCT_GLYPH_OCTANT:
         default:                  oct_build_octant_lut(table); break;
@@ -284,10 +312,10 @@ void oct_build_glyph_lut(OctGlyphMode mode, uint32_t table[256]) {
 }
 
 uint32_t oct_glyph_codepoint(OctGlyphMode mode, uint8_t mask) {
-    static bool init[4] = { false, false, false, false };
-    static uint32_t luts[4][256];
+    static bool init[OCT_GLYPH_COUNT] = { false };
+    static uint32_t luts[OCT_GLYPH_COUNT][256];
     int idx = (int)mode;
-    if (idx < 0 || idx >= 4) idx = 0;
+    if (idx < 0 || idx >= (int)OCT_GLYPH_COUNT) idx = 0;
     if (!init[idx]) {
         oct_build_glyph_lut((OctGlyphMode)idx, luts[idx]);
         init[idx] = true;
@@ -299,6 +327,7 @@ const char *oct_glyph_mode_name(OctGlyphMode mode) {
     switch (mode) {
         case OCT_GLYPH_BRAILLE:   return "braille";
         case OCT_GLYPH_SEXTANT:   return "sextant";
+        case OCT_GLYPH_QUADRANT:  return "quadrant";
         case OCT_GLYPH_HALFBLOCK: return "halfblock";
         case OCT_GLYPH_OCTANT:
         default:                  return "octant";
@@ -309,6 +338,7 @@ const char *oct_glyph_mode_short(OctGlyphMode mode) {
     switch (mode) {
         case OCT_GLYPH_BRAILLE:   return "BRL";
         case OCT_GLYPH_SEXTANT:   return "SEX";
+        case OCT_GLYPH_QUADRANT:  return "QUA";
         case OCT_GLYPH_HALFBLOCK: return "HLF";
         case OCT_GLYPH_OCTANT:
         default:                  return "OCT";
@@ -327,6 +357,11 @@ int oct_parse_glyph_mode(const char *s, OctGlyphMode *out_mode) {
     }
     if (oct_str_eq_ci(s, "sextant") || oct_str_eq_ci(s, "sex") || oct_str_eq_ci(s, "2x3")) {
         *out_mode = OCT_GLYPH_SEXTANT;
+        return 0;
+    }
+    if (oct_str_eq_ci(s, "quadrant") || oct_str_eq_ci(s, "quad") ||
+        oct_str_eq_ci(s, "qua") || oct_str_eq_ci(s, "qud") || oct_str_eq_ci(s, "2x2")) {
+        *out_mode = OCT_GLYPH_QUADRANT;
         return 0;
     }
     if (oct_str_eq_ci(s, "halfblock") || oct_str_eq_ci(s, "half") ||

@@ -44,7 +44,8 @@ int  oct_read_entire_file(const char *path, OctByteBuf *out);
  * Glyph Rendering Modes & Unicode LUTs
  *   - OCT_GLYPH_OCTANT    : Unicode 16.0 Octants (2x4 sub-pixels, default)
  *   - OCT_GLYPH_BRAILLE   : Unicode Braille Patterns (2x4 sub-pixels)
- *   - OCT_GLYPH_SEXTANT   : Unicode 13.0 Sextants (2x3 sub-pixels)
+ *   - OCT_GLYPH_SEXTANT   : Unicode 13.0 Sextants + Smooth Mosaics / Eighths (2x3)
+ *   - OCT_GLYPH_QUADRANT  : Unicode Block Elements Quadrants + Eighths (2x2)
  *   - OCT_GLYPH_HALFBLOCK : Unicode Half Blocks (1x2 sub-pixels)
  * --------------------------------------------------------------------------- */
 
@@ -52,7 +53,9 @@ typedef enum {
     OCT_GLYPH_OCTANT    = 0,
     OCT_GLYPH_BRAILLE   = 1,
     OCT_GLYPH_SEXTANT   = 2,
-    OCT_GLYPH_HALFBLOCK = 3
+    OCT_GLYPH_QUADRANT  = 3,
+    OCT_GLYPH_HALFBLOCK = 4,
+    OCT_GLYPH_COUNT     = 5
 } OctGlyphMode;
 
 void         oct_build_octant_lut(uint32_t table[256]);

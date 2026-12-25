@@ -2,12 +2,13 @@
  * term_render.h — Hybrid Terminal Renderer for Soie built on liboctant.
  *
  * Two unified modes:
- *   - TERM_TEXT_OCTANT (Merged Raster + Browser Font Engine):
- *       Uses Soie's own resolved fonts (site @font-face web fonts + system
- *       default/fallback TTFs) via liboctant_text (FreeType+HarfBuzz+FriBidi)
- *       directly onto the 2x4 Octant subpixel grid — no manual --font needed!
- *       (--font remains available as an optional override; falls back to
- *       Soie's built-in rasterizer if built with NO_TTF=1.)
+ *   - TERM_TEXT_OCTANT (Engine Raster / External TTF Override):
+ *       By default, Soie rasterizes anti-aliased text directly onto the full
+ *       RGBA viewport buffer and liboctant converts it using the active glyph
+ *       mode (Octant, Braille, Rich Sextant, Rich Quadrant, Half-Block).
+ *       When an external --font override is loaded (has_override_ttf), text
+ *       continues to route through the separate liboctant_text TTF engine
+ *       (FreeType+HarfBuzz+FriBidi) onto the sub-pixel canvas.
  *   - TERM_TEXT_NATIVE:
  *       Uses the terminal's native font with soie_fonts_cell_min() layout
  *       alignment (zero text clipping under any zoom), RTL/LTR & CSS alignment,
@@ -85,7 +86,7 @@ typedef struct {
 
 typedef struct {
 	TermTextMode text_mode;
-	OctGlyphMode glyph_mode; /* OCT_GLYPH_OCTANT (default), BRAILLE, SEXTANT, HALFBLOCK */
+	OctGlyphMode glyph_mode; /* OCT_GLYPH_OCTANT (default), BRAILLE, SEXTANT, QUADRANT, HALFBLOCK */
 	OctImgSpec img_spec;
 	int cell_px_w;          /* CSS px per terminal column (default 4) */
 	int cell_px_h;          /* CSS px per terminal row (default 8) */

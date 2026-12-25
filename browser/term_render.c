@@ -260,7 +260,8 @@ void term_renderer_sync_soie_metrics(const TermRenderer *tr) {
 		soie_fonts_cell_min((float)tr->cell_px_w, (float)tr->cell_px_h);
 		soie_fonts_scale(1.0f, 0.0f, 0.0f, 0.0f);
 		soie_fonts_override(NULL);
-	} else {
+	} else if (tr->has_override_ttf) {
+		/* Separate liboctant TTF override engine (--font) */
 		float sy = (tr->cell_px_h > 0) ? (4.0f / (float)tr->cell_px_h) : 0.5f;
 		float scale = (tr->font_scale > 0.1f) ? tr->font_scale : 1.0f;
 		float min_em = (float)OCTANT_MIN_FONT_SIZE / sy;
@@ -268,7 +269,15 @@ void term_renderer_sync_soie_metrics(const TermRenderer *tr) {
 		float fixed_em = (tr->font_size > 0) ? ((float)tr->font_size * scale * pz / sy) : 0.0f;
 		soie_fonts_cell_min(0, 0);
 		soie_fonts_scale(scale, min_em, fixed_em, sy);
-		soie_fonts_override((tr->has_override_ttf && tr->override_font_path[0]) ? tr->override_font_path : NULL);
+		soie_fonts_override(tr->override_font_path[0] ? tr->override_font_path : NULL);
+	} else {
+		/* Engine-native rasterized text: Soie draws anti-aliased glyphs into RGBA */
+		float scale = (tr->font_scale > 0.1f) ? tr->font_scale : 1.0f;
+		float pz = (tr->page_zoom > 0.05f) ? tr->page_zoom : 1.0f;
+		float fixed_em = (tr->font_size > 0) ? ((float)tr->font_size * scale * pz) : 0.0f;
+		soie_fonts_cell_min(0, 0);
+		soie_fonts_scale(scale, 0.0f, fixed_em, 0.0f);
+		soie_fonts_override(NULL);
 	}
 }
 
@@ -354,7 +363,7 @@ const char *term_text_mode_name(const TermRenderer *tr) {
 	if (tr->text_mode == TERM_TEXT_NATIVE)
 		return "NATIVE";
 #ifndef OCTANT_NO_TTF
-	return tr->has_override_ttf ? "OCT-TTF*" : "OCT-TTF";
+	return tr->has_override_ttf ? "OCT-TTF*" : "OCT-RAST";
 #else
 	return "OCT-RAST";
 #endif
@@ -371,14 +380,14 @@ TermTextMode term_renderer_toggle_text_mode(TermRenderer *tr) {
 
 void term_renderer_set_glyph_mode(TermRenderer *tr, OctGlyphMode mode) {
 	if (!tr) return;
-	if ((int)mode < 0 || (int)mode > (int)OCT_GLYPH_HALFBLOCK)
+	if ((int)mode < 0 || (int)mode >= (int)OCT_GLYPH_COUNT)
 		mode = OCT_GLYPH_OCTANT;
 	tr->glyph_mode = mode;
 }
 
 OctGlyphMode term_renderer_cycle_glyph_mode(TermRenderer *tr) {
 	if (!tr) return OCT_GLYPH_OCTANT;
-	tr->glyph_mode = (OctGlyphMode)(((int)tr->glyph_mode + 1) % 4);
+	tr->glyph_mode = (OctGlyphMode)(((int)tr->glyph_mode + 1) % (int)OCT_GLYPH_COUNT);
 	return tr->glyph_mode;
 }
 
@@ -411,12 +420,19 @@ void term_renderer_begin_paint(TermRenderer *tr) {
 		return;
 	span_list_clear(&tr->spans);
 	term_renderer_sync_soie_metrics(tr);
-#ifdef OCTANT_NO_TTF
 	if (tr->text_mode == TERM_TEXT_OCTANT) {
+#ifndef OCTANT_NO_TTF
+		/* Default render mode: let Soie rasterize anti-aliased text directly onto RGBA.
+		 * External --font override keeps the separate liboctant TTF text_sink path. */
+		if (!tr->has_override_ttf) {
+			soie_set_text_sink(NULL, NULL, 0);
+			return;
+		}
+#else
 		soie_set_text_sink(NULL, NULL, 0);
 		return;
-	}
 #endif
+	}
 	soie_set_text_sink(term_text_sink_cb, &tr->spans, 1);
 }
 
@@ -1121,6 +1137,45 @@ static void overlay_octant_ttf_spans(
 }
 #endif
 
+static void overlay_selection_tint(
+	const TermRenderer *tr,
+	OctCellGrid *grid,
+	int dst_col,
+	int dst_row,
+	int c0, int r0, int c1, int r1
+) {
+	if (!tr || tr->sel_count <= 0 || !grid || !grid->cells)
+		return;
+	static const uint8_t SEL_BG[3] = {34, 98, 198};
+	for (int r = r0; r < r1; r++) {
+		int gr = dst_row + r;
+		if (gr < 0 || (size_t)gr >= grid->rows)
+			continue;
+		for (int c = c0; c < c1; c++) {
+			int gc = dst_col + c;
+			if (gc < 0 || (size_t)gc >= grid->cols)
+				continue;
+			if (!cell_is_selected(tr, c, r))
+				continue;
+			OctCell *cell = &grid->cells[(size_t)gr * grid->cols + (size_t)gc];
+			if (cell->cp == 0x0020u || !(cell->flags & OCT_CELL_HAS_FG)) {
+				memcpy(cell->bg, SEL_BG, 3);
+				cell->flags |= OCT_CELL_HAS_BG;
+			} else {
+				if (cell->flags & OCT_CELL_HAS_BG) {
+					for (int k = 0; k < 3; k++)
+						cell->bg[k] = (uint8_t)(((uint32_t)cell->bg[k] * 110u + (uint32_t)SEL_BG[k] * 145u) / 255u);
+				} else {
+					memcpy(cell->bg, SEL_BG, 3);
+					cell->flags |= OCT_CELL_HAS_BG;
+				}
+				for (int k = 0; k < 3; k++)
+					cell->fg[k] = (uint8_t)(((uint32_t)cell->fg[k] * 140u + (uint32_t)SEL_BG[k] * 115u) / 255u);
+			}
+		}
+	}
+}
+
 int term_renderer_composite_rect(
 	TermRenderer *tr,
 	OctCellGrid *dst_grid,
@@ -1162,14 +1217,16 @@ int term_renderer_composite_rect(
 		return -1;
 	}
 
-	if (tr->spans.count > 0) {
-		if (tr->text_mode == TERM_TEXT_NATIVE) {
+	if (tr->text_mode == TERM_TEXT_NATIVE) {
+		if (tr->spans.count > 0)
 			overlay_native_spans(tr, dst_grid, dst_col, dst_row, cols, rows, c0, r0, c1, r1);
-		} else {
+	} else if (tr->has_override_ttf) {
 #ifndef OCTANT_NO_TTF
+		if (tr->spans.count > 0)
 			overlay_octant_ttf_spans(tr, dst_grid, dst_col, dst_row, cols, rows, c0, r0, c1, r1);
 #endif
-		}
+	} else if (tr->sel_count > 0) {
+		overlay_selection_tint(tr, dst_grid, dst_col, dst_row, c0, r0, c1, r1);
 	}
 	return 0;
 }

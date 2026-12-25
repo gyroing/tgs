@@ -51,9 +51,9 @@ static void usage(const char *prog) {
 		"  --cell WxH             CSS px per cell (default 4x8)\n"
 		"  --zoom F               Page zoom factor (default 1.0)\n"
 		"  --mode <spec>          Image filter spec (default rgb2-fast-24c)\n"
-		"  --glyph <mode>         Glyph mode: octant (default) | braille | sextant | halfblock [env: TGS_GLYPH]\n"
-		"  --text-mode <m>        octant (merged browser TTF) | native\n"
-		"  --font <path.ttf>      Optional TTF override\n"
+		"  --glyph <mode>         Glyph mode: octant (default) | braille | sextant | quadrant | halfblock [env: TGS_GLYPH]\n"
+		"  --text-mode <m>        octant (engine raster; --font uses liboctant TTF) | native\n"
+		"  --font <path.ttf>      External TTF override via separate liboctant TTF engine\n"
 		"  --font-size <px>       Force Octant-TTF size in px (default 0 = CSS em)\n"
 		"  --font-scale <mult>    Octant-TTF scale multiplier (default 1.0)\n"
 		"  --no-shape             Disable pure-C99 Persian/Arabic shaping in native mode\n"
@@ -166,7 +166,7 @@ int main(int argc, char **argv) {
 	if (glyph_s) {
 		OctGlyphMode gm = OCT_GLYPH_OCTANT;
 		if (oct_parse_glyph_mode(glyph_s, &gm) != 0) {
-			fprintf(stderr, "Invalid --glyph mode: %s (expected octant|braille|sextant|halfblock)\n", glyph_s);
+			fprintf(stderr, "Invalid --glyph mode: %s (expected octant|braille|sextant|quadrant|halfblock)\n", glyph_s);
 			term_renderer_free(&tr);
 			soie_node_free(doc);
 			return 1;

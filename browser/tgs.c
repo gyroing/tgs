@@ -133,9 +133,9 @@ static const TgsCmdEntry TGS_COMMANDS[] = {
 	{ CMD_CONTEXT_MENU,     'x', "F7 / Alt+Shift+M",  "Ctrl+G x", "Context Menu" },
 	{ CMD_DROP_FILE,        'v', "Alt+Shift+F",       "Ctrl+G v", "Drop / Upload File Here" },
 	{ CMD_CYCLE_IME,        'i', "F2 / Ctrl+Space",   "Ctrl+G i", "Cycle Built-in IME (EN/FA/AR/RU)" },
-	{ CMD_TOGGLE_TEXT_MODE, 'T', "F9 / Alt+Shift+T",  "Ctrl+G T", "Toggle Text Mode (NATIVE/OCT-TTF)" },
+	{ CMD_TOGGLE_TEXT_MODE, 'T', "F9 / Alt+Shift+T",  "Ctrl+G T", "Toggle Text Mode (NATIVE/OCT-RAST)" },
 	{ CMD_CYCLE_IMG_SPEC,   'R', "F8 / Alt+Shift+R",  "Ctrl+G R", "Cycle Image Render Spec" },
-	{ CMD_CYCLE_GLYPH,      'G', "Alt+Shift+G",       "Ctrl+G G", "Cycle Glyph Mode (OCT/BRL/SEX/HLF)" },
+	{ CMD_CYCLE_GLYPH,      'G', "Alt+Shift+G",       "Ctrl+G G", "Cycle Glyph Mode (OCT/BRL/SEX/QUA/HLF)" },
 	{ CMD_CYCLE_UA,         'U', "Alt+Shift+U",       "Ctrl+G U", "Cycle User-Agent Mode" },
 	{ CMD_TOGGLE_DARK,      'D', "Alt+Shift+D",       "Ctrl+G D", "Toggle Dark / Light Theme" },
 	{ CMD_TOGGLE_PINCH,     'P', "Alt+Shift+P",       "Ctrl+G P", "Toggle Pinch / Lock-Width Mode" },
@@ -3715,12 +3715,12 @@ static void print_usage(const char *prog) {
 		"Usage: %s [options] [url|about:tgs|local_file.html|video.webm]\n"
 		"  --ua <mode|string>     User-Agent: mobile (default) | auto | desktop |\n"
 		"                         mobile-strict | soie | custom UA string\n"
-		"  --text-mode <m>        native (default) | octant (merged browser TTF)\n"
+		"  --text-mode <m>        native (default) | octant (engine raster; --font uses liboctant TTF)\n"
 		"  --mode <spec>          Image filter spec (rgb2-fast-24c, rgb2-fast-256c, fs-err-16c,\n"
 		"                         clahe-stroke-1bit, luma-1bit, lab-km-24c, auto)\n"
 		"  --glyph <mode>         Glyph mode: octant (default, 2x4) | braille (2x4) |\n"
-		"                         sextant (2x3) | halfblock (1x2) [env: TGS_GLYPH]\n"
-		"  --font <path.ttf>      Optional TTF override in OCT-TTF mode\n"
+		"                         sextant (2x3) | quadrant (2x2) | halfblock (1x2) [env: TGS_GLYPH]\n"
+		"  --font <path.ttf>      External TTF override via separate liboctant TTF engine\n"
 		"  --font-size <px>       Force fixed Octant-TTF px (default: 0 = follow CSS em)\n"
 		"  --font-scale <mult>    Multiplier on Octant-TTF font size (default: 1.0)\n"
 		"  --cell <WxH>           CSS pixels per terminal cell (default: 4x8)\n"
@@ -3873,7 +3873,7 @@ int main(int argc, char **argv) {
 		OctGlyphMode gm = OCT_GLYPH_OCTANT;
 		if (oct_parse_glyph_mode(glyph_opt, &gm) != 0) {
 			fprintf(stderr, "Invalid --glyph mode: %s\n"
-				"Expected: octant, braille, sextant, or halfblock.\n",
+				"Expected: octant, braille, sextant, quadrant, or halfblock.\n",
 				glyph_opt);
 			return 1;
 		}

@@ -3094,11 +3094,11 @@ static void ansi16_pick(const Styler *st, const uint8_t *pixels, const uint8_t *
 #define ANSI16_D_SAT 1.30f      /* >1 pushes colours slightly more saturated before matching (fights grey) */
 #define ANSI16_D_LW 0.8f       /* lightness weight in the pair search (colour weight is 1) */
 
-static uint32_t GLYPH_TABLES[4][256];
+static uint32_t GLYPH_TABLES[OCT_GLYPH_COUNT][256];
 
 static inline const uint32_t *glyph_lut_for(OctGlyphMode mode) {
     int idx = (int)mode;
-    if (idx < 0 || idx >= 4) idx = 0;
+    if (idx < 0 || idx >= (int)OCT_GLYPH_COUNT) idx = 0;
     return GLYPH_TABLES[idx];
 }
 
@@ -3565,6 +3565,807 @@ static void ui_cluster_cell_exact(
     }
 }
 
+/* ---------------------------------------------------------------------------
+ * Rich Shape Matching for Quadrant (U+2580..U+259F, 8x8) and
+ * Sextant (U+1FB00..U+1FB9B + U+2580..U+259F, 8x12)
+ * --------------------------------------------------------------------------- */
+
+typedef struct {
+    uint32_t cp;
+    uint8_t  fg[3];
+    uint8_t  bg[3];
+    bool     has_fg;
+    bool     has_bg;
+} UiRichCell;
+
+typedef struct {
+    uint32_t cp_pos;
+    uint32_t cp_neg;
+    uint8_t  x0[12];
+    uint8_t  x1[12];
+    uint8_t  n1;
+} SextantSpanShape;
+
+#define SEXTANT_SPAN_SHAPE_COUNT 27
+
+static SextantSpanShape SEXTANT_SPAN_SHAPES[SEXTANT_SPAN_SHAPE_COUNT];
+static uint64_t INV_Q24_96[97];
+
+static inline uint64_t ui_wsq(uint64_t r, uint64_t g, uint64_t b) {
+    /* Perceptual RGB weighting (3*R^2 + 4*G^2 + 2*B^2): exact variance
+     * minimization under weighted Euclidean norm. */
+    return 3u * r * r + 4u * g * g + 2u * b * b;
+}
+
+static inline void oct_ui_eval_dims(OctGlyphMode mode, size_t *out_ew, size_t *out_eh) {
+    if (mode == OCT_GLYPH_QUADRANT) {
+        *out_ew = 8u;
+        *out_eh = 8u;
+    } else if (mode == OCT_GLYPH_SEXTANT) {
+        *out_ew = 8u;
+        *out_eh = 12u;
+    } else {
+        oct_glyph_subdims(mode, out_ew, out_eh);
+    }
+}
+
+static void oct_init_rich_shape_tables(void) {
+    static const struct {
+        uint32_t cp_pos;
+        uint32_t cp_neg;
+        int      x0_2, y0_3; /* point 0 = (x0_2 / 2, y0_3 / 3) */
+        int      x1_2, y1_3; /* point 1 = (x1_2 / 2, y1_3 / 3) */
+    } DIAGS[22] = {
+        /* U+1FB3C..U+1FB51 (lower side); complements U+1FB52..U+1FB67 (upper side) */
+        { 0x1FB3Cu, 0x1FB52u, 0, 2, 1, 3 },
+        { 0x1FB3Du, 0x1FB53u, 0, 2, 2, 3 },
+        { 0x1FB3Eu, 0x1FB54u, 0, 1, 1, 3 },
+        { 0x1FB3Fu, 0x1FB55u, 0, 1, 2, 3 },
+        { 0x1FB40u, 0x1FB56u, 0, 0, 1, 3 },
+        { 0x1FB41u, 0x1FB57u, 0, 1, 1, 0 },
+        { 0x1FB42u, 0x1FB58u, 0, 1, 2, 0 },
+        { 0x1FB43u, 0x1FB59u, 0, 2, 1, 0 },
+        { 0x1FB44u, 0x1FB5Au, 0, 2, 2, 0 },
+        { 0x1FB45u, 0x1FB5Bu, 0, 3, 1, 0 },
+        { 0x1FB46u, 0x1FB5Cu, 0, 2, 2, 1 },
+        { 0x1FB47u, 0x1FB5Du, 1, 3, 2, 2 },
+        { 0x1FB48u, 0x1FB5Eu, 0, 3, 2, 2 },
+        { 0x1FB49u, 0x1FB5Fu, 1, 3, 2, 1 },
+        { 0x1FB4Au, 0x1FB60u, 0, 3, 2, 1 },
+        { 0x1FB4Bu, 0x1FB61u, 1, 3, 2, 0 },
+        { 0x1FB4Cu, 0x1FB62u, 1, 0, 2, 1 },
+        { 0x1FB4Du, 0x1FB63u, 0, 0, 2, 1 },
+        { 0x1FB4Eu, 0x1FB64u, 1, 0, 2, 2 },
+        { 0x1FB4Fu, 0x1FB65u, 0, 0, 2, 2 },
+        { 0x1FB50u, 0x1FB66u, 1, 0, 2, 3 },
+        { 0x1FB51u, 0x1FB67u, 0, 1, 2, 2 }
+    };
+
+    INV_Q24_96[0] = 0u;
+    for (uint64_t k = 1u; k <= 96u; k++) {
+        INV_Q24_96[k] = (((uint64_t)1u << 24) + (k >> 1)) / k;
+    }
+
+    for (int i = 0; i < 22; i++) {
+        SextantSpanShape *sh = &SEXTANT_SPAN_SHAPES[i];
+        sh->cp_pos = DIAGS[i].cp_pos;
+        sh->cp_neg = DIAGS[i].cp_neg;
+        /* Coordinates scaled to 8x12 grid (pixel centers at (x+0.5, y+0.5),
+         * integer-scaled by 2 -> (2*x+1, 2*y+1), endpoints at (4*x_2*2, 4*y_3*2)). */
+        int px0 = DIAGS[i].x0_2 * 8;
+        int py0 = DIAGS[i].y0_3 * 8;
+        int dx = (DIAGS[i].x1_2 - DIAGS[i].x0_2) * 8;
+        int dy = (DIAGS[i].y1_3 - DIAGS[i].y0_3) * 8;
+        uint8_t n1 = 0u;
+        for (int y = 0; y < 12; y++) {
+            int cy = 2 * y + 1;
+            uint8_t lo = 8u, hi = 0u;
+            for (int x = 0; x < 8; x++) {
+                int cx = 2 * x + 1;
+                if (dx * (cy - py0) - dy * (cx - px0) >= 0) {
+                    if ((uint8_t)x < lo) lo = (uint8_t)x;
+                    hi = (uint8_t)(x + 1);
+                }
+            }
+            if (hi > lo) {
+                sh->x0[y] = lo;
+                sh->x1[y] = hi;
+                n1 = (uint8_t)(n1 + (hi - lo));
+            } else {
+                sh->x0[y] = 0u;
+                sh->x1[y] = 0u;
+            }
+        }
+        sh->n1 = n1;
+    }
+
+    /* Quarter triangles U+1FB6C..U+1FB6F (complements U+1FB68..U+1FB6B)
+     * and upper+lower triangular half block U+1FB9A (complement U+1FB9B) */
+    static const uint32_t TRI_POS[5] = { 0x1FB6Cu, 0x1FB6Du, 0x1FB6Eu, 0x1FB6Fu, 0x1FB9Au };
+    static const uint32_t TRI_NEG[5] = { 0x1FB68u, 0x1FB69u, 0x1FB6Au, 0x1FB6Bu, 0x1FB9Bu };
+    for (int t = 0; t < 5; t++) {
+        SextantSpanShape *sh = &SEXTANT_SPAN_SHAPES[22 + t];
+        sh->cp_pos = TRI_POS[t];
+        sh->cp_neg = TRI_NEG[t];
+        uint8_t n1 = 0u;
+        for (int y = 0; y < 12; y++) {
+            /* Normalized centers: u = (2x+1)/16, v = (2y+1)/24.
+             * Compare on common denominator 48: U = 3*(2x+1), V = 2*(2y+1), 1 = 48. */
+            int V = 2 * (2 * y + 1);
+            uint8_t lo = 8u, hi = 0u;
+            for (int x = 0; x < 8; x++) {
+                int U = 3 * (2 * x + 1);
+                bool inside = false;
+                if (t == 0)      inside = (U < V && U < 48 - V);             /* left 1/4 */
+                else if (t == 1) inside = (V < U && V < 48 - U);             /* upper 1/4 */
+                else if (t == 2) inside = (U > V && U > 48 - V);             /* right 1/4 */
+                else if (t == 3) inside = (V > U && V > 48 - U);             /* lower 1/4 */
+                else             inside = (V < U && V < 48 - U) ||
+                                          (V > U && V > 48 - U);             /* upper+lower */
+                if (inside) {
+                    if ((uint8_t)x < lo) lo = (uint8_t)x;
+                    hi = (uint8_t)(x + 1);
+                }
+            }
+            if (hi > lo) {
+                sh->x0[y] = lo;
+                sh->x1[y] = hi;
+                n1 = (uint8_t)(n1 + (hi - lo));
+            } else {
+                sh->x0[y] = 0u;
+                sh->x1[y] = 0u;
+            }
+        }
+        sh->n1 = n1;
+    }
+}
+
+static void ui_match_quadrant_rich(
+    const uint8_t px[64][3],
+    bool want_color,
+    bool exact,
+    UiRichCell *out
+) {
+    /* All 19 unique solid shapes in Unicode Block Elements U+2580..U+259F:
+     *   - 7 unique 2x2 quadrants (▀ ▌ ▘ ▝ ▖ ▗ ▞, covering all 14 non-trivial masks via swap)
+     *   - 6 fractional lower horizontal eighths (▁ ▂ ▃ ▅ ▆ ▇, covering 1/8..7/8 top & bottom)
+     *   - 6 fractional left vertical eighths    (▏ ▎ ▍ ▋ ▊ ▉, covering 1/8..7/8 left & right)
+     * Every shape has pixel count n1 = 8*k (k=1..7), so INV420[k] = 420/k is exact. */
+    static const uint64_t INV420[8] = { 0u, 420u, 210u, 140u, 105u, 84u, 70u, 60u };
+
+    if (!want_color) {
+        uint8_t row_on[8] = {0}, col_on[8] = {0}, q_on[4] = {0};
+        uint8_t tot_on = 0u;
+        for (int y = 0; y < 8; y++) {
+            int qy = (y >= 4) ? 2 : 0;
+            for (int x = 0; x < 8; x++) {
+                const uint8_t *p = px[y * 8 + x];
+                if (77u * p[0] + 150u * p[1] + 29u * p[2] >= 32768u) {
+                    row_on[y]++;
+                    col_on[x]++;
+                    q_on[qy + (x >= 4 ? 1 : 0)]++;
+                    tot_on++;
+                }
+            }
+        }
+        out->has_fg = true;
+        out->has_bg = true;
+        if (tot_on == 0u)  { out->cp = 0x0020u; return; }
+        if (tot_on == 64u) { out->cp = 0x2588u; return; }
+
+        int best_val = -1000;
+        uint32_t best_cp = 0x0020u;
+        /* Check all 14 non-trivial 2x2 quadrants (direct positive codepoints) */
+        for (uint8_t m = 1u; m < 15u; m++) {
+            int k1 = 0, n1 = 0;
+            for (int q = 0; q < 4; q++) {
+                if (m & (1u << q)) { k1 += q_on[q]; n1 += 16; }
+            }
+            int val = 2 * k1 - n1;
+            if (val > best_val) { best_val = val; best_cp = GLYPH_TABLES[OCT_GLYPH_QUADRANT][m]; }
+        }
+        /* Fractional lower 1/8..7/8 (U+2581..2587, skip 4/8) + upper 1/8 (▔ U+2594) */
+        static const uint32_t LH_CP[8] = { 0, 0x2581u, 0x2582u, 0x2583u, 0, 0x2585u, 0x2586u, 0x2587u };
+        int acc = 0;
+        for (int k = 1; k <= 7; k++) {
+            acc += row_on[8 - k];
+            if (k == 4) continue;
+            int val = 2 * acc - k * 8;
+            if (val > best_val) { best_val = val; best_cp = LH_CP[k]; }
+        }
+        {
+            int val = 2 * (int)row_on[0] - 8;
+            if (val > best_val) { best_val = val; best_cp = 0x2594u; } /* ▔ */
+        }
+        /* Fractional left 1/8..7/8 (U+258F..2589, skip 4/8) + right 1/8 (▕ U+2595) */
+        static const uint32_t LV_CP[8] = { 0, 0x258Fu, 0x258Eu, 0x258Du, 0, 0x258Bu, 0x258Au, 0x2589u };
+        acc = 0;
+        for (int k = 1; k <= 7; k++) {
+            acc += col_on[k - 1];
+            if (k == 4) continue;
+            int val = 2 * acc - k * 8;
+            if (val > best_val) { best_val = val; best_cp = LV_CP[k]; }
+        }
+        {
+            int val = 2 * (int)col_on[7] - 8;
+            if (val > best_val) { best_val = val; best_cp = 0x2595u; } /* ▕ */
+        }
+        /* Compare against empty/full too */
+        if (0 > best_val) { best_val = 0; best_cp = 0x0020u; }
+        if (2 * (int)tot_on - 64 > best_val) { best_cp = 0x2588u; }
+        out->cp = best_cp;
+        return;
+    }
+
+    uint32_t row_s[8][3];
+    uint32_t col_s[8][3];
+    uint32_t q_s[4][3];
+    memset(row_s, 0, sizeof(row_s));
+    memset(col_s, 0, sizeof(col_s));
+    memset(q_s, 0, sizeof(q_s));
+
+    uint8_t min_r = px[0][0], max_r = min_r;
+    uint8_t min_g = px[0][1], max_g = min_g;
+    uint8_t min_b = px[0][2], max_b = min_b;
+    uint32_t tot_r = 0, tot_g = 0, tot_b = 0;
+
+    for (int y = 0; y < 8; y++) {
+        int qy = (y >= 4) ? 2 : 0;
+        for (int x = 0; x < 8; x++) {
+            const uint8_t *p = px[y * 8 + x];
+            uint8_t r = p[0], g = p[1], b = p[2];
+            if (r < min_r) min_r = r; else if (r > max_r) max_r = r;
+            if (g < min_g) min_g = g; else if (g > max_g) max_g = g;
+            if (b < min_b) min_b = b; else if (b > max_b) max_b = b;
+            tot_r += r; tot_g += g; tot_b += b;
+            row_s[y][0] += r; row_s[y][1] += g; row_s[y][2] += b;
+            col_s[x][0] += r; col_s[x][1] += g; col_s[x][2] += b;
+            int qi = qy + (x >= 4 ? 1 : 0);
+            q_s[qi][0] += r; q_s[qi][1] += g; q_s[qi][2] += b;
+        }
+    }
+
+    uint8_t flat_tol = exact ? 0u : 3u;
+    if ((uint8_t)(max_r - min_r) <= flat_tol &&
+        (uint8_t)(max_g - min_g) <= flat_tol &&
+        (uint8_t)(max_b - min_b) <= flat_tol) {
+        out->cp = 0x0020u;
+        out->bg[0] = (uint8_t)((tot_r + 32u) >> 6);
+        out->bg[1] = (uint8_t)((tot_g + 32u) >> 6);
+        out->bg[2] = (uint8_t)((tot_b + 32u) >> 6);
+        memcpy(out->fg, out->bg, 3);
+        out->has_fg = false;
+        out->has_bg = true;
+        return;
+    }
+
+    uint64_t best_score = 0u;
+    uint32_t best_cp = 0x2580u;
+    uint32_t best_r1 = 0u, best_g1 = 0u, best_b1 = 0u;
+    uint32_t best_n1 = 32u;
+
+    #define QUAD_TRY(CP_VAL, R1, G1, B1, K_EIGHTHS) do { \
+        uint64_t _r1 = (R1), _g1 = (G1), _b1 = (B1); \
+        uint64_t _r2 = tot_r - _r1, _g2 = tot_g - _g1, _b2 = tot_b - _b1; \
+        uint64_t _sc = ui_wsq(_r1, _g1, _b1) * INV420[(K_EIGHTHS)] + \
+                       ui_wsq(_r2, _g2, _b2) * INV420[8u - (K_EIGHTHS)]; \
+        if (_sc > best_score) { \
+            best_score = _sc; \
+            best_cp = (CP_VAL); \
+            best_r1 = (uint32_t)_r1; best_g1 = (uint32_t)_g1; best_b1 = (uint32_t)_b1; \
+            best_n1 = (uint32_t)((K_EIGHTHS) * 8u); \
+        } \
+    } while (0)
+
+    /* 1. Standard 2x2 Quadrants first (cleanest tie-breaking) */
+    QUAD_TRY(0x2580u, q_s[0][0] + q_s[1][0], q_s[0][1] + q_s[1][1], q_s[0][2] + q_s[1][2], 4u); /* ▀ */
+    QUAD_TRY(0x258Cu, q_s[0][0] + q_s[2][0], q_s[0][1] + q_s[2][1], q_s[0][2] + q_s[2][2], 4u); /* ▌ */
+    QUAD_TRY(0x2598u, q_s[0][0], q_s[0][1], q_s[0][2], 2u); /* ▘ TL */
+    QUAD_TRY(0x259Du, q_s[1][0], q_s[1][1], q_s[1][2], 2u); /* ▝ TR */
+    QUAD_TRY(0x2596u, q_s[2][0], q_s[2][1], q_s[2][2], 2u); /* ▖ BL */
+    QUAD_TRY(0x2597u, q_s[3][0], q_s[3][1], q_s[3][2], 2u); /* ▗ BR */
+    QUAD_TRY(0x259Eu, q_s[1][0] + q_s[2][0], q_s[1][1] + q_s[2][1], q_s[1][2] + q_s[2][2], 4u); /* ▞ */
+
+    /* 2. Fractional lower horizontal eighths ▁ ▂ ▃ ▅ ▆ ▇ (1/8..7/8 bottom; swap covers top) */
+    {
+        static const uint32_t LH_CP[8] = { 0, 0x2581u, 0x2582u, 0x2583u, 0, 0x2585u, 0x2586u, 0x2587u };
+        uint32_t ar = 0, ag = 0, ab = 0;
+        for (uint32_t k = 1u; k <= 7u; k++) {
+            ar += row_s[8u - k][0];
+            ag += row_s[8u - k][1];
+            ab += row_s[8u - k][2];
+            if (k == 4u) continue;
+            QUAD_TRY(LH_CP[k], ar, ag, ab, k);
+        }
+    }
+
+    /* 3. Fractional left vertical eighths ▏ ▎ ▍ ▋ ▊ ▉ (1/8..7/8 left; swap covers right) */
+    {
+        static const uint32_t LV_CP[8] = { 0, 0x258Fu, 0x258Eu, 0x258Du, 0, 0x258Bu, 0x258Au, 0x2589u };
+        uint32_t ar = 0, ag = 0, ab = 0;
+        for (uint32_t k = 1u; k <= 7u; k++) {
+            ar += col_s[k - 1u][0];
+            ag += col_s[k - 1u][1];
+            ab += col_s[k - 1u][2];
+            if (k == 4u) continue;
+            QUAD_TRY(LV_CP[k], ar, ag, ab, k);
+        }
+    }
+
+    #undef QUAD_TRY
+
+    uint32_t n2 = 64u - best_n1;
+    uint8_t fg[3] = {
+        (uint8_t)((best_r1 + (best_n1 >> 1)) / best_n1),
+        (uint8_t)((best_g1 + (best_n1 >> 1)) / best_n1),
+        (uint8_t)((best_b1 + (best_n1 >> 1)) / best_n1)
+    };
+    uint8_t bg[3] = {
+        (uint8_t)(((tot_r - best_r1) + (n2 >> 1)) / n2),
+        (uint8_t)(((tot_g - best_g1) + (n2 >> 1)) / n2),
+        (uint8_t)(((tot_b - best_b1) + (n2 >> 1)) / n2)
+    };
+
+    if (fg[0] == bg[0] && fg[1] == bg[1] && fg[2] == bg[2]) {
+        out->cp = 0x0020u;
+        memcpy(out->fg, bg, 3);
+        memcpy(out->bg, bg, 3);
+        out->has_fg = false;
+        out->has_bg = true;
+    } else {
+        out->cp = best_cp;
+        memcpy(out->fg, fg, 3);
+        memcpy(out->bg, bg, 3);
+        out->has_fg = true;
+        out->has_bg = true;
+    }
+}
+
+static void ui_match_sextant_rich(
+    const uint8_t px[96][3],
+    bool want_color,
+    bool exact,
+    UiRichCell *out
+) {
+    /* Enriched Sextant matcher on 8x12 grid (96 sub-pixels):
+     *   1. Block Elements U+2580..U+259F: Quadrants + Fractional 1/8..7/8 H & V
+     *   2. Unicode 13.0 Sextants U+1FB00..U+1FB3B (all 64 2x3 patterns)
+     *   3. Thin 1/8 interior bars & L-corners U+1FB70..U+1FB80
+     *   4. Smooth Mosaic Diagonals U+1FB3C..U+1FB67, Quarter Triangles U+1FB68..U+1FB6F,
+     *      and Triangular Half Blocks U+1FB9A..U+1FB9B */
+
+    if (!want_color) {
+        uint8_t bits[96];
+        uint8_t row_on[12] = {0}, col_on[8] = {0}, q_on[4] = {0}, s_on[6] = {0};
+        uint8_t row_pre[12][9];
+        uint8_t tot_on = 0u;
+        for (int y = 0; y < 12; y++) {
+            int qy = (y >= 6) ? 2 : 0;
+            int sy = (y < 4) ? 0 : ((y < 8) ? 2 : 4);
+            uint8_t acc = 0u;
+            row_pre[y][0] = 0u;
+            for (int x = 0; x < 8; x++) {
+                const uint8_t *p = px[y * 8 + x];
+                uint8_t b = (77u * p[0] + 150u * p[1] + 29u * p[2] >= 32768u) ? 1u : 0u;
+                bits[y * 8 + x] = b;
+                acc = (uint8_t)(acc + b);
+                row_pre[y][x + 1] = acc;
+                if (b) {
+                    row_on[y]++;
+                    col_on[x]++;
+                    int hx = (x >= 4) ? 1 : 0;
+                    q_on[qy + hx]++;
+                    s_on[sy + hx]++;
+                    tot_on++;
+                }
+            }
+        }
+        out->has_fg = true;
+        out->has_bg = true;
+        if (tot_on == 0u)  { out->cp = 0x0020u; return; }
+        if (tot_on == 96u) { out->cp = 0x2588u; return; }
+
+        int best_val = 0;
+        uint32_t best_cp = 0x0020u;
+        if (2 * (int)tot_on - 96 > best_val) { best_val = 2 * (int)tot_on - 96; best_cp = 0x2588u; }
+
+        #define SEX_MONO_TRY(CP_V, K1, N1) do { \
+            int _v = 2 * (int)(K1) - (int)(N1); \
+            if (_v > best_val) { best_val = _v; best_cp = (CP_V); } \
+        } while (0)
+
+        /* 1. Quadrants */
+        for (uint8_t m = 1u; m < 15u; m++) {
+            int k1 = 0, n1 = 0;
+            for (int q = 0; q < 4; q++) {
+                if (m & (1u << q)) { k1 += q_on[q]; n1 += 24; }
+            }
+            SEX_MONO_TRY(GLYPH_TABLES[OCT_GLYPH_QUADRANT][m], k1, n1);
+        }
+        /* Lower & Upper eighths (rows 1,3,5,7,9,11 of 12) */
+        {
+            static const int LROWS[6] = { 1, 3, 5, 7, 9, 11 };
+            static const uint32_t LH_CP[6] = { 0x2581u, 0x2582u, 0x2583u, 0x2585u, 0x2586u, 0x2587u };
+            static const uint32_t UH_CP[6] = { 0x2594u, 0x1FB82u, 0x1FB83u, 0x1FB84u, 0x1FB85u, 0x1FB86u };
+            for (int i = 0; i < 6; i++) {
+                int nr = LROWS[i], k_lo = 0, k_hi = 0;
+                for (int y = 0; y < nr; y++) {
+                    k_hi += row_on[y];
+                    k_lo += row_on[11 - y];
+                }
+                SEX_MONO_TRY(LH_CP[i], k_lo, nr * 8);
+                SEX_MONO_TRY(UH_CP[i], k_hi, nr * 8);
+            }
+        }
+        /* Left & Right eighths */
+        {
+            static const uint32_t LV_CP[8] = { 0, 0x258Fu, 0x258Eu, 0x258Du, 0, 0x258Bu, 0x258Au, 0x2589u };
+            static const uint32_t RV_CP[8] = { 0, 0x2595u, 0x1FB87u, 0x1FB88u, 0, 0x1FB89u, 0x1FB8Au, 0x1FB8Bu };
+            int kl = 0, kr = 0;
+            for (int k = 1; k <= 7; k++) {
+                kl += col_on[k - 1];
+                kr += col_on[8 - k];
+                if (k == 4) continue;
+                SEX_MONO_TRY(LV_CP[k], kl, k * 12);
+                SEX_MONO_TRY(RV_CP[k], kr, k * 12);
+            }
+        }
+        /* 2. All 62 Sextants */
+        for (uint8_t m = 1u; m < 63u; m++) {
+            int k1 = 0, n1 = 0;
+            for (int s = 0; s < 6; s++) {
+                if (m & (1u << s)) { k1 += s_on[s]; n1 += 16; }
+            }
+            SEX_MONO_TRY(GLYPH_TABLES[OCT_GLYPH_SEXTANT][m], k1, n1);
+        }
+        /* 3. Thin 1/8 interior bars & corners */
+        for (int x = 1; x <= 6; x++) {
+            SEX_MONO_TRY(0x1FB70u + (uint32_t)(x - 1), col_on[x], 12);
+        }
+        {
+            static const uint8_t HBAR_Y0[6] = { 1, 3, 5, 6, 7, 9 };
+            static const uint8_t HBAR_Y1[6] = { 3, 5, 6, 7, 9, 11 };
+            for (int i = 0; i < 6; i++) {
+                int k1 = 0, nr = HBAR_Y1[i] - HBAR_Y0[i];
+                for (int y = HBAR_Y0[i]; y < HBAR_Y1[i]; y++) k1 += row_on[y];
+                SEX_MONO_TRY(0x1FB76u + (uint32_t)i, k1, nr * 8);
+            }
+            SEX_MONO_TRY(0x1FB7Cu, col_on[0] + row_on[11] - bits[11 * 8 + 0], 19);
+            SEX_MONO_TRY(0x1FB7Du, col_on[0] + row_on[0]  - bits[0],          19);
+            SEX_MONO_TRY(0x1FB7Eu, col_on[7] + row_on[0]  - bits[7],          19);
+            SEX_MONO_TRY(0x1FB7Fu, col_on[7] + row_on[11] - bits[11 * 8 + 7], 19);
+            SEX_MONO_TRY(0x1FB80u, row_on[0] + row_on[11],                    16);
+        }
+        /* 4. Smooth Mosaic Diagonals, Quarter/Three-Quarter Triangles & Double Triangles */
+        for (int i = 0; i < SEXTANT_SPAN_SHAPE_COUNT; i++) {
+            const SextantSpanShape *sh = &SEXTANT_SPAN_SHAPES[i];
+            int k1 = 0;
+            for (int y = 0; y < 12; y++) {
+                if (sh->x1[y] > sh->x0[y]) {
+                    k1 += row_pre[y][sh->x1[y]] - row_pre[y][sh->x0[y]];
+                }
+            }
+            SEX_MONO_TRY(sh->cp_pos, k1, sh->n1);
+            SEX_MONO_TRY(sh->cp_neg, (int)tot_on - k1, 96 - (int)sh->n1);
+        }
+
+        #undef SEX_MONO_TRY
+        out->cp = best_cp;
+        return;
+    }
+
+    uint32_t row_s[12][3];
+    uint32_t col_s[8][3];
+    uint32_t q_s[4][3];
+    uint32_t s_s[6][3];
+    uint32_t row_pre[12][9][3];
+    memset(row_s, 0, sizeof(row_s));
+    memset(col_s, 0, sizeof(col_s));
+    memset(q_s, 0, sizeof(q_s));
+    memset(s_s, 0, sizeof(s_s));
+
+    uint8_t min_r = px[0][0], max_r = min_r;
+    uint8_t min_g = px[0][1], max_g = min_g;
+    uint8_t min_b = px[0][2], max_b = min_b;
+    uint32_t tot_r = 0, tot_g = 0, tot_b = 0;
+
+    for (int y = 0; y < 12; y++) {
+        int qy = (y >= 6) ? 2 : 0;
+        int sy = (y < 4) ? 0 : ((y < 8) ? 2 : 4);
+        uint32_t pr = 0, pg = 0, pb = 0;
+        row_pre[y][0][0] = 0u;
+        row_pre[y][0][1] = 0u;
+        row_pre[y][0][2] = 0u;
+        for (int x = 0; x < 8; x++) {
+            const uint8_t *p = px[y * 8 + x];
+            uint8_t r = p[0], g = p[1], b = p[2];
+            if (r < min_r) min_r = r; else if (r > max_r) max_r = r;
+            if (g < min_g) min_g = g; else if (g > max_g) max_g = g;
+            if (b < min_b) min_b = b; else if (b > max_b) max_b = b;
+            tot_r += r; tot_g += g; tot_b += b;
+            pr += r; pg += g; pb += b;
+            row_pre[y][x + 1][0] = pr;
+            row_pre[y][x + 1][1] = pg;
+            row_pre[y][x + 1][2] = pb;
+            col_s[x][0] += r; col_s[x][1] += g; col_s[x][2] += b;
+            int hx = (x >= 4) ? 1 : 0;
+            int qi = qy + hx;
+            int si = sy + hx;
+            q_s[qi][0] += r; q_s[qi][1] += g; q_s[qi][2] += b;
+            s_s[si][0] += r; s_s[si][1] += g; s_s[si][2] += b;
+        }
+        row_s[y][0] = pr; row_s[y][1] = pg; row_s[y][2] = pb;
+    }
+
+    uint8_t flat_tol = exact ? 0u : 3u;
+    if ((uint8_t)(max_r - min_r) <= flat_tol &&
+        (uint8_t)(max_g - min_g) <= flat_tol &&
+        (uint8_t)(max_b - min_b) <= flat_tol) {
+        out->cp = 0x0020u;
+        out->bg[0] = (uint8_t)((tot_r + 48u) / 96u);
+        out->bg[1] = (uint8_t)((tot_g + 48u) / 96u);
+        out->bg[2] = (uint8_t)((tot_b + 48u) / 96u);
+        memcpy(out->fg, out->bg, 3);
+        out->has_fg = false;
+        out->has_bg = true;
+        return;
+    }
+
+    uint64_t best_score = 0u;
+    uint32_t best_cp = 0x2580u;
+    uint32_t best_r1 = 0u, best_g1 = 0u, best_b1 = 0u;
+    uint32_t best_n1 = 48u;
+
+    #define SEX_TRY(CP_VAL, R1, G1, B1, N1) do { \
+        uint32_t _n1 = (uint32_t)(N1); \
+        uint32_t _n2 = 96u - _n1; \
+        uint64_t _r1 = (R1), _g1 = (G1), _b1 = (B1); \
+        uint64_t _r2 = tot_r - _r1, _g2 = tot_g - _g1, _b2 = tot_b - _b1; \
+        uint64_t _sc = ui_wsq(_r1, _g1, _b1) * INV_Q24_96[_n1] + \
+                       ui_wsq(_r2, _g2, _b2) * INV_Q24_96[_n2]; \
+        if (_sc > best_score) { \
+            best_score = _sc; \
+            best_cp = (CP_VAL); \
+            best_r1 = (uint32_t)_r1; best_g1 = (uint32_t)_g1; best_b1 = (uint32_t)_b1; \
+            best_n1 = _n1; \
+        } \
+    } while (0)
+
+    /* 1. Universal Block Elements U+2580..U+259F (Quadrants + 1/8..7/8 H & V) */
+    SEX_TRY(0x2580u, q_s[0][0] + q_s[1][0], q_s[0][1] + q_s[1][1], q_s[0][2] + q_s[1][2], 48u); /* ▀ */
+    SEX_TRY(0x258Cu, q_s[0][0] + q_s[2][0], q_s[0][1] + q_s[2][1], q_s[0][2] + q_s[2][2], 48u); /* ▌ */
+    SEX_TRY(0x2598u, q_s[0][0], q_s[0][1], q_s[0][2], 24u); /* ▘ */
+    SEX_TRY(0x259Du, q_s[1][0], q_s[1][1], q_s[1][2], 24u); /* ▝ */
+    SEX_TRY(0x2596u, q_s[2][0], q_s[2][1], q_s[2][2], 24u); /* ▖ */
+    SEX_TRY(0x2597u, q_s[3][0], q_s[3][1], q_s[3][2], 24u); /* ▗ */
+    SEX_TRY(0x259Eu, q_s[1][0] + q_s[2][0], q_s[1][1] + q_s[2][1], q_s[1][2] + q_s[2][2], 48u); /* ▞ */
+
+    {
+        /* Lower eighths at 1, 3, 5, 7, 9, 11 of 12 rows (distinct from 4/12 & 8/12 sextant thirds) */
+        static const int LROWS[6] = { 1, 3, 5, 7, 9, 11 };
+        static const uint32_t LH_CP[6] = { 0x2581u, 0x2582u, 0x2583u, 0x2585u, 0x2586u, 0x2587u };
+        uint32_t ar = 0, ag = 0, ab = 0;
+        int cur_r = 0;
+        for (int i = 0; i < 6; i++) {
+            while (cur_r < LROWS[i]) {
+                int ry = 11 - cur_r;
+                ar += row_s[ry][0]; ag += row_s[ry][1]; ab += row_s[ry][2];
+                cur_r++;
+            }
+            SEX_TRY(LH_CP[i], ar, ag, ab, (uint32_t)(cur_r * 8));
+        }
+    }
+    {
+        static const uint32_t LV_CP[8] = { 0, 0x258Fu, 0x258Eu, 0x258Du, 0, 0x258Bu, 0x258Au, 0x2589u };
+        uint32_t ar = 0, ag = 0, ab = 0;
+        for (int k = 1; k <= 7; k++) {
+            ar += col_s[k - 1][0]; ag += col_s[k - 1][1]; ab += col_s[k - 1][2];
+            if (k == 4) continue;
+            SEX_TRY(LV_CP[k], ar, ag, ab, (uint32_t)(k * 12));
+        }
+    }
+
+    /* 2. All 31 unique Sextant pairs (masks 1..31; 0x15 = ▌ already tested) */
+    for (uint8_t m = 1u; m <= 31u; m++) {
+        if (m == 0x15u) continue;
+        uint32_t sr = 0, sg = 0, sb = 0, n1 = 0;
+        for (int k = 0; k < 6; k++) {
+            if (m & (1u << k)) {
+                sr += s_s[k][0]; sg += s_s[k][1]; sb += s_s[k][2];
+                n1 += 16u;
+            }
+        }
+        SEX_TRY(GLYPH_TABLES[OCT_GLYPH_SEXTANT][m], sr, sg, sb, n1);
+    }
+
+    /* 3. Thin 1/8 interior vertical/horizontal bars & L-corners U+1FB70..U+1FB80 */
+    for (int x = 1; x <= 6; x++) {
+        SEX_TRY(0x1FB70u + (uint32_t)(x - 1), col_s[x][0], col_s[x][1], col_s[x][2], 12u);
+    }
+    {
+        static const uint8_t HBAR_Y0[6] = { 1, 3, 5, 6, 7, 9 };
+        static const uint8_t HBAR_Y1[6] = { 3, 5, 6, 7, 9, 11 };
+        for (int i = 0; i < 6; i++) {
+            uint32_t sr = 0, sg = 0, sb = 0;
+            uint32_t nr = (uint32_t)(HBAR_Y1[i] - HBAR_Y0[i]);
+            for (int y = HBAR_Y0[i]; y < HBAR_Y1[i]; y++) {
+                sr += row_s[y][0]; sg += row_s[y][1]; sb += row_s[y][2];
+            }
+            SEX_TRY(0x1FB76u + (uint32_t)i, sr, sg, sb, nr * 8u);
+        }
+        SEX_TRY(0x1FB7Cu,
+                col_s[0][0] + row_s[11][0] - px[11 * 8 + 0][0],
+                col_s[0][1] + row_s[11][1] - px[11 * 8 + 0][1],
+                col_s[0][2] + row_s[11][2] - px[11 * 8 + 0][2], 19u);
+        SEX_TRY(0x1FB7Du,
+                col_s[0][0] + row_s[0][0] - px[0][0],
+                col_s[0][1] + row_s[0][1] - px[0][1],
+                col_s[0][2] + row_s[0][2] - px[0][2], 19u);
+        SEX_TRY(0x1FB7Eu,
+                col_s[7][0] + row_s[0][0] - px[7][0],
+                col_s[7][1] + row_s[0][1] - px[7][1],
+                col_s[7][2] + row_s[0][2] - px[7][2], 19u);
+        SEX_TRY(0x1FB7Fu,
+                col_s[7][0] + row_s[11][0] - px[11 * 8 + 7][0],
+                col_s[7][1] + row_s[11][1] - px[11 * 8 + 7][1],
+                col_s[7][2] + row_s[11][2] - px[11 * 8 + 7][2], 19u);
+        SEX_TRY(0x1FB80u,
+                row_s[0][0] + row_s[11][0],
+                row_s[0][1] + row_s[11][1],
+                row_s[0][2] + row_s[11][2], 16u);
+    }
+
+    /* 4. Smooth Mosaic Diagonals U+1FB3C..U+1FB51 + Quarter/Double Triangles */
+    for (int i = 0; i < SEXTANT_SPAN_SHAPE_COUNT; i++) {
+        const SextantSpanShape *sh = &SEXTANT_SPAN_SHAPES[i];
+        uint32_t sr = 0, sg = 0, sb = 0;
+        for (int y = 0; y < 12; y++) {
+            uint8_t a = sh->x0[y], b = sh->x1[y];
+            if (b > a) {
+                sr += row_pre[y][b][0] - row_pre[y][a][0];
+                sg += row_pre[y][b][1] - row_pre[y][a][1];
+                sb += row_pre[y][b][2] - row_pre[y][a][2];
+            }
+        }
+        SEX_TRY(sh->cp_pos, sr, sg, sb, sh->n1);
+    }
+
+    #undef SEX_TRY
+
+    uint32_t n2 = 96u - best_n1;
+    uint8_t fg[3] = {
+        (uint8_t)((best_r1 + (best_n1 >> 1)) / best_n1),
+        (uint8_t)((best_g1 + (best_n1 >> 1)) / best_n1),
+        (uint8_t)((best_b1 + (best_n1 >> 1)) / best_n1)
+    };
+    uint8_t bg[3] = {
+        (uint8_t)(((tot_r - best_r1) + (n2 >> 1)) / n2),
+        (uint8_t)(((tot_g - best_g1) + (n2 >> 1)) / n2),
+        (uint8_t)(((tot_b - best_b1) + (n2 >> 1)) / n2)
+    };
+
+    if (fg[0] == bg[0] && fg[1] == bg[1] && fg[2] == bg[2]) {
+        out->cp = 0x0020u;
+        memcpy(out->fg, bg, 3);
+        memcpy(out->bg, bg, 3);
+        out->has_fg = false;
+        out->has_bg = true;
+    } else {
+        out->cp = best_cp;
+        memcpy(out->fg, fg, 3);
+        memcpy(out->bg, bg, 3);
+        out->has_fg = true;
+        out->has_bg = true;
+    }
+}
+
+static void sample_rgba_tile_to_grid(
+    const uint8_t *rgba,
+    size_t stride,
+    size_t base_x,
+    size_t base_y,
+    size_t cw,
+    size_t ch,
+    uint8_t br, uint8_t bg, uint8_t bb,
+    uint8_t dst[][3],
+    size_t ew,
+    size_t eh
+) {
+    if (cw == 4u && ch == 8u && ew == 8u && eh == 8u) {
+        /* Ultra-fast browser default 4x8 -> 8x8 (exact 2x horizontal dup, zero div) */
+        for (size_t y = 0; y < 8u; y++) {
+            const uint8_t *rp = rgba + (base_y + y) * stride + base_x * 4u;
+            for (size_t x = 0; x < 4u; x++, rp += 4u) {
+                uint8_t r, g, b;
+                if (rp[3] == 255u) {
+                    r = rp[0]; g = rp[1]; b = rp[2];
+                } else {
+                    uint32_t a = rp[3], ia = 255u - a;
+                    r = (uint8_t)((rp[0] * a + br * ia + 127u) / 255u);
+                    g = (uint8_t)((rp[1] * a + bg * ia + 127u) / 255u);
+                    b = (uint8_t)((rp[2] * a + bb * ia + 127u) / 255u);
+                }
+                size_t k = y * 8u + x * 2u;
+                dst[k][0] = dst[k + 1u][0] = r;
+                dst[k][1] = dst[k + 1u][1] = g;
+                dst[k][2] = dst[k + 1u][2] = b;
+            }
+        }
+        return;
+    }
+
+    if (cw == 4u && ch == 8u && ew == 8u && eh == 12u) {
+        /* Ultra-fast browser default 4x8 -> 8x12 (2->3 vertical interp, zero div) */
+        uint8_t tmp[8][4][3];
+        for (size_t y = 0; y < 8u; y++) {
+            const uint8_t *rp = rgba + (base_y + y) * stride + base_x * 4u;
+            for (size_t x = 0; x < 4u; x++, rp += 4u) {
+                if (rp[3] == 255u) {
+                    tmp[y][x][0] = rp[0];
+                    tmp[y][x][1] = rp[1];
+                    tmp[y][x][2] = rp[2];
+                } else {
+                    uint32_t a = rp[3], ia = 255u - a;
+                    tmp[y][x][0] = (uint8_t)((rp[0] * a + br * ia + 127u) / 255u);
+                    tmp[y][x][1] = (uint8_t)((rp[1] * a + bg * ia + 127u) / 255u);
+                    tmp[y][x][2] = (uint8_t)((rp[2] * a + bb * ia + 127u) / 255u);
+                }
+            }
+        }
+        for (size_t grp = 0; grp < 4u; grp++) {
+            size_t sy0 = grp * 2u, sy1 = sy0 + 1u;
+            size_t dy0 = grp * 3u, dy1 = dy0 + 1u, dy2 = dy0 + 2u;
+            for (size_t x = 0; x < 4u; x++) {
+                uint8_t r0 = tmp[sy0][x][0], g0 = tmp[sy0][x][1], b0 = tmp[sy0][x][2];
+                uint8_t r1 = tmp[sy1][x][0], g1 = tmp[sy1][x][1], b1 = tmp[sy1][x][2];
+                uint8_t rm = (uint8_t)(((uint16_t)r0 + r1 + 1u) >> 1);
+                uint8_t gm = (uint8_t)(((uint16_t)g0 + g1 + 1u) >> 1);
+                uint8_t bm = (uint8_t)(((uint16_t)b0 + b1 + 1u) >> 1);
+                size_t k0 = dy0 * 8u + x * 2u;
+                size_t k1 = dy1 * 8u + x * 2u;
+                size_t k2 = dy2 * 8u + x * 2u;
+                dst[k0][0] = dst[k0 + 1u][0] = r0; dst[k0][1] = dst[k0 + 1u][1] = g0; dst[k0][2] = dst[k0 + 1u][2] = b0;
+                dst[k1][0] = dst[k1 + 1u][0] = rm; dst[k1][1] = dst[k1 + 1u][1] = gm; dst[k1][2] = dst[k1 + 1u][2] = bm;
+                dst[k2][0] = dst[k2 + 1u][0] = r1; dst[k2][1] = dst[k2 + 1u][1] = g1; dst[k2][2] = dst[k2 + 1u][2] = b1;
+            }
+        }
+        return;
+    }
+
+    /* General box/area sampling for arbitrary cw x ch -> ew x eh */
+    for (size_t oy = 0; oy < eh; oy++) {
+        size_t sy0 = (oy * ch) / eh;
+        size_t sy1 = ((oy + 1u) * ch + eh - 1u) / eh;
+        if (sy1 <= sy0) sy1 = sy0 + 1u;
+        if (sy1 > ch) sy1 = ch;
+        for (size_t ox = 0; ox < ew; ox++) {
+            size_t sx0 = (ox * cw) / ew;
+            size_t sx1 = ((ox + 1u) * cw + ew - 1u) / ew;
+            if (sx1 <= sx0) sx1 = sx0 + 1u;
+            if (sx1 > cw) sx1 = cw;
+            uint32_t sr = 0, sg = 0, sb = 0;
+            size_t cnt = (sy1 - sy0) * (sx1 - sx0);
+            for (size_t iy = sy0; iy < sy1; iy++) {
+                const uint8_t *rp = rgba + (base_y + iy) * stride + (base_x + sx0) * 4u;
+                for (size_t ix = sx0; ix < sx1; ix++, rp += 4u) {
+                    if (rp[3] == 255u) {
+                        sr += rp[0]; sg += rp[1]; sb += rp[2];
+                    } else {
+                        uint32_t a = rp[3], ia = 255u - a;
+                        sr += (rp[0] * a + br * ia + 127u) / 255u;
+                        sg += (rp[1] * a + bg * ia + 127u) / 255u;
+                        sb += (rp[2] * a + bb * ia + 127u) / 255u;
+                    }
+                }
+            }
+            size_t k = oy * ew + ox;
+            dst[k][0] = (uint8_t)((sr + (cnt >> 1)) / cnt);
+            dst[k][1] = (uint8_t)((sg + (cnt >> 1)) / cnt);
+            dst[k][2] = (uint8_t)((sb + (cnt >> 1)) / cnt);
+        }
+    }
+}
+
 static inline uint8_t ui_rgb_to_ansi256(uint8_t r, uint8_t g, uint8_t b) {
     if (r == g && g == b) {
         if (r < 8u) return 16u;
@@ -3683,8 +4484,9 @@ static int render_ui_frame_into(
     static const uint8_t RESET_SEQ[] = "\x1b[0m";
 
     size_t sub_w = 2u, sub_h = 4u;
-    oct_glyph_subdims(glyph_mode, &sub_w, &sub_h);
+    oct_ui_eval_dims(glyph_mode, &sub_w, &sub_h);
     size_t n_sub = sub_w * sub_h;
+    bool rich_mode = (glyph_mode == OCT_GLYPH_QUADRANT || glyph_mode == OCT_GLYPH_SEXTANT);
     uint8_t full_mask = oct_glyph_full_mask(glyph_mode);
     const uint32_t *lut = glyph_lut_for(glyph_mode);
     bool want_color = (mode != COLOR_MONO);
@@ -3700,31 +4502,51 @@ static int render_ui_frame_into(
         for (size_t c = 0; c < cols; c++) {
             size_t x0 = c * sub_w;
             size_t y0 = r * sub_h;
-            uint8_t px8[8][3];
+            uint8_t px_cell[96][3];
 
             for (size_t dy = 0; dy < sub_h; dy++) {
                 size_t row_off = (y0 + dy) * w + x0;
                 for (size_t dx = 0; dx < sub_w; dx++) {
-                    memcpy(px8[dy * sub_w + dx], rgb + (row_off + dx) * 3, 3);
+                    memcpy(px_cell[dy * sub_w + dx], rgb + (row_off + dx) * 3, 3);
                 }
             }
 
-            uint8_t mask = 0u;
+            uint32_t cp = 0x0020u;
+            bool cell_has_fg = false;
+            bool cell_has_bg = true;
             uint8_t fg[3] = {0, 0, 0};
             uint8_t bg[3] = {0, 0, 0};
 
-            if (!want_color) {
-                for (size_t k = 0; k < n_sub; k++) {
-                    uint32_t luma = 77u * px8[k][0] + 150u * px8[k][1] + 29u * px8[k][2];
-                    if (luma >= 32768u) mask |= (uint8_t)(1u << k);
-                }
-            } else {
-                if (exact) {
-                    ui_cluster_cell_exact((const uint8_t (*)[3])px8, n_sub, glyph_mode, &mask, fg, bg);
+            if (rich_mode) {
+                UiRichCell rc;
+                if (glyph_mode == OCT_GLYPH_QUADRANT) {
+                    ui_match_quadrant_rich((const uint8_t (*)[3])px_cell, want_color, exact, &rc);
                 } else {
-                    ui_cluster_cell_fast((const uint8_t (*)[3])px8, n_sub, glyph_mode, &mask, fg, bg);
+                    ui_match_sextant_rich((const uint8_t (*)[3])px_cell, want_color, exact, &rc);
                 }
+                cp = rc.cp;
+                memcpy(fg, rc.fg, 3);
+                memcpy(bg, rc.bg, 3);
+                cell_has_fg = rc.has_fg;
+                cell_has_bg = rc.has_bg;
+            } else {
+                uint8_t mask = 0u;
+                if (!want_color) {
+                    for (size_t k = 0; k < n_sub; k++) {
+                        uint32_t luma = 77u * px_cell[k][0] + 150u * px_cell[k][1] + 29u * px_cell[k][2];
+                        if (luma >= 32768u) mask |= (uint8_t)(1u << k);
+                    }
+                } else if (exact) {
+                    ui_cluster_cell_exact((const uint8_t (*)[3])px_cell, n_sub, glyph_mode, &mask, fg, bg);
+                } else {
+                    ui_cluster_cell_fast((const uint8_t (*)[3])px_cell, n_sub, glyph_mode, &mask, fg, bg);
+                }
+                cp = lut[mask];
+                cell_has_fg = (mask != 0u);
+                cell_has_bg = (mask != full_mask || glyph_mode == OCT_GLYPH_BRAILLE);
+            }
 
+            if (want_color) {
                 uint32_t fcode = 0, bcode = 0;
                 if (mode == COLOR_TRUE) {
                     fcode = ((uint32_t)fg[0] << 16) | ((uint32_t)fg[1] << 8) | fg[2];
@@ -3732,7 +4554,7 @@ static int render_ui_frame_into(
                 } else if (mode == COLOR_ANSI256) {
                     uint8_t fi = ui_rgb_to_ansi256(fg[0], fg[1], fg[2]);
                     uint8_t bi = ui_rgb_to_ansi256(bg[0], bg[1], bg[2]);
-                    if (mask != 0u && mask != full_mask) {
+                    if (cell_has_fg && cell_has_bg) {
                         ui_pair_guard(COLOR_ANSI256, fg, bg, &fi, &bi);
                     }
                     fcode = fi;
@@ -3740,16 +4562,15 @@ static int render_ui_frame_into(
                 } else {
                     uint8_t fi = ui_rgb_to_ansi16(fg[0], fg[1], fg[2]);
                     uint8_t bi = ui_rgb_to_ansi16(bg[0], bg[1], bg[2]);
-                    if (mask != 0u && mask != full_mask) {
+                    if (cell_has_fg && cell_has_bg) {
                         ui_pair_guard(COLOR_ANSI16, fg, bg, &fi, &bi);
                     }
                     fcode = (fi < 8u) ? (30u + fi) : (90u + (fi - 8u));
                     bcode = (bi < 8u) ? (40u + bi) : (100u + (bi - 8u));
                 }
 
-                bool need_fg = (mask != 0u) && (!has_fg || cur_fg != fcode);
-                bool need_bg = (mask != full_mask || glyph_mode == OCT_GLYPH_BRAILLE) &&
-                               (!has_bg || cur_bg != bcode);
+                bool need_fg = cell_has_fg && (!has_fg || cur_fg != fcode);
+                bool need_bg = cell_has_bg && (!has_bg || cur_bg != bcode);
                 if (need_fg || need_bg) {
                     if (bytebuf_append(out, "\x1b[", 2) != 0) return -1;
                     if (need_fg) {
@@ -3782,7 +4603,7 @@ static int render_ui_frame_into(
             }
 
             char utf8_ch[5];
-            int ulen = utf8_encode(lut[mask], utf8_ch);
+            int ulen = utf8_encode(cp, utf8_ch);
             if (bytebuf_append(out, utf8_ch, (size_t)ulen) != 0) return -1;
         }
 
@@ -4142,9 +4963,10 @@ static bool g_oct_img_tables_ready = false;
 static void oct_img_ensure_tables(void) {
     if (!g_oct_img_tables_ready) {
         build_octant_lut(OCTANT_TABLE);
-        for (int m = 0; m < 4; m++) {
+        for (int m = 0; m < (int)OCT_GLYPH_COUNT; m++) {
             oct_build_glyph_lut((OctGlyphMode)m, GLYPH_TABLES[m]);
         }
+        oct_init_rich_shape_tables();
         build_bayer8(BAYER8);
         g_oct_img_tables_ready = true;
     }
@@ -4402,11 +5224,15 @@ int oct_img_render_rgb_ansi(const OctImgRgb *src, const OctImgOptions *opt, OctB
     int rc = 0;
 
     if (spec_uses_direct_cell_pipeline(spec.pipeline)) {
+        size_t eval_w = sub_w, eval_h = sub_h;
+        oct_ui_eval_dims(gmode, &eval_w, &eval_h);
+        size_t epx_w = cols * eval_w;
+        size_t epx_h = rows * eval_h;
         RgbImage cell_rgb;
         rgb_image_init(&cell_rgb);
-        if (resize_area_rgb(src->data, src->w, src->h, px_w, px_h, &cell_rgb) != 0) return -1;
+        if (resize_area_rgb(src->data, src->w, src->h, epx_w, epx_h, &cell_rgb) != 0) return -1;
         bool exact_mode = (spec.pipeline == PIPELINE_RGB2_EXACT);
-        rc = render_ui_frame_into(&tmp, cell_rgb.data, px_w, cols, rows,
+        rc = render_ui_frame_into(&tmp, cell_rgb.data, epx_w, cols, rows,
                                   spec.color_mode, exact_mode, opt->trailing_newline, gmode);
         rgb_image_free(&cell_rgb);
     } else {
@@ -4501,9 +5327,14 @@ int oct_img_render_rgb_to_grid(
     static const uint8_t MONO_BG[3] = {7, 59, 99};
 
     if (spec_uses_direct_cell_pipeline(spec.pipeline)) {
+        bool rich_mode = (gmode == OCT_GLYPH_QUADRANT || gmode == OCT_GLYPH_SEXTANT);
+        size_t eval_w = sub_w, eval_h = sub_h;
+        oct_ui_eval_dims(gmode, &eval_w, &eval_h);
+        size_t epx_w = cols * eval_w;
+        size_t epx_h = rows * eval_h;
         RgbImage cell_rgb;
         rgb_image_init(&cell_rgb);
-        if (resize_area_rgb(src->data, src->w, src->h, px_w, px_h, &cell_rgb) != 0) return -1;
+        if (resize_area_rgb(src->data, src->w, src->h, epx_w, epx_h, &cell_rgb) != 0) return -1;
         bool exact_mode = (spec.pipeline == PIPELINE_RGB2_EXACT);
 
         for (size_t r = 0; r < rows; r++) {
@@ -4513,43 +5344,61 @@ int oct_img_render_rgb_to_grid(
                 int gc = dst_col + (int)c;
                 if (gc < 0 || (size_t)gc >= dst_grid->cols) continue;
 
-                size_t x0 = c * sub_w, y0 = r * sub_h;
-                uint8_t px8[8][3];
-                for (size_t dy = 0; dy < sub_h; dy++) {
-                    size_t row_off = (y0 + dy) * px_w + x0;
-                    for (size_t dx = 0; dx < sub_w; dx++) {
-                        memcpy(px8[dy * sub_w + dx], cell_rgb.data + (row_off + dx) * 3, 3);
+                size_t x0 = c * eval_w, y0 = r * eval_h;
+                uint8_t px_cell[96][3];
+                for (size_t dy = 0; dy < eval_h; dy++) {
+                    size_t row_off = (y0 + dy) * epx_w + x0;
+                    for (size_t dx = 0; dx < eval_w; dx++) {
+                        memcpy(px_cell[dy * eval_w + dx], cell_rgb.data + (row_off + dx) * 3, 3);
                     }
-                }
-
-                uint8_t mask = 0u;
-                uint8_t fg[3] = {MONO_FG[0], MONO_FG[1], MONO_FG[2]};
-                uint8_t bg[3] = {MONO_BG[0], MONO_BG[1], MONO_BG[2]};
-
-                if (!want_color) {
-                    for (size_t k = 0; k < n_sub; k++) {
-                        uint32_t luma = 77u * px8[k][0] + 150u * px8[k][1] + 29u * px8[k][2];
-                        if (luma >= 32768u) mask |= (uint8_t)(1u << k);
-                    }
-                } else if (exact_mode) {
-                    ui_cluster_cell_exact((const uint8_t (*)[3])px8, n_sub, gmode, &mask, fg, bg);
-                } else {
-                    ui_cluster_cell_fast((const uint8_t (*)[3])px8, n_sub, gmode, &mask, fg, bg);
                 }
 
                 OctCell cell;
                 memset(&cell, 0, sizeof(cell));
-                cell.cp = lut[mask];
-                if (want_color) {
-                    if (mask != 0x00u) { memcpy(cell.fg, fg, 3); cell.flags |= OCT_CELL_HAS_FG; }
-                    if (mask != full_mask || gmode == OCT_GLYPH_BRAILLE) {
-                        memcpy(cell.bg, bg, 3);
-                        cell.flags |= OCT_CELL_HAS_BG;
+                if (rich_mode) {
+                    UiRichCell rc;
+                    if (gmode == OCT_GLYPH_QUADRANT) {
+                        ui_match_quadrant_rich((const uint8_t (*)[3])px_cell, want_color, exact_mode, &rc);
+                    } else {
+                        ui_match_sextant_rich((const uint8_t (*)[3])px_cell, want_color, exact_mode, &rc);
+                    }
+                    cell.cp = rc.cp;
+                    if (want_color) {
+                        if (rc.has_fg) { memcpy(cell.fg, rc.fg, 3); cell.flags |= OCT_CELL_HAS_FG; }
+                        if (rc.has_bg) { memcpy(cell.bg, rc.bg, 3); cell.flags |= OCT_CELL_HAS_BG; }
+                    } else {
+                        memcpy(cell.fg, MONO_FG, 3);
+                        memcpy(cell.bg, MONO_BG, 3);
+                        cell.flags = OCT_CELL_HAS_FG | OCT_CELL_HAS_BG;
                     }
                 } else {
-                    memcpy(cell.fg, MONO_FG, 3);
-                    memcpy(cell.bg, MONO_BG, 3);
-                    cell.flags = OCT_CELL_HAS_FG | OCT_CELL_HAS_BG;
+                    uint8_t mask = 0u;
+                    uint8_t fg[3] = {MONO_FG[0], MONO_FG[1], MONO_FG[2]};
+                    uint8_t bg[3] = {MONO_BG[0], MONO_BG[1], MONO_BG[2]};
+
+                    if (!want_color) {
+                        for (size_t k = 0; k < n_sub; k++) {
+                            uint32_t luma = 77u * px_cell[k][0] + 150u * px_cell[k][1] + 29u * px_cell[k][2];
+                            if (luma >= 32768u) mask |= (uint8_t)(1u << k);
+                        }
+                    } else if (exact_mode) {
+                        ui_cluster_cell_exact((const uint8_t (*)[3])px_cell, n_sub, gmode, &mask, fg, bg);
+                    } else {
+                        ui_cluster_cell_fast((const uint8_t (*)[3])px_cell, n_sub, gmode, &mask, fg, bg);
+                    }
+
+                    cell.cp = lut[mask];
+                    if (want_color) {
+                        if (mask != 0x00u) { memcpy(cell.fg, fg, 3); cell.flags |= OCT_CELL_HAS_FG; }
+                        if (mask != full_mask || gmode == OCT_GLYPH_BRAILLE) {
+                            memcpy(cell.bg, bg, 3);
+                            cell.flags |= OCT_CELL_HAS_BG;
+                        }
+                    } else {
+                        memcpy(cell.fg, MONO_FG, 3);
+                        memcpy(cell.bg, MONO_BG, 3);
+                        cell.flags = OCT_CELL_HAS_FG | OCT_CELL_HAS_BG;
+                    }
                 }
                 oct_grid_put_cell(dst_grid, (size_t)gc, (size_t)gr, &cell);
             }
@@ -4721,6 +5570,96 @@ int oct_img_render_rgba_rect_to_grid(
     const uint32_t *lut = glyph_lut_for(gmode);
     size_t px_w = cols * sub_w;
     size_t px_h = rows * sub_h;
+
+    /* Fast zero-alloc rich path for Quadrant (8x8) and Sextant (8x12) whenever
+     * source dimensions are exact cell multiples (e.g. default 4x8 browser cells). */
+    if ((gmode == OCT_GLYPH_QUADRANT || gmode == OCT_GLYPH_SEXTANT) &&
+        spec_uses_direct_cell_pipeline(spec.pipeline) &&
+        (w % cols == 0) && (h % rows == 0)) {
+        size_t cw = w / cols;
+        size_t ch = h / rows;
+        size_t ew = 8u, eh = (gmode == OCT_GLYPH_QUADRANT) ? 8u : 12u;
+        bool want_color = (spec.color_mode != COLOR_MONO);
+        bool exact_mode = (spec.pipeline == PIPELINE_RGB2_EXACT);
+        uint8_t br = css_bg ? css_bg[0] : 255u;
+        uint8_t bg = css_bg ? css_bg[1] : 255u;
+        uint8_t bb = css_bg ? css_bg[2] : 255u;
+        static const uint8_t MONO_FG[3] = {255, 241, 204};
+        static const uint8_t MONO_BG[3] = {7, 59, 99};
+        size_t stride = w * 4u;
+
+        for (size_t r = r0; r < r1; r++) {
+            int gr = dst_row + (int)r;
+            if (gr < 0 || (size_t)gr >= dst_grid->rows) continue;
+            size_t base_y = r * ch;
+
+            for (size_t c = c0; c < c1; c++) {
+                int gc = dst_col + (int)c;
+                if (gc < 0 || (size_t)gc >= dst_grid->cols) continue;
+                size_t base_x = c * cw;
+
+                /* Ultra-fast solid opaque cell early exit */
+                const uint8_t *first_px = rgba + base_y * stride + base_x * 4u;
+                if (first_px[3] == 255u) {
+                    uint32_t v0;
+                    memcpy(&v0, first_px, 4u);
+                    bool solid = true;
+                    for (size_t sy = 0; sy < ch && solid; sy++) {
+                        const uint8_t *rp = rgba + (base_y + sy) * stride + base_x * 4u;
+                        for (size_t sx = 0; sx < cw; sx++, rp += 4u) {
+                            uint32_t pv;
+                            memcpy(&pv, rp, 4u);
+                            if (pv != v0) { solid = false; break; }
+                        }
+                    }
+                    if (solid) {
+                        OctCell cell;
+                        memset(&cell, 0, sizeof(cell));
+                        if (want_color) {
+                            cell.cp = 0x0020u;
+                            cell.bg[0] = first_px[0];
+                            cell.bg[1] = first_px[1];
+                            cell.bg[2] = first_px[2];
+                            cell.flags = OCT_CELL_HAS_BG;
+                        } else {
+                            uint32_t luma = 77u * first_px[0] + 150u * first_px[1] + 29u * first_px[2];
+                            cell.cp = (luma >= 32768u) ? 0x2588u : 0x0020u;
+                            memcpy(cell.fg, MONO_FG, 3);
+                            memcpy(cell.bg, MONO_BG, 3);
+                            cell.flags = OCT_CELL_HAS_FG | OCT_CELL_HAS_BG;
+                        }
+                        oct_grid_put_cell(dst_grid, (size_t)gc, (size_t)gr, &cell);
+                        continue;
+                    }
+                }
+
+                uint8_t px_cell[96][3];
+                sample_rgba_tile_to_grid(rgba, stride, base_x, base_y, cw, ch,
+                                         br, bg, bb, px_cell, ew, eh);
+
+                UiRichCell rc;
+                if (gmode == OCT_GLYPH_QUADRANT) {
+                    ui_match_quadrant_rich((const uint8_t (*)[3])px_cell, want_color, exact_mode, &rc);
+                } else {
+                    ui_match_sextant_rich((const uint8_t (*)[3])px_cell, want_color, exact_mode, &rc);
+                }
+
+                OctCell cell;
+                memset(&cell, 0, sizeof(cell));
+                cell.cp = rc.cp;
+                if (want_color) {
+                    if (rc.has_fg) { memcpy(cell.fg, rc.fg, 3); cell.flags |= OCT_CELL_HAS_FG; }
+                    if (rc.has_bg) { memcpy(cell.bg, rc.bg, 3); cell.flags |= OCT_CELL_HAS_BG; }
+                } else {
+                    memcpy(cell.fg, MONO_FG, 3);
+                    memcpy(cell.bg, MONO_BG, 3);
+                    cell.flags = OCT_CELL_HAS_FG | OCT_CELL_HAS_BG;
+                }
+                oct_grid_put_cell(dst_grid, (size_t)gc, (size_t)gr, &cell);
+            }
+        }
+        return 0;
+    }
 
     /* Fast zero-alloc integer path when direct cell pipeline & exact integer scale
      * (e.g. default 4x8 cell => 2x2 RGBA pixels per octant/braille subpixel,

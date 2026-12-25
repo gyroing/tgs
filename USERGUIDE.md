@@ -12,14 +12,14 @@ Unlike headless-browser streamers or GUI toolkits, TGS (Text Graphic Soie) requi
 * **No GTK / Qt / SDL / OpenGL / Vulkan / Cairo**
 * **No Chromium / Electron / Gecko / WebKit**
 
-Every web page is parsed, styled, laid out, and rasterized directly into an in-memory RGBA buffer, then composited onto a unified terminal cell grid (`OctCellGrid`) using **Unicode 16 Octant (`2×4`, default)**, **Braille (`2×4`)**, **Sextant (`2×3`)**, or **Half-Block (`1×2`)** characters and native terminal text, and emitted via differential ANSI escape sequences (**Cell-Diff** with DEC `?2026` synchronized updates).
+Every web page is parsed, styled, laid out, and rasterized directly into an in-memory RGBA buffer, then composited onto a unified terminal cell grid (`OctCellGrid`) using **Unicode 16 Octant (`2×4`, default)**, **Braille (`2×4`)**, **Sextant (`2×3` + smooth mosaics/eighths)**, **Quadrant (`2×2` + eighths)**, or **Half-Block (`1×2`)** characters and native terminal text, and emitted via differential ANSI escape sequences (**Cell-Diff** with DEC `?2026` synchronized updates).
 
 ### Core Architecture Components
 1. **Web Engine (`lib/libsoie.so.0`):** HTML5 tokenizer/treebuilder, CSS3 cascade/selectors/Flexbox (including §9.9.1 intrinsic column sizing with $O(1)$ memoization and safe `<dialog>`/modal centering)/Grid/`@media`/`@font-face`/`calc()`/custom properties/`prefers-color-scheme`, SVG renderer, Canvas 2D, and native HTTP/1.1 + multiplexed HTTP/2 (`shell/h2.c`, RFC 9113 + RFC 7541 HPACK/Huffman over GnuTLS ALPN) networking (`shell/` with GnuTLS, Gzip, Brotli, UA-partitioned disk cache, HTTP Basic Auth, and content blocking).
 2. **JavaScript, WebAssembly & Web Audio (`ext/script.so` — QuickJS + WAMR):** ES2023 runtime with live `HTMLCollection` DOM APIs, `Range.prototype.createContextualFragment`, spec-compliant `offsetParent`/`TreeWalker`, Events, Fetch/XHR, Promises, Web Workers (with `MessagePort` transfer & rich `structuredClone`), **single-process `ServiceWorker`** (`navigator.serviceWorker`, `FetchEvent.respondWith`, `clients.claim`, persistent registrations), RFC 6455 `WebSocket`, WebCrypto (`AES-CTR`/`CBC`/`GCM`), persistent cross-worker `IndexedDB` & `Cache API`, cross-tab `BroadcastChannel` & `localStorage` `StorageEvent` sync, multilingual/Persian `Intl` (Jalali calendar, `Asia/Tehran` TZ, Persian collation), `FileReader`, `MutationObserver`, `IntersectionObserver`, `ResizeObserver`, `MediaSource (MSE)`, `Shadow DOM`, **embedded WAMR WebAssembly** (`-O3`, SIMD, bulk/shared memory, WASI preview1 stubs, cached export descriptors) + **`SharedArrayBuffer` / `Atomics` / `COOP`+`COEP`**, native pure-C99 **Web Audio API** (`AudioContext`/`AudioWorklet`), cross-frame `<iframe>` JS + **`window.open()` / `opener.postMessage()` / `window.close()`**, and blocking TUI modals for **`alert()` / `confirm()` / `prompt()`**. Compiles with `-O2 -fno-strict-aliasing -fwrapv`, throttled interrupt checks, and automated `WeakMap/WeakSet` primitive-key guards for ARM64/Clang stability.
 3. **Terminal Graphics, Text & Editor (`liboctant/liboctant.a`):**
    * **`NATIVE` text mode:** Crisp native terminal font rendering with paragraph-level RTL/LTR BiDi alignment, preserved inside transformed containers and `background-clip: text` headings, plus razor-sharp terminal carets (`│` / inverse block) in `<input>`, `<textarea>`, and **`contenteditable`** with accurate **RTL/LTR caret placement & click offset** (caret appears on the left after typing Persian/Arabic text).
-   * **`OCT-TTF` text mode:** Direct integration with Soie's resolved `@font-face` and system TTF/OTF fonts via `FreeType + HarfBuzz + FriBidi`, using `FT_LOAD_TARGET_MONO` for sharp small text (`<= 11px`); optional `--font` override supports absolute, relative (`./...`, `../...`), and `~/...` paths.
+   * **`OCT-RAST` / `OCT-TTF*` text mode (`--text-mode octant`):** By default (`OCT-RAST`), Soie rasterizes anti-aliased `@font-face` and system TTF/OTF fonts directly onto the full `4×8` px/cell RGBA buffer so text converts smoothly through the active glyph mode (Octant, Braille, Rich Sextant with smooth diagonals/eighths, Rich Quadrant with eighths, or Half-Block) with selection tinting. When an external `--font <path.ttf>` override is given (`OCT-TTF*`, supporting absolute, relative `./...`, `../...`, and `~/...` paths), text routes through the separate `liboctant_text` (`FreeType + HarfBuzz + FriBidi`) sub-pixel canvas engine.
    * **True Reflow & Flicker-Free Output:** Changing font scale (`[` / `]`), zoom (`+` / `-`), or terminal size consolidates into a single `shell_set_viewport()` relayout without clipping. Full paints overwrite every row cleanly (`\x1b[r;1H`, no `\x1b[2J` black boxes), while `SIGWINCH` bounce events self-heal automatically.
    * **Zero-Alloc Video Compositor & Cell-Diff:** Specialized `2×2` integer box filter on `4×8` cells with zero per-frame `malloc`, strict dirty-rect text/focus clipping (zero ghosting), and `oct_grid_render_ansi_diff()` for video frames and pointer updates.
 4. **Media & Audio (`ext/media.so` — FFmpeg + PulseAudio/ALSA):** Multi-threaded FFmpeg decoding (`2..4` threads, `FRAME + SLICE`), SIMD-safe `SWS_BILINEAR` scaling across arbitrary zoomed dimensions, dirty-rect video repaints (`repaint == 2` via `shell_dirty()` + `shell_paint_rect()`), MSE streaming (YouTube & modern HTML5 players), direct local media playback (`.webm`, `.mp4`, `.ogg`, `.mp3`, `.wav`), and cross-platform **PulseAudio** (cached latency clock), **ALSA**, or silent (`SOIE_AUDIO=none`) output.
@@ -27,15 +27,16 @@ Every web page is parsed, styled, laid out, and rasterized directly into an in-m
 
 ---
 
-## 1.5. Terminal Fonts & Glyph Modes (`font_octant/`, Braille, Sextant & Half-Block)
+## 1.5. Terminal Fonts & Glyph Modes (`font_octant/`, Braille, Sextant, Quadrant & Half-Block)
 
 By default, TGS renders graphics, video frames, and `OCT-TTF` text with **Unicode 16.0 Octant glyphs (`U+1CD00`–`U+1CDE5` + 26 legacy block/quadrant/sextant characters)**, providing all 256 solid `2×4` sub-pixel block combinations per character cell.
 
-For terminals without a Unicode 16.0 Octant font, TGS includes three built-in fallback glyph modes selectable via **`--glyph <mode>`**, **`TGS_GLYPH`** (or `OCTANT_GLYPH`), or live cycling with **`Alt+Shift+G`** (`Ctrl+G G`):
+For terminals without a Unicode 16.0 Octant font, TGS includes four built-in fallback glyph modes selectable via **`--glyph <mode>`**, **`TGS_GLYPH`** (or `OCTANT_GLYPH`), or live cycling with **`Alt+Shift+G`** (`Ctrl+G G`):
 * **`octant`** *(default, `2×4`)*: Unicode 16.0 Octants — highest solid detail (recommended with one of the fonts below).
 * **`braille`** (`2×4`): Unicode Braille Patterns (`U+2800`–`U+28FF`) — works on almost every modern terminal font without extra setup.
-* **`sextant`** (`2×3`): Unicode 13.0 Symbols for Legacy Computing (`U+1FB00`–`U+1FB3B`) — solid `2×3` blocks.
-* **`halfblock`** (`1×2`): Legacy Block Elements (`▀`/`▄`/`█`) — universal fallback for any terminal, console, or SSH font.
+* **`sextant`** (`2×3`): Unicode 13.0 Symbols for Legacy Computing (`U+1FB00`–`U+1FB9B`) + Block Elements (`U+2580`–`U+259F`) — solid `2×3` blocks enriched with quadrants, 1/8 horizontal/vertical bars & corners, and smooth mosaic diagonals/triangles.
+* **`quadrant`** (`2×2`): Standard Unicode Block Elements (`U+2580`–`U+259F`) — `2×2` quadrants enriched with 1/8–7/8 horizontal (`▁`–`▇`) and vertical (`▏`–`▉`) fractional blocks; works sharply across virtually every terminal font including bitmap/PCF fonts.
+* **`halfblock`** (`1×2`): Legacy Block Elements (`▀`/`▄`/`█`) — minimal universal fallback for any terminal, console, or SSH font.
 
 ### Recommended Octant Fonts
 * **Bundled `font_octant/4x8-octant.ttf` / `4x8-octant.bdf` (Recommended):** Matches TGS's default `4×8` CSS cell grid 1:1 for razor-sharp readability and maximum detail in **Termux** (`~/.termux/font.ttf`), **Linux framebuffer console (`fbterm`)**, **Windows Terminal (WSL)**, and desktop terminals. Supports basic Latin (from `https://hea-www.harvard.edu/~fine/Tech/x11fonts.html`), Persian, and Arabic (designed by Amirhossein Navabi), and is user-extensible via `font_octant/bdf_letters_octant_to_ttf.py`.
@@ -91,7 +92,7 @@ Every environment variable recognized by `tgs`, `libsoie`, `shell`, `liboctant`,
 | `SOIE_VIEW_CSS_W` | Managed by `tgs` | Effective viewport CSS width in pixels used by `auto` UA mode to detect very narrow viewports (`< 300px`). |
 | `SOIE_DARK` | `0` (site default) | `1` / `true`: force `prefers-color-scheme: dark`. `0` / unset: respect the website's own default theme (light unless the site itself is dark). |
 | `SOIE_TERM_FIT` | `1` (set by `tgs`) | Keeps `<video>` elements and responsive layouts fitted inside the terminal viewport across zoom and pinch-zoom. |
-| `TGS_GLYPH` / `OCTANT_GLYPH` | `octant` | Default glyph rendering mode: `octant` (`2×4`), `braille` (`2×4`), `sextant` (`2×3`), or `halfblock` (`1×2`). Overridden by `--glyph` and live toggle `Alt+Shift+G`. |
+| `TGS_GLYPH` / `OCTANT_GLYPH` | `octant` | Default glyph rendering mode: `octant` (`2×4`), `braille` (`2×4`), `sextant` (`2×3`), `quadrant` (`2×2`), or `halfblock` (`1×2`). Overridden by `--glyph` and live toggle `Alt+Shift+G`. |
 | `COLORTERM` | Terminal env | `truecolor` or `24bit` enables automatic 24-bit TrueColor (`rgb2-fast-24c`). |
 | `TERM` | Terminal env | Used for automatic 16/256/24-bit color depth detection. |
 
@@ -146,11 +147,11 @@ Every environment variable recognized by `tgs`, `libsoie`, `shell`, `liboctant`,
 |---|---|---|
 | `-h`, `--help` | — | Print CLI usage and shortcut summary. |
 | `--ua <mode\|string>` | `mobile` | User-Agent policy: `mobile` (default), `auto`, `desktop`, `mobile-strict`, `soie`, or custom UA string. |
-| `--text-mode <m>` | `native` | Text renderer: `native` (terminal font) or `octant` (`OCT-TTF` browser font). |
+| `--text-mode <m>` | `native` | Text renderer: `native` (terminal font) or `octant` (engine anti-aliased RGBA text `OCT-RAST`, or `liboctant` TTF engine `OCT-TTF*` when `--font` is set). |
 | `--mode <spec>` | `auto` (`rgb2-fast-24c`) | Image filter/quantization pipeline: `rgb2-fast-24c`, `rgb2-fast-256c`, `fs-err-16c`, `bayer-lin-16c`, `clahe-stroke-1bit`, `luma-1bit`, `lab-km-24c`, `rgb2-exact-24c`. |
-| `--glyph <mode>` | `octant` (or `TGS_GLYPH`) | Glyph mode across images, video, and `OCT-TTF` text: `octant` (`2×4`), `braille` (`2×4`), `sextant` (`2×3`), or `halfblock` (`1×2`). |
+| `--glyph <mode>` | `octant` (or `TGS_GLYPH`) | Glyph mode across images, video, and `OCT-TTF` text: `octant` (`2×4`), `braille` (`2×4`), `sextant` (`2×3`), `quadrant` (`2×2`), or `halfblock` (`1×2`). |
 | `--cell <WxH>` | `4x8` | CSS pixels per terminal cell (e.g., `4x8` compact default, `8x16` wider view). |
-| `--font <path.ttf>` | Auto | Optional TTF/OTF override font in `OCT-TTF` mode (supports absolute, relative `./...`, and `~/...` paths directly). |
+| `--font <path.ttf>` | Auto | External TTF/OTF override rendered via the separate `liboctant_text` TTF engine (`OCT-TTF*`; supports absolute, relative `./...`, and `~/...` paths directly). |
 | `--font-size <px>` / `--size <px>` | `0` (follow CSS) | Force a fixed pixel font size in `OCT-TTF` mode. |
 | `--font-scale <mult>` | `1.0` | Font size multiplier in `OCT-TTF` mode (with full layout reflow). |
 | `--shape` / `--no-shape` | `--no-shape` | Enable/disable manual pure-C99 Arabic/Persian shaping in `NATIVE` mode (only for legacy terminals without native BiDi). |
@@ -164,7 +165,7 @@ Renders a local HTML file to ANSI UTF-8 output (for piping, scripts, or `less -R
 ```sh
 ./tools/tgs-render [options] <file.html>
 ```
-Supported options: `--cols N` (default `100`), `--rows N` (default `36`; `0` = full document height), `--cell WxH`, `--zoom F`, `--mode <spec>`, `--glyph octant|braille|sextant|halfblock`, `--text-mode octant|native`, `--font <path.ttf>`, `--font-size <px>`, `--font-scale <mult>`, `--shape`/`--no-shape`, `--dark`, `-o <file.ans>`.
+Supported options: `--cols N` (default `100`), `--rows N` (default `36`; `0` = full document height), `--cell WxH`, `--zoom F`, `--mode <spec>`, `--glyph octant|braille|sextant|quadrant|halfblock`, `--text-mode octant|native`, `--font <path.ttf>`, `--font-size <px>`, `--font-scale <mult>`, `--shape`/`--no-shape`, `--dark`, `-o <file.ans>`.
 
 ### Practical Examples
 ```sh
@@ -238,7 +239,7 @@ Shortcuts are unified in a single command table with **standard browser shortcut
 |---|---|---|
 | `Alt+Shift+T` or `F9` | `Ctrl+G T` (or `Ctrl+G y`) | Toggle text rendering mode (`NATIVE` <-> `OCT-TTF`) with full reflow |
 | `Alt+Shift+R` or `F8` | `Ctrl+G R` (or `Ctrl+G c`) | Cycle image filter/quantization pipeline (`rgb2-fast-24c`, `256c`, `fs-err-16c`, `1bit`, `lab-km-24c`, ...) |
-| `Alt+Shift+G` | `Ctrl+G G` | Cycle glyph rendering mode (`octant` `2×4` -> `braille` `2×4` -> `sextant` `2×3` -> `halfblock` `1×2`) |
+| `Alt+Shift+G` | `Ctrl+G G` | Cycle glyph rendering mode (`octant` `2×4` -> `braille` `2×4` -> `sextant` `2×3` -> `quadrant` `2×2` -> `halfblock` `1×2`) |
 | `Alt+Shift+U` | `Ctrl+G U` | Cycle User-Agent (`mobile` -> `auto` -> `desktop` -> `soie`) and reload |
 | `Alt+Shift+D` | `Ctrl+G D` | Toggle Dark / Light theme (`prefers-color-scheme`) across all tabs |
 | `Alt+Shift+P` | `Ctrl+G P` | Toggle terminal pinch resize mode (`Pinch-Zoom` <-> `Lock-Width HiDPI`) |
@@ -298,7 +299,7 @@ TGS includes a lightweight, native-font English TUI modal file browser (`browser
 * **Top Chrome (1 single row):** `[<] [>] [R] [1/N] <URL bar> [Bookmark it]` (or `[Bookmarked]` when saved).
 * **Bottom-Right Status Pill:** Example: `M 100% NAT 24c` (or `M 100% NAT/BRL 24c` in Braille mode, or `!JS !AV M 100% OCT 16c` if JS or Audio/Video is disabled).
   * **User-Agent:** `M` (`mobile`, default), `AD` (`auto` Desktop), `AM` (`auto` Mobile `<300px`), `AS` (`auto` YouTube `Soie/0.2`), `D` (`desktop`), `S` (`soie`), or `C` (custom).
-  * **Zoom, Text & Glyph Mode:** Effective zoom percentage + `NAT` (`NATIVE`) or `OCT` (`OCT-TTF`), plus `/BRL`, `/SEX`, or `/HLF` suffix when using Braille, Sextant, or Half-Block glyph modes.
+  * **Zoom, Text & Glyph Mode:** Effective zoom percentage + `NAT` (`NATIVE` terminal font) or `OCT` (rendered graphic text: `OCT-RAST` or `OCT-TTF*` with `--font`), plus `/BRL`, `/SEX`, `/QUA`, or `/HLF` suffix when using Braille, Sextant, Quadrant, or Half-Block glyph modes.
   * **Image Pipeline:** Short active `liboctant` spec (`24c`, `256c`, `16c`, `1bit`, `lab`, etc.).
   * **Warnings:** `!JS` or `!AV` appear only when JavaScript or FFmpeg media is off/unavailable.
 

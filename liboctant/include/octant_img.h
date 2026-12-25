@@ -31,7 +31,7 @@ typedef struct {
 
 typedef struct {
     OctImgSpec   spec;
-    OctGlyphMode glyph_mode;     /* OCT_GLYPH_OCTANT (default), BRAILLE, SEXTANT, HALFBLOCK */
+    OctGlyphMode glyph_mode;     /* OCT_GLYPH_OCTANT (default), BRAILLE, SEXTANT, QUADRANT, HALFBLOCK */
     size_t       cols;           /* target width in terminal columns */
     size_t       rows;           /* 0 = auto preserve aspect ratio; >0 = exact cell rows */
     bool         trailing_newline; /* for ANSI buffer output */
